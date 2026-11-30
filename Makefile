@@ -1,5 +1,7 @@
 APP := news
 IMAGE ?= proxyxai/news
+# Deployment images are always linux/amd64, even when built on an arm64 Mac.
+PLATFORM ?= linux/amd64
 VERSION ?= rust
 
 .PHONY: check test integration-test fmt fmt-check clippy audit js-check compose-check release-check run docker-build docker-up-local docker-down
@@ -41,7 +43,7 @@ run:
 	cargo run
 
 docker-build:
-	docker build -t $(IMAGE):$(VERSION) .
+	docker build --platform $(PLATFORM) -t $(IMAGE):$(VERSION) .
 
 docker-up-local:
 	docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
