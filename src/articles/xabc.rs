@@ -1606,8 +1606,8 @@ fn mended(body: &str) -> String {
 
 /// The body without the marks search answers leave after a sentence, a link named after its
 /// site in parentheses such as `([example.com](https://example.com/a))`: the article links its
-/// words instead.
-fn uncited(body: &str) -> String {
+/// words instead, and a news summary (`fetch::validate`) is plain words beside its own link.
+pub(crate) fn uncited(body: &str) -> String {
     let mut marks = Vec::new();
     let mut link: Option<(Range<usize>, String, String)> = None;
     for (event, range) in Parser::new_ext(body, MARKDOWN).into_offset_iter() {

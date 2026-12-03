@@ -679,8 +679,13 @@ pub fn similar_title(known: &[String], title: &str) -> bool {
     })
 }
 
+/// A model's words, cut to `max`, without the source marks a search answer leaves in them.
 fn clip(value: &str, max: usize) -> String {
-    value.trim().chars().take(max).collect()
+    crate::articles::xabc::uncited(value)
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
 }
 
 #[cfg(test)]
@@ -875,6 +880,10 @@ mod tests {
         )
         .expect("valid item");
         assert_eq!(item.title, "Title");
+        // A search answer's source mark is no part of the summary.
+        let mut marked = candidate("https://example.com/story", None);
+        marked.summary = "已确认。 ([teapawt.org](https://teapawt.org/OpenAI/status/1))".into();
+        assert_eq!(validate(marked, cutoff).unwrap().summary, "已确认。");
         assert_eq!(item.tags, ["a", "b"]);
         assert_eq!(item.tags_en, ["alpha", "beta"]);
         assert_eq!(item.importance, 5);
