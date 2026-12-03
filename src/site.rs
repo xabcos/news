@@ -28,7 +28,7 @@ pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// What every public page loads, with the versions that refresh caches.
 const STYLES: &str = "/styles.css?v=found";
-const PUBLIC_SCRIPT: &str = "/public.js?v=13";
+const PUBLIC_SCRIPT: &str = "/public.js?v=14";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
 const TITLE: &str = "𝑵𝒆𝒘𝒔 · AI、开发者与前沿科技的全网热点";
@@ -119,7 +119,7 @@ async fn home(
   <script src="{STATS_SCRIPT}" data-track-url="{track_url}" defer></script>
   <script src="{PUBLIC_SCRIPT}" defer></script>
   <script src="/travel.js?v=13" defer></script>
-  <script src="/app.js?v=62" defer></script>
+  <script src="/app.js?v=63" defer></script>
   <!-- async: a slow third-party banner must not hold back DOMContentLoaded, which starts app.js. -->
   <script src="https://broadcast.xairouter.com/embed.js" async></script>
 </body>

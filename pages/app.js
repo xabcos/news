@@ -341,7 +341,7 @@ async function load(silent = false) {
     if (state.topic === SAVED_ID) {
       // Nobody signed in keeps none. What waited in this browser is kept first, and a reader
       // who arrives here brings their own tabs, as on the daily.
-      await PublicPage.kept;
+      await PublicPage.bookmarksKnown;
       const [kept, catalog] = await Promise.all([
         viewerRole() ? fetchJson(`/api/me/bookmarks?${new URLSearchParams({ q: state.q })}`, { signal }) : { topics: [] },
         state.personal && !state.topics.length ? personalCatalog(signal) : null,

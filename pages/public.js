@@ -20,6 +20,12 @@
   };
   const kept = new Set(waiting());
   const store = (id, on) => fetch(`/api/me/bookmarks/${id}`, { method: on ? "PUT" : "DELETE" }).catch(() => null);
+  // Marks whether its story is kept, on every switch or on those for the story `id`.
+  const mark = (id) => {
+    for (const button of document.querySelectorAll(id ? `button[data-bookmark="${id}"]` : "button[data-bookmark]")) {
+      button.setAttribute("aria-pressed", String(kept.has(button.dataset.bookmark)));
+    }
+  };
   const dress = (button) => {
     button.innerHTML = BOOKMARK;
     button.title = english ? "Save" : "收藏";
@@ -27,7 +33,6 @@
     button.setAttribute("aria-pressed", String(kept.has(button.dataset.bookmark)));
     return button;
   };
-  const dressAll = () => document.querySelectorAll("button[data-bookmark]").forEach(dress);
 
   // A line at the foot of the page that leaves by itself, with the way in when signing in helps.
   let note = null;
@@ -47,11 +52,11 @@
   async function toggle(id) {
     await known;
     const on = !kept.has(id);
-    const mark = (on) => {
+    const keep = (on) => {
       kept[on ? "add" : "delete"](id);
-      dressAll();
+      mark(id);
     };
-    mark(on);
+    keep(on);
     const answer = role() ? await store(id, on) : { status: 401 };
     if (answer?.ok) return;
     if (answer?.status === 401) {
@@ -61,13 +66,13 @@
       if (on) tell(english ? "Sign in to keep it; it waits on this device meanwhile." : "登录后存进收藏，这条先帮你留着。", english ? "Sign in" : "登录");
       return;
     }
-    mark(!on);
+    keep(!on);
     const told = await answer?.json().catch(() => null);
     tell(told?.error?.message || (english ? "Couldn't save it. Try again." : "没有存上，请重试。"));
   }
 
   function bookmarks() {
-    dressAll();
+    document.querySelectorAll("button[data-bookmark]").forEach(dress);
     document.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-bookmark]");
       if (button) toggle(button.dataset.bookmark);
@@ -86,7 +91,7 @@
     const answer = await fetch("/api/me/bookmarks/ids").catch(() => null);
     if (!answer?.ok) return;
     for (const id of (await answer.json()).ids) kept.add(id);
-    dressAll();
+    mark();
   }
 
   // Shared by the news feed and server-rendered public pages.
@@ -94,7 +99,7 @@
     role,
     readPath,
     // Settles once the account's bookmarks are known, those that waited in this browser kept.
-    get kept() { return known; },
+    get bookmarksKnown() { return known; },
     // 收藏's switch for the story `id`, as a card carries it.
     bookmark(id) {
       const button = document.createElement("button");

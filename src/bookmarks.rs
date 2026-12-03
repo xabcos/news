@@ -158,7 +158,7 @@ async fn list(
     let next = next_page(&mut rows, PAGE, |&(_, saved_at, target)| (saved_at, target));
     let items: Vec<Value> = rows.into_iter().map(|(card, ..)| card).collect();
     Ok(Json(json!({ "topics": [{
-        "id": TOPIC, "name": "收藏", "name_en": "Saved", "next": next, "items": items,
+        "id": TOPIC, "next": next, "items": items,
     }] })))
 }
 

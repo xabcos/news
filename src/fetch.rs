@@ -556,7 +556,7 @@ pub fn validate(candidate: Candidate, cutoff: DateTime<Utc>) -> Option<NewItem> 
             && url.username().is_empty()
             && url.password().is_none()
     })?;
-    let title = clip(&candidate.title, MAX_TITLE);
+    let title = words(&candidate.title, MAX_TITLE);
     if title.is_empty() {
         return None;
     }
@@ -571,9 +571,9 @@ pub fn validate(candidate: Candidate, cutoff: DateTime<Utc>) -> Option<NewItem> 
     Some(NewItem {
         fingerprint: Sha256::digest(canonical_url(&url).as_bytes()).to_vec(),
         title,
-        summary: clip(&candidate.summary, MAX_SUMMARY),
-        title_en: clip(&candidate.title_en, MAX_TITLE),
-        summary_en: clip(&candidate.summary_en, MAX_SUMMARY),
+        summary: words(&candidate.summary, MAX_SUMMARY),
+        title_en: words(&candidate.title_en, MAX_TITLE),
+        summary_en: words(&candidate.summary_en, MAX_SUMMARY),
         url: url.to_string(),
         source: clip(&candidate.source, MAX_SOURCE),
         published_at,
@@ -679,13 +679,13 @@ pub fn similar_title(known: &[String], title: &str) -> bool {
     })
 }
 
-/// A model's words, cut to `max`, without the source marks a search answer leaves in them.
 fn clip(value: &str, max: usize) -> String {
-    crate::articles::xabc::uncited(value)
-        .trim()
-        .chars()
-        .take(max)
-        .collect()
+    value.trim().chars().take(max).collect()
+}
+
+/// A title or a summary, cut to `max`, without the source marks a search answer leaves in it.
+fn words(value: &str, max: usize) -> String {
+    clip(&crate::articles::xabc::uncited(value), max)
 }
 
 #[cfg(test)]
