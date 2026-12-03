@@ -596,8 +596,11 @@ async fn create_topic(
     } else {
         generated_topic_id()
     };
-    if id.trim().eq_ignore_ascii_case("insight") {
-        return Err(AppError::BadRequest("该 ID 已用于日报入口".into()));
+    if ["insight", crate::bookmarks::TOPIC]
+        .iter()
+        .any(|taken| id.trim().eq_ignore_ascii_case(taken))
+    {
+        return Err(AppError::BadRequest("该 ID 已用于站内入口".into()));
     }
     let owner_user_id = (!scope.is_public()).then_some(user.id);
     let model = if scope.is_public() {
@@ -973,6 +976,11 @@ async fn delete_item(
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or_else(|| AppError::NotFound("条目不存在".into()))?;
+    // An item deleted by hand is taken down, unlike one pruned by age: its bookmarks go too.
+    sqlx::query("DELETE FROM bookmarks WHERE target = $1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
     sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
         .bind(&topic_id)
         .execute(&mut *transaction)

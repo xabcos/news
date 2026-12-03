@@ -62,6 +62,7 @@ Topic configuration drives the search. Model output reaches the database only af
 
 - Share (分享): readers write articles under a pen name in the workspace (Markdown, pictures, live preview). On submission an AI reviews the article on the spot, blocking only pornography, gambling, drugs and political risk, and approved articles go public at once; administrators can approve or take them down.
 - Research (调研): a reader asks a question and XABC researches the web and writes it up under the reader's pen name. Free and Pro have different daily allowances, and Pro readers can keep theirs private.
+- Saved: a signed-in reader keeps a story with the bookmark on its news card, read or article page, and finds it under the bookmark in the top bar; a saved story outlives the news retention.
 - Agent access: every account can generate a key; an agent that reads [`/llms.txt`](src/llms.txt) can read the site, write articles and add pictures. An administrator's key can also read the editorial back office and clean up articles.
 
 **Reference topics**
@@ -219,7 +220,7 @@ Public read endpoints. Responses support ETag and short-lived caching; private r
 | `GET /travel/{slug}`, `/travel/{slug}/moments?before=<next>`, `/travel/map.json` | Travel destinations, their moments by page, and the map |
 | `GET /sitemap.xml`, `GET /llms.txt` | The sitemap, and the instructions for agents |
 
-Except for sign-in, view counting and the payment callback, write endpoints need a signed-in session: accounts and personal topics are under `/api/auth/*` and `/api/me/*`, public-topic management under `/api/admin/*`, shares and research under `/api/articles*` and `/api/research*`, and plans, orders and the payment callback at `/api/plans`, `/api/orders` and `/api/webhooks/payment`. Free users read public content; Pro users can create up to 4 personal topics.
+Except for sign-in, view counting and the payment callback, write endpoints need a signed-in session: accounts, personal topics and saved stories are under `/api/auth/*` and `/api/me/*`, public-topic management under `/api/admin/*`, shares and research under `/api/articles*` and `/api/research*`, and plans, orders and the payment callback at `/api/plans`, `/api/orders` and `/api/webhooks/payment`. Free users read public content; Pro users can create up to 4 personal topics.
 
 **Agent keys**: an account can generate one key in the workspace's Share panel (shown once; generating a new key invalidates the previous one). Requests send `Authorization: Bearer xabc_…` and need no cookie or same-origin check. The key acts as the account's ordinary author: it creates, saves, illustrates, previews and submits the account's own shares and deletes its own articles, and every other write is refused. An administrator's key can also read the editorial back office under `/api/admin/` and delete anyone's article. How an agent should use it is in [`/llms.txt`](src/llms.txt). Administrator previews, personal topics and the details of each endpoint are in the [feature notes](docs/features.zh-CN.md#api-补充) (in Chinese).
 

@@ -1284,8 +1284,14 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
             )
         })
         .unwrap_or_default();
+    // Readers keep what is public; a preview has nothing to keep yet.
+    let keep = if mode == Mode::Public {
+        crate::site::bookmark(article.id)
+    } else {
+        String::new()
+    };
     let mut content = format!(
-        "{notice}<article class=\"read article\">{}<header class=read-heading>{crumb}<div class=read-title><h1>{}</h1>{copy}</div><div class=item-meta><a href=\"{}\">{}</a> · <time datetime=\"{}\">{updated}{}</time> · {views}</div>{asked}</header><div class=read-body>{body}</div></article>",
+        "{notice}<article class=\"read article\">{}<header class=read-heading>{crumb}<div class=read-title><h1>{}</h1>{copy}{keep}</div><div class=item-meta><a href=\"{}\">{}</a> · <time datetime=\"{}\">{updated}{}</time> · {views}</div>{asked}</header><div class=read-body>{body}</div></article>",
         // A profile's cover, its subject's portrait, stands for it on the lists, and so does an
         // event's, the first picture it shows; the page opens with the writer's own pictures.
         cover

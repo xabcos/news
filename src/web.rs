@@ -50,6 +50,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(digest::router())
         .merge(crate::reads::router())
         .merge(crate::articles::router())
+        .merge(crate::bookmarks::router())
         .merge(crate::llm::router())
         .merge(crate::travel::router())
         .merge(crate::catalog::router())

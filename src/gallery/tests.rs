@@ -571,6 +571,7 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     assert!(expires_at > Utc::now());
 
     crate::reading::tests::feed(&state).await;
+    crate::bookmarks::tests::kept(&state).await;
 
     ai_server.abort();
     origin_server.abort();

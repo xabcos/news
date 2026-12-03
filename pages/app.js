@@ -20,6 +20,8 @@ const ROLE_COOKIE = "news_role";
 const DAYS_LIMIT = 366;
 const PRELOAD_MARGIN = "0px 0px 70% 0px";
 const INSIGHT_ID = "insight";
+// 收藏: the reader's bookmarks, which /api/me/bookmarks answers in a digest's shape.
+const SAVED_ID = "saved";
 // The page's title as the server wrote it in the page's language; the XAI daily names itself.
 const TITLE = document.title;
 // The photograph gallery: rows of photographs at their own ratio, opened in a lightbox that
@@ -47,6 +49,7 @@ const TEXT = {
     fresh: "NEW", failed: "加载失败", retry: "重试",
     empty: "这一天还没有内容", latest: "查看最近有内容的一天",
     personalEmpty: "还没有可阅读的内容", manageTopics: "管理我的主题",
+    savedEmpty: "还没有收藏。点新闻卡片上的书签，把值得再看的留在这里。", savedSignedOut: "登录后查看收藏；在这台设备上标过的，登录后一并存进来。", signIn: "登录",
     insightEmpty: "XAI 日报将在今日生成后显示。", insightLabel: "XAI 日报",
     hotspots: "今日热点", gossip: "AI 圈热议", references: "参考来源", archive: "资料图", changes: "趋势分析", figures: "今日数字", watchSignals: "后续观察", coverSource: "原文",
     outlook: "机会与风险", angle: "看点", outlookKinds: { opportunity: "机会", employment: "就业", risk: "风险", action: "行动" }, sources: "来源",
@@ -59,6 +62,7 @@ const TEXT = {
     fresh: "NEW", failed: "Failed to load", retry: "Retry",
     empty: "Nothing collected for this day yet", latest: "Go to the latest day with content",
     personalEmpty: "Nothing to read yet", manageTopics: "Manage my topics",
+    savedEmpty: "Nothing saved yet. The bookmark on a story keeps it here.", savedSignedOut: "Sign in to see what you saved; stories marked on this device are kept once you do.", signIn: "Sign in",
     insightEmpty: "XAI Daily will appear after today's edition is generated.", insightLabel: "XAI Daily",
     hotspots: "Today’s headlines", gossip: "AI buzz", references: "References", archive: "Archive photo", changes: "Trend analysis", figures: "By the numbers", watchSignals: "Signals ahead", coverSource: "Source",
     outlook: "Opportunities & risks", angle: "Why it matters", outlookKinds: { opportunity: "Opportunity", employment: "Jobs", risk: "Risk", action: "Action" }, sources: "Sources",
@@ -93,7 +97,7 @@ const state = {
 };
 
 const el = {
-  tabs: $(".tabs"), lang: $(".tools [hreflang]"),
+  tabs: $(".tabs"), lang: $(".tools [hreflang]"), saved: $(".saved-link"),
   shell: $(".shell"), status: $("#status"), worth: $("#worth"), digest: $("#digest"), loadMore: $("#loadMore"),
 };
 const t = () => TEXT[state.lang];
@@ -261,6 +265,7 @@ function dayPath(day) {
 }
 
 function pagePath(day, topic, after) {
+  if (topic === SAVED_ID) return `/api/me/bookmarks?after=${after}`;
   const params = new URLSearchParams({ topic, day, limit: String(PAGE_LIMIT), after });
   return `${state.personal ? "/api/me/feed" : PublicPage.readPath("/digest")}?${params}`;
 }
@@ -310,6 +315,8 @@ function clearDigest() {
 async function load(silent = false) {
   loadWorth();
   if (state.topic === INSIGHT_ID) return loadInsight(silent);
+  // 收藏 changes only by its reader's hand, so nothing refreshes it behind them.
+  if (state.topic === SAVED_ID && silent) return;
   const controller = startLoad();
   const { signal } = controller;
   const epoch = ++state.epoch;
@@ -325,7 +332,18 @@ async function load(silent = false) {
   try {
     let digest;
     let days;
-    if (state.personal) {
+    if (state.topic === SAVED_ID) {
+      // Nobody signed in keeps none. What waited in this browser is kept first, and a reader
+      // who arrives here brings their own tabs, as on the daily.
+      await PublicPage.kept;
+      const [kept, catalog] = await Promise.all([
+        viewerRole() ? fetchJson("/api/me/bookmarks", { signal }) : { topics: [] },
+        state.personal && !state.topics.length ? personalCatalog(signal) : null,
+      ]);
+      if (catalog?.topics && epoch === state.epoch) state.topics = catalog.topics;
+      digest = kept;
+      days = [];
+    } else if (state.personal) {
       const payload = await fetchJson(`/api/me/feed${search({ limit: firstPageLimit() })}`, { signal });
       digest = payload.digest;
       days = payload.days;
@@ -548,7 +566,7 @@ async function loadMoreItems(sentinel) {
   try {
     const payload = await fetchJson(pagePath(digest.day, group.id, group.next), { signal: activeLoadController?.signal });
     if (timeline !== state.timeline || !sentinel.isConnected) return;
-    const page = (state.personal ? payload.digest : payload)?.topics?.find((entry) => entry.id === group.id);
+    const page = (payload.digest || payload).topics?.find((entry) => entry.id === group.id);
     const added = page ? appendPage(group, page) : [];
     if (!page) group.next = null;
     insertBefore(sentinel, added.map((item) => renderGroupItem(group, item)));
@@ -629,6 +647,7 @@ function renderTabs() {
   if (state.lang === "en") other.searchParams.delete("lang");
   else other.searchParams.set("lang", "en");
   el.lang?.setAttribute("href", `${other.pathname}${other.search}`);
+  el.saved?.setAttribute("aria-current", String(state.topic === SAVED_ID));
   el.tabs.querySelectorAll("[data-own]").forEach((tab) => tab.remove());
   if (state.personal) el.tabs.append(...state.topics.filter((topic) => topic.own).map(ownTab));
   // A tab that opens a page of its own may still name the topic whose feed this is.
@@ -1330,12 +1349,22 @@ function imageNewsCard(item) {
 }
 
 function totalItems(digest) {
-  return (digest?.topics || []).reduce((sum, group) => sum + (group.total || 0), 0);
+  // 收藏 counts what it shows.
+  return (digest?.topics || []).reduce((sum, group) => sum + (group.total ?? group.items.length), 0);
 }
 
 function emptyState(groups, day) {
   const box = document.createElement("div");
   box.className = "empty muted";
+  if (state.topic === SAVED_ID) {
+    box.append(viewerRole() ? t().savedEmpty : t().savedSignedOut);
+    if (!viewerRole()) {
+      box.append(document.createElement("br"), Object.assign(document.createElement("a"), {
+        className: "button button-secondary button-small", href: "/me/", textContent: t().signIn,
+      }));
+    }
+    return box;
+  }
   box.append(state.personal ? t().personalEmpty : t().empty);
   // A logged-in catalogue always contains public topics, so checking
   // `state.topics.length` here would hide the management link even when the
@@ -1368,12 +1397,15 @@ function card(item, reading = false) {
   // Only industry-level events (5): a 4 went to two items in five, too many to stand out.
   if (item.importance === 5) meta.append(span(t().top, "badge badge-top"));
   if (Date.parse(item.first_seen_at) > state.lastVisit) meta.append(span(t().fresh, "badge badge-new"));
+  meta.append(PublicPage.bookmark(item.id));
 
   const title = document.createElement("h3");
   title.className = "item-title";
   const link = document.createElement("a");
-  link.href = reading ? `/reads/${item.id}${state.lang === "en" ? "?lang=en" : ""}` : item.url;
-  if (!reading) {
+  // A read, or a kept story that is a page of ours, opens here; news opens where it was published.
+  const path = reading ? `/reads/${item.id}` : item.path;
+  link.href = path ? `${path}${state.lang === "en" ? "?lang=en" : ""}` : item.url;
+  if (!path) {
     link.target = "_blank";
     link.rel = "noopener noreferrer";
   }

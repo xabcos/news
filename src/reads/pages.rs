@@ -331,12 +331,13 @@ async fn detail(
         choose(en, "累计阅读次数", "Total page views")
     );
     let mut content = format!(
-        "<article class=read><header class=read-heading><div class=item-meta><time datetime=\"{}\">{}</time></div><div class=read-title><h1>{}</h1>{views}</div><p class=read-deck>{}</p><div class=item-meta><span>{}</span><span>·</span><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></div></header><div class=read-body lang=\"{}\">{}</div>",
+        "<article class=read><header class=read-heading><div class=item-meta><time datetime=\"{}\">{}</time></div><div class=read-title><h1>{}</h1>{views}{}</div><p class=read-deck>{}</p><div class=item-meta><span>{}</span><span>·</span><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></div></header><div class=read-body lang=\"{}\">{}</div>",
         item.first_seen_at.to_rfc3339(),
         item.first_seen_at
             .with_timezone(&state.config.timezone)
             .format("%Y-%m-%d"),
         crate::site::headline(title),
+        crate::site::bookmark(id),
         escape(summary),
         choose(en, "原文", "Source"),
         escape(&item.url),

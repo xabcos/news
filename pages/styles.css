@@ -165,7 +165,8 @@ p { margin-top: 0; }
 .tools .button-small { padding: .25rem .55rem; font-size: .76rem; }
 .space-link { text-decoration: none; }
 /* The source on GitHub, right of the language switch; phones keep the room for the tabs. */
-.tools .source-link { padding: .25rem .4rem; }
+.tools :is(.source-link, .saved-link) { padding: .25rem .4rem; }
+.saved-link[aria-current="true"] { color: var(--primary-strong); }
 @media (max-width: 560px) { .tools .source-link { display: none; } }
 
 .public .shell { max-width: 46rem; margin: 0 auto; padding: .75rem 1.25rem 3rem; }
@@ -391,6 +392,45 @@ p { margin-top: 0; }
   .item:not(.image-news-card) > .item-tags { position: absolute; top: 1.42rem; left: calc(100% + 2rem); width: 10rem; margin: 0; }
   .feed .back-to-top { --clear: 15.75rem; }
 }
+/* 收藏's switch on a story's card and page (public.js): outlined until its reader keeps the
+   story, then filled. A card shows it when pointed at; a kept story's stays. */
+.bookmark {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  margin: -.45rem -.4rem -.45rem auto;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: var(--muted);
+  background: none;
+  cursor: pointer;
+  transition: opacity .2s ease, color .18s ease;
+}
+.bookmark[aria-pressed="true"] { color: var(--primary); }
+.bookmark[aria-pressed="true"] svg { fill: currentColor; }
+@media (hover: hover) {
+  .bookmark:hover { color: var(--primary-strong); }
+  .item .bookmark[aria-pressed="false"] { opacity: 0; }
+  .item:hover .bookmark, .item .bookmark:focus-visible { opacity: 1; }
+}
+/* A line the page says at its foot and takes back by itself (public.js). */
+.note {
+  position: fixed;
+  z-index: 20;
+  inset: auto 1rem calc(1.25rem + env(safe-area-inset-bottom, 0px));
+  width: fit-content;
+  margin-inline: auto;
+  padding: .6rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--surface-solid);
+  box-shadow: var(--shadow-small);
+  font-size: .85rem;
+}
+.note a { margin-left: .5rem; color: var(--primary-strong); }
 .empty { padding: 3rem 1rem; text-align: center; }
 .empty .button { margin-top: .8rem; }
 

@@ -3,6 +3,7 @@
 mod ai;
 mod articles;
 mod auth;
+mod bookmarks;
 mod catalog;
 pub mod config;
 mod digest;

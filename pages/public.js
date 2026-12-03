@@ -9,10 +9,100 @@
   // administrator reads the preview, which also holds what readers can't see yet.
   const readPath = (path) => role() === "admin" && !path.startsWith(preview) ? `${preview}${path}` : path;
 
+  // 收藏. A reader keeps a story with the bookmark on its card or its page. The account holds
+  // what is kept, and a page, the same for everyone, learns it from /api. What a reader marks
+  // before signing in waits in this browser and is kept once they have.
+  const WAITING = "news.saved";
+  const english = document.documentElement.lang === "en";
+  const BOOKMARK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+  const waiting = () => {
+    try { return JSON.parse(localStorage.getItem(WAITING)) || []; } catch { return []; }
+  };
+  const kept = new Set(waiting());
+  const store = (id, on) => fetch(`/api/me/bookmarks/${id}`, { method: on ? "PUT" : "DELETE" }).catch(() => null);
+  const dress = (button) => {
+    button.innerHTML = BOOKMARK;
+    button.title = english ? "Save" : "收藏";
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-pressed", String(kept.has(button.dataset.bookmark)));
+    return button;
+  };
+  const dressAll = () => document.querySelectorAll("button[data-bookmark]").forEach(dress);
+
+  // A line at the foot of the page that leaves by itself, with the way in when signing in helps.
+  let note = null;
+  function tell(text, signIn = "") {
+    note ||= document.body.appendChild(Object.assign(document.createElement("div"), { className: "note" }));
+    note.setAttribute("role", "status");
+    note.replaceChildren(text, ...(signIn ? [Object.assign(document.createElement("a"), { href: "/me/", textContent: signIn })] : []));
+    note.hidden = false;
+    clearTimeout(note.timer);
+    note.timer = setTimeout(() => { note.hidden = true; }, 5000);
+  }
+
+  // What the account keeps, once it is known; a mark made sooner waits for it.
+  let known = Promise.resolve();
+
+  // The mark changes at once and settles on the server's answer.
+  async function toggle(id) {
+    await known;
+    const on = !kept.has(id);
+    const mark = (on) => {
+      kept[on ? "add" : "delete"](id);
+      dressAll();
+    };
+    mark(on);
+    const answer = role() ? await store(id, on) : { status: 401 };
+    if (answer?.ok) return;
+    if (answer?.status === 401) {
+      // Nobody is signed in, or no longer: the mark waits here.
+      const ids = waiting().filter((other) => other !== id).concat(on ? id : []).slice(-50);
+      try { localStorage.setItem(WAITING, JSON.stringify(ids)); } catch { /* It lasts while the page does. */ }
+      if (on) tell(english ? "Sign in to keep it; it waits on this device meanwhile." : "登录后存进收藏，这条先帮你留着。", english ? "Sign in" : "登录");
+      return;
+    }
+    mark(!on);
+    const told = await answer?.json().catch(() => null);
+    tell(told?.error?.message || (english ? "Couldn't save it. Try again." : "没有存上，请重试。"));
+  }
+
+  function bookmarks() {
+    dressAll();
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-bookmark]");
+      if (button) toggle(button.dataset.bookmark);
+    });
+    if (role()) known = account();
+  }
+
+  async function account() {
+    const waited = waiting();
+    const answers = await Promise.all(waited.map((id) => store(id, true)));
+    // Kept, gone meanwhile, or the account is full: the rest wait for another visit.
+    const left = waited.filter((_, index) => !(answers[index]?.ok || [404, 409].includes(answers[index]?.status)));
+    if (waited.length) {
+      try { localStorage.setItem(WAITING, JSON.stringify(left)); } catch { /* Keeping them again changes nothing. */ }
+    }
+    const answer = await fetch("/api/me/bookmarks/ids").catch(() => null);
+    if (!answer?.ok) return;
+    for (const id of (await answer.json()).ids) kept.add(id);
+    dressAll();
+  }
+
   // Shared by the news feed and server-rendered public pages.
   window.PublicPage = {
     role,
     readPath,
+    // Settles once the account's bookmarks are known, those that waited in this browser kept.
+    get kept() { return known; },
+    // 收藏's switch for the story `id`, as a card carries it.
+    bookmark(id) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bookmark";
+      button.dataset.bookmark = id;
+      return dress(button);
+    },
     // An external link opened in a new tab, or null for anything but plain http(s).
     link(url, label, title = "") {
       try {
@@ -175,6 +265,7 @@
     },
 
     init({ canSwipe = () => true } = {}) {
+      bookmarks();
       const topbar = document.querySelector(".topbar");
       const backToTop = document.querySelector("#backToTop");
       let last = window.scrollY;
