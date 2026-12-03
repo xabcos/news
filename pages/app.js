@@ -49,6 +49,7 @@ const TEXT = {
     fresh: "NEW", failed: "加载失败", retry: "重试",
     empty: "这一天还没有内容", latest: "查看最近有内容的一天",
     personalEmpty: "还没有可阅读的内容", manageTopics: "管理我的主题",
+    savedSearch: "搜索收藏", savedNone: "收藏里没有找到",
     savedEmpty: "还没有收藏。点新闻卡片上的书签，把值得再看的留在这里。", savedSignedOut: "登录后查看收藏；在这台设备上标过的，登录后一并存进来。", signIn: "登录",
     insightEmpty: "XAI 日报将在今日生成后显示。", insightLabel: "XAI 日报",
     hotspots: "今日热点", gossip: "AI 圈热议", references: "参考来源", archive: "资料图", changes: "趋势分析", figures: "今日数字", watchSignals: "后续观察", coverSource: "原文",
@@ -62,6 +63,7 @@ const TEXT = {
     fresh: "NEW", failed: "Failed to load", retry: "Retry",
     empty: "Nothing collected for this day yet", latest: "Go to the latest day with content",
     personalEmpty: "Nothing to read yet", manageTopics: "Manage my topics",
+    savedSearch: "Search saved", savedNone: "Nothing saved matches",
     savedEmpty: "Nothing saved yet. The bookmark on a story keeps it here.", savedSignedOut: "Sign in to see what you saved; stories marked on this device are kept once you do.", signIn: "Sign in",
     insightEmpty: "XAI Daily will appear after today's edition is generated.", insightLabel: "XAI Daily",
     hotspots: "Today’s headlines", gossip: "AI buzz", references: "References", archive: "Archive photo", changes: "Trend analysis", figures: "By the numbers", watchSignals: "Signals ahead", coverSource: "Source",
@@ -77,6 +79,8 @@ const state = {
   lang: initial.get("lang") === "en" ? "en" : "zh",
   topic: initial.get("topic") || "",
   day: initial.get("day") || "",
+  // What 收藏 is searched for.
+  q: initial.get("q") || "",
   topics: [],
   days: [],
   // One digest per loaded day; navigation/reload starts a fresh, bounded timeline.
@@ -147,6 +151,7 @@ async function init() {
     const params = new URLSearchParams(location.search);
     state.topic = params.get("topic") || "";
     state.day = state.topic === INSIGHT_ID ? "" : params.get("day") || "";
+    state.q = params.get("q") || "";
     renderTabs();
     load();
   });
@@ -242,6 +247,7 @@ function search(extra = {}) {
   const params = new URLSearchParams();
   if (state.topic) params.set("topic", state.topic);
   if (state.day) params.set("day", state.day);
+  if (state.q && state.topic === SAVED_ID) params.set("q", state.q);
   Object.entries(extra).forEach(([key, value]) => params.set(key, value));
   const query = params.toString();
   return query ? `?${query}` : "";
@@ -265,7 +271,7 @@ function dayPath(day) {
 }
 
 function pagePath(day, topic, after) {
-  if (topic === SAVED_ID) return `/api/me/bookmarks?after=${after}`;
+  if (topic === SAVED_ID) return `/api/me/bookmarks?${new URLSearchParams({ after, q: state.q })}`;
   const params = new URLSearchParams({ topic, day, limit: String(PAGE_LIMIT), after });
   return `${state.personal ? "/api/me/feed" : PublicPage.readPath("/digest")}?${params}`;
 }
@@ -337,7 +343,7 @@ async function load(silent = false) {
       // who arrives here brings their own tabs, as on the daily.
       await PublicPage.kept;
       const [kept, catalog] = await Promise.all([
-        viewerRole() ? fetchJson("/api/me/bookmarks", { signal }) : { topics: [] },
+        viewerRole() ? fetchJson(`/api/me/bookmarks?${new URLSearchParams({ q: state.q })}`, { signal }) : { topics: [] },
         state.personal && !state.topics.length ? personalCatalog(signal) : null,
       ]);
       if (catalog?.topics && epoch === state.epoch) state.topics = catalog.topics;
@@ -1061,12 +1067,30 @@ function renderDayBlock(digest, showDayHeading = true) {
     divider.append(title);
     block.append(divider);
   }
+  if (state.topic === SAVED_ID && viewerRole()) block.append(savedSearch());
   if (!totalItems(digest)) {
     block.append(emptyState(digest.topics || [], digest.day));
     return block;
   }
   block.append(...renderGroups(digest));
   return block;
+}
+
+// 收藏's search box: its words go into the address, so a search can be gone back from.
+function savedSearch() {
+  const form = document.createElement("form");
+  form.className = "saved-search";
+  form.role = "search";
+  const input = Object.assign(document.createElement("input"), {
+    type: "search", value: state.q, maxLength: 40, placeholder: t().savedSearch, enterKeyHint: "search",
+  });
+  input.setAttribute("aria-label", t().savedSearch);
+  form.append(input);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    navigate({ q: input.value.trim() });
+  });
+  return form;
 }
 
 function renderGroups(digest) {
@@ -1357,7 +1381,7 @@ function emptyState(groups, day) {
   const box = document.createElement("div");
   box.className = "empty muted";
   if (state.topic === SAVED_ID) {
-    box.append(viewerRole() ? t().savedEmpty : t().savedSignedOut);
+    box.append(!viewerRole() ? t().savedSignedOut : state.q ? t().savedNone : t().savedEmpty);
     if (!viewerRole()) {
       box.append(document.createElement("br"), Object.assign(document.createElement("a"), {
         className: "button button-secondary button-small", href: "/me/", textContent: t().signIn,

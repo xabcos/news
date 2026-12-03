@@ -5,7 +5,7 @@
 use crate::{
     auth::User,
     error::{ApiQuery, AppError, Result},
-    site::{next_page, parse_after},
+    site::{containing, next_page, parse_after, search_words},
     state::AppState,
 };
 use axum::{
@@ -119,17 +119,21 @@ async fn ids(State(state): State<AppState>, user: User) -> Result<Json<Value>> {
 #[derive(Deserialize)]
 struct Page {
     after: Option<String>,
+    q: Option<String>,
 }
 
 /// The reader's bookmarks, newest first; `next` comes back as `after`. A story hidden or
 /// withdrawn is left out while it is; a page of this site that is gone stays out, and a news
-/// item pruned since lives on as its card.
+/// item pruned since lives on as its card. `q` keeps the cards that hold each of its words, in
+/// either language's title or summary or in the source.
 async fn list(
     State(state): State<AppState>,
     user: User,
     ApiQuery(page): ApiQuery<Page>,
 ) -> Result<Json<Value>> {
     let after = page.after.as_deref().map(parse_after).transpose()?;
+    let words = search_words(page.q.as_deref());
+    let patterns: Vec<String> = words.split_whitespace().map(containing).collect();
     let mut rows: Vec<(Value, DateTime<Utc>, Uuid)> = sqlx::query_as(
         "SELECT b.card || jsonb_build_object('saved_at', b.saved_at), b.saved_at, b.target
          FROM bookmarks b
@@ -139,6 +143,8 @@ async fn list(
          WHERE b.user_id = $1
            AND COALESCE(a.status = 'published' AND u.status, NOT i.hidden, NOT b.card ? 'path')
            AND ($2::timestamptz IS NULL OR (b.saved_at, b.target) < ($2, $3::uuid))
+           AND concat_ws(' ', b.card->>'title', b.card->>'title_en', b.card->>'summary',
+                   b.card->>'summary_en', b.card->>'source') ILIKE ALL($5)
          ORDER BY b.saved_at DESC, b.target DESC
          LIMIT $4",
     )
@@ -146,6 +152,7 @@ async fn list(
     .bind(after.map(|(time, _)| time))
     .bind(after.map(|(_, id)| id))
     .bind(PAGE as i64 + 1)
+    .bind(patterns)
     .fetch_all(&state.pool)
     .await?;
     let next = next_page(&mut rows, PAGE, |&(_, saved_at, target)| (saved_at, target));
@@ -380,6 +387,10 @@ pub(crate) mod tests {
             .map(|item| item["title"].as_str().unwrap())
             .collect();
         assert_eq!(rest, ["Story 1", "Story 0"]);
+        // A search keeps the cards that hold every word, whatever their case.
+        let found = read_json("/api/me/bookmarks?q=story%2031".into(), &collector).await;
+        let found = found["topics"][0]["items"].as_array().unwrap();
+        assert_eq!((found.len(), &found[0]["title"]), (1, &"Story 31".into()));
         let key = format!("xabc_{}", Uuid::new_v4().simple());
         sqlx::query("UPDATE users SET key_hash=$2 WHERE id=$1")
             .bind(collector_id)

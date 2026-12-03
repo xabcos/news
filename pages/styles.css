@@ -416,6 +416,9 @@ p { margin-top: 0; }
   .item .bookmark[aria-pressed="false"] { opacity: 0; }
   .item:hover .bookmark, .item .bookmark:focus-visible { opacity: 1; }
 }
+.saved-search { margin: .5rem 0 .25rem; }
+.saved-search input { width: min(100%, 15rem); padding: .3rem .85rem; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-solid); color: inherit; font-size: 1rem; }
+.saved-search input:focus { border-color: var(--primary); outline: none; }
 /* A line the page says at its foot and takes back by itself (public.js). */
 .note {
   position: fixed;

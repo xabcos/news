@@ -59,7 +59,7 @@
 
 ## 读自己的收藏：带上密钥
 
-- `GET /api/me/bookmarks`：这个账户在站上收藏的新闻与文章，新收藏的在前，形状同 `/digest` 的一个栏目：`topics[0].items`，取下一页把 `topics[0].next` 交给 `after`；带 `path` 的是本站的页面，其余看 `url`。密钥只读收藏，不能增删
+- `GET /api/me/bookmarks`：这个账户在站上收藏的新闻与文章，新收藏的在前，形状同 `/digest` 的一个栏目：`topics[0].items`，取下一页把 `topics[0].next` 交给 `after`；带 `path` 的是本站的页面，其余看 `url`；`?q=` 搜索标题、摘要与来源。密钥只读收藏，不能增删
 
 ## 读编辑后台：管理员的密钥
 
