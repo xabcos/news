@@ -185,7 +185,7 @@ See [`.env.example`](.env.example) for a complete example.
 | `AI_WRITING_MODEL` | `gpt-6.1-terra` | The model XABC writes shares, commentary, profiles, trackers and reviews with |
 | `AI_IMAGE_MODEL` | `gpt-image-2.6-flare` | The image model XABC draws illustrations and covers with |
 | `AI_FALLBACK_MODEL` | empty | The model asked instead when a grok request still has no completed answer after its retries, for example `gpt-6.1-terra`; empty means none (rules in [DESIGN](DESIGN.md)) |
-| `NEWS_TIMEZONE` / `NEWS_BRIEFING_TIME` | `Asia/Shanghai` / `06:00` | The day boundary and the briefing's cut-off time |
+| `NEWS_BRIEFING_TIME` | `06:00` | The briefing's cut-off time (Beijing time, which also sets the day boundary) |
 | `NEWS_SCHEDULER_ENABLED` | `true` | Automatic collection and briefing schedule |
 | `NEWS_FETCH_TIMEOUT_SECS` / `NEWS_MAX_CONCURRENT_RUNS` | `1800` / `2` | Request timeout, and how many collection and generation runs go at once |
 | `NEWS_RETENTION_DAYS` | `128` | Days news is kept |
@@ -239,7 +239,7 @@ Except for sign-in, view counting and the payment callback, write endpoints need
 ## Repository layout
 
 ```text
-src/                     Rust service (Axum + sqlx)
+src/                     Rust service (Axum + tokio-postgres)
 ├── runner.rs fetch.rs   Topic scheduling and AI collection
 ├── insight/             XAI Daily
 ├── articles/            Shares, research, and the XABC / XAI writers (People, Tracker, Reviews, handbook)

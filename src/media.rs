@@ -6,11 +6,12 @@
 //! image URL is retained in the stored metadata so a later startup can renew it.
 
 use crate::{
+    clock::Day,
+    db::{Db, row},
     error::{AppError, Result},
     fetch::NewsImage,
     state::AppState,
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header,
@@ -20,15 +21,21 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{sync::OwnedSemaphorePermit, task::JoinSet, time::Instant};
 use url::Url;
 use uuid::Uuid;
 
 /// Mirrored copies are renewed this long before tmpfile expires them.
-pub(crate) const RENEW_BEFORE: TimeDelta = TimeDelta::hours(6);
+pub(crate) const RENEW_BEFORE: Duration = Duration::from_hours(6);
 /// News images of this many recent days are renewed, even after a copy has lapsed.
-const RENEW_DAYS: i64 = 7;
+const RENEW_DAYS: i32 = 7;
 /// How long one batch of image jobs may take: an image model draws a picture in half a minute,
 /// and a slow origin still gets room.
 const IMAGE_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -48,21 +55,26 @@ const MIN_BYTES_PER_KILOPIXEL: u64 = 10;
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub(crate) struct UploadResponse {
     pub direct_link: String,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub expires_at: SystemTime,
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct StoredImageRow {
-    id: Uuid,
-    topic_id: String,
-    day: chrono::NaiveDate,
-    image: Value,
+row! {
+    #[derive(Debug)]
+    struct StoredImageRow {
+        id: Uuid,
+        topic_id: String,
+        day: Day,
+        image: Value,
+    }
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct StoredPayloadRow {
-    id: Uuid,
-    payload: Value,
+row! {
+    #[derive(Debug)]
+    struct StoredPayloadRow {
+        id: Uuid,
+        payload: Value,
+    }
 }
 
 /// Image jobs share `image_slots` and one batch budget. Each job owns its slot permit, so
@@ -229,7 +241,7 @@ pub(crate) async fn upload_image(
             return None;
         }
     };
-    if uploaded.expires_at <= Utc::now() {
+    if uploaded.expires_at <= SystemTime::now() {
         tracing::debug!("tmpfile returned an expired image link");
         return None;
     }
@@ -598,7 +610,7 @@ fn is_fresh_tmpfile_url(state: &AppState, image: &NewsImage) -> bool {
     same_origin(&image_url, &state.config.tmpfile_base_url)
         && image
             .expires_at
-            .is_some_and(|expires_at| expires_at > Utc::now() + RENEW_BEFORE)
+            .is_some_and(|expires_at| expires_at > SystemTime::now() + RENEW_BEFORE)
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {
@@ -636,39 +648,36 @@ fn extension_for(content_type: &str) -> &'static str {
 /// catalogue keeps, 𝑮𝒂𝒅𝒈𝒆𝒕𝒔' reviews and shares and every entry's pictures, joins once a copy
 /// is due, ahead of the recent days, until a week past expiry.
 pub async fn startup_sync(state: &AppState) -> Result<()> {
-    let keep_from = state.digest.today() - chrono::Duration::days(RENEW_DAYS);
-    let rows = sqlx::query_as::<_, StoredImageRow>(
+    let keep_from = Day::today() - RENEW_DAYS;
+    let renew_before = RENEW_BEFORE.as_secs() as i64;
+    let rows = state.pool.all::<StoredImageRow>(
         "SELECT items.id, items.topic_id, items.day, items.image FROM items JOIN topics ON topics.id = items.topic_id
          WHERE items.image IS NOT NULL AND topics.owner_user_id IS NULL
-           AND (items.day >= $1 OR (items.image->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + $2
+           AND (items.day >= $1 OR (items.image->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + ($2::bigint * INTERVAL '1 second')
                AND items.topic_id = ANY($3)
                AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.item_id = items.id AND c.role <> 'news'))
          ORDER BY items.day >= $1, items.day DESC LIMIT 500",
+        &[&keep_from, &renew_before, &crate::catalog::KEPT_TOPICS.as_slice()],
     )
-    .bind(keep_from)
-    .bind(RENEW_BEFORE)
-    .bind(crate::catalog::KEPT_TOPICS)
-    .fetch_all(&state.pool)
     .await?;
     // An entry's cover, then its official pictures.
-    let entries = sqlx::query_as::<_, (Uuid, Value)>(
+    let entries = state.pool.all::<(Uuid, Value)>(
         "SELECT id, jsonb_build_array(image) || images FROM catalog_entries
          WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_build_array(image) || images) picture
-             WHERE (picture->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + $1)
+             WHERE (picture->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + ($1::bigint * INTERVAL '1 second'))
          LIMIT 100",
+        &[&renew_before],
     )
-    .bind(RENEW_BEFORE)
-    .fetch_all(&state.pool)
     .await?;
-    let covers = sqlx::query_as::<_, StoredPayloadRow>(
+    let covers = state.pool.all::<StoredPayloadRow>(
         "SELECT runs.id, runs.payload FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id IS NULL AND jsonb_typeof(runs.payload->'cover') = 'object' AND runs.started_at >= NOW() - INTERVAL '7 days'",
+        &[],
     )
-    .fetch_all(&state.pool)
     .await?;
-    let insights = sqlx::query_as::<_, StoredPayloadRow>(
+    let insights = state.pool.all::<StoredPayloadRow>(
         "SELECT id, payload FROM ai_insights WHERE status = 'ok' AND started_at >= NOW() - INTERVAL '7 days' ORDER BY started_at DESC",
+        &[],
     )
-    .fetch_all(&state.pool)
     .await?;
     let positions = insights
         .iter()
@@ -694,7 +703,8 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
     let mut changed_topics = std::collections::HashSet::new();
     let mut insight_changed = false;
     // Network work is finished. Persist image URLs and feed versions atomically.
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
     for (row, positions) in insights.into_iter().zip(positions) {
         let mut payload = row.payload;
         let mut changed = false;
@@ -704,10 +714,11 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
             }
         }
         if changed {
-            sqlx::query("UPDATE ai_insights SET payload = $2 WHERE id = $1")
-                .bind(row.id)
-                .bind(payload)
-                .execute(&mut *tx)
+            transaction
+                .run(
+                    "UPDATE ai_insights SET payload = $2 WHERE id = $1",
+                    &[&row.id, &payload],
+                )
                 .await?;
             insight_changed = true;
         }
@@ -720,10 +731,11 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
         if row.image == value {
             continue;
         }
-        sqlx::query("UPDATE items SET image = $2 WHERE id = $1")
-            .bind(row.id)
-            .bind(value)
-            .execute(&mut *tx)
+        transaction
+            .run(
+                "UPDATE items SET image = $2 WHERE id = $1",
+                &[&row.id, &value],
+            )
             .await?;
         changed_topics.insert((row.topic_id, row.day));
     }
@@ -737,10 +749,11 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
             continue;
         }
         payload["cover"] = value;
-        sqlx::query("UPDATE runs SET payload = $2 WHERE id = $1")
-            .bind(row.id)
-            .bind(payload)
-            .execute(&mut *tx)
+        transaction
+            .run(
+                "UPDATE runs SET payload = $2 WHERE id = $1",
+                &[&row.id, &payload],
+            )
             .await?;
     }
     for (id, pictures) in entries {
@@ -756,27 +769,28 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
             })
             .collect::<serde_json::Result<Vec<_>>>()?;
         // A guide written meanwhile keeps its newer pictures.
-        sqlx::query(
-            "UPDATE catalog_entries SET image = NULLIF($3->0, 'null'), images = $3 - 0
-                     WHERE id = $1 AND jsonb_build_array(image) || images = $2",
-        )
-        .bind(id)
-        .bind(pictures)
-        .bind(Value::from(renewed))
-        .execute(&mut *tx)
-        .await?;
+        transaction
+            .run(
+                "UPDATE catalog_entries SET image = NULLIF($3::jsonb->0, 'null'), images = $3::jsonb - 0
+                 WHERE id = $1 AND jsonb_build_array(image) || images = $2",
+                &[&id, &pictures, &Value::from(renewed)],
+            )
+            .await?;
     }
     if !changed_topics.is_empty() {
         let topics = changed_topics
             .iter()
             .map(|(topic, _)| topic.as_str())
             .collect::<Vec<_>>();
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = ANY($1)")
-            .bind(topics)
-            .execute(&mut *tx)
+        transaction
+            .run(
+                "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = ANY($1)",
+                &[&topics],
+            )
             .await?;
     }
-    tx.commit().await?;
+    transaction.commit().await?;
+    drop(client);
     if insight_changed {
         state.insight.invalidate();
     }

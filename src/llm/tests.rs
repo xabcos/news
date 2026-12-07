@@ -483,8 +483,8 @@ fn the_request_schema_is_strict_and_bounded_by_the_inputs() {
         last_run_at: None,
         last_status: None,
         consecutive_failures: 0,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: std::time::SystemTime::now(),
+        updated_at: std::time::SystemTime::now(),
     };
     let pages = [deepseek()];
     let body = super::extract::request(
@@ -529,18 +529,13 @@ fn the_request_schema_is_strict_and_bounded_by_the_inputs() {
 #[tokio::test]
 #[ignore = "requires NEWS_LLM_TEST_DATABASE_URL and local test configuration"]
 async fn postgres_llm_catalog_import_changes_and_pages() {
+    use crate::db::Db;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     let database_url =
         std::env::var("NEWS_LLM_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let name: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(name.starts_with("news_llm_test"));
-    pool.close().await;
+    crate::db::assert_disposable(&database_url, "news_llm_test");
     let mut config = crate::config::Config::from_env().unwrap();
     config.database_url = database_url;
     config.redis_addr = None;
@@ -556,27 +551,20 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
         "UPDATE llm_vendors SET enabled = (id = 'deepseek'), held_since = NULL,
             state = CASE WHEN id = 'deepseek' THEN 'active' ELSE state END",
     ] {
-        sqlx::query(reset).execute(&state.pool).await.unwrap();
+        state.pool.run(reset, &[]).await.unwrap();
     }
-    sqlx::query("TRUNCATE sessions")
-        .execute(&state.pool)
+    state.pool.run("TRUNCATE sessions", &[]).await.unwrap();
+    state.pool.run("DELETE FROM users", &[]).await.unwrap();
+    let admin: i64 = state
+        .pool
+        .value(
+            "INSERT INTO users (email, role) VALUES ('admin@llm.example.test', 'admin') RETURNING id",
+            &[],
+        )
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users")
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    let admin: i64 = sqlx::query_scalar(
-        "INSERT INTO users (email, role) VALUES ('admin@llm.example.test', 'admin') RETURNING id",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
     let token = format!("test-llm-{}", uuid::Uuid::new_v4());
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')")
-        .bind(Sha256::digest(token.as_bytes()).to_vec())
-        .bind(admin)
-        .execute(&state.pool)
+    state.pool.run("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')", &[&Sha256::digest(token.as_bytes()).to_vec(), &admin])
         .await
         .unwrap();
     let cookie = format!("{}={token}", state.config.session_cookie_name);
@@ -787,8 +775,9 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
         .await
         .unwrap();
     assert_eq!(changes, 1);
-    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM llm_changes ORDER BY id")
-        .fetch_all(&state.pool)
+    let kinds: Vec<String> = state
+        .pool
+        .values("SELECT kind FROM llm_changes ORDER BY id", &[])
         .await
         .unwrap();
     assert_eq!(kinds, ["price", "added", "removed"]);
@@ -800,12 +789,14 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
         &["| 模型 | deepseek-v6 |"],
     ));
     let held = || async {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT held_since IS NOT NULL FROM llm_vendors WHERE id = 'deepseek'",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .unwrap()
+        state
+            .pool
+            .value::<bool>(
+                "SELECT held_since IS NOT NULL FROM llm_vendors WHERE id = 'deepseek'",
+                &[],
+            )
+            .await
+            .unwrap()
     };
     let withdraw = || {
         super::store::apply(
@@ -819,22 +810,26 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
     };
     assert_eq!(withdraw().await.unwrap(), 0);
     assert!(held().await);
-    sqlx::query(
-        "UPDATE llm_vendors SET held_since = NOW() - INTERVAL '8 days' WHERE id = 'deepseek'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE llm_vendors SET held_since = NOW() - INTERVAL '8 days' WHERE id = 'deepseek'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(withdraw().await.unwrap(), 2);
     assert!(!held().await);
 
     // A provider its pages have not confirmed for two weeks leaves with its models.
-    sqlx::query(
-        "UPDATE llm_vendors SET verified_at = NOW() - INTERVAL '15 days' WHERE id = 'deepseek'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE llm_vendors SET verified_at = NOW() - INTERVAL '15 days' WHERE id = 'deepseek'",
+            &[],
+        )
+        .await
+        .unwrap();
     let stale = super::store::vendors(&state, super::store::Selection::Stale)
         .await
         .unwrap();
@@ -877,8 +872,12 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
     assert!(overview["changes"][0]["model_id"].is_null());
 
     // The weekly pass finds it again: it returns with the pages it was read from.
-    sqlx::query("UPDATE llm_vendors SET checked_at = NULL WHERE id = 'deepseek'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE llm_vendors SET checked_at = NULL WHERE id = 'deepseek'",
+            &[],
+        )
         .await
         .unwrap();
     let waiting = super::store::vendors(&state, super::store::Selection::Waiting)
@@ -909,21 +908,29 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
         html.contains("恢复收录 · 1 个模型") && html.contains("¥9.00"),
         "{html}"
     );
-    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM llm_changes ORDER BY id")
-        .fetch_all(&state.pool)
+    let kinds: Vec<String> = state
+        .pool
+        .values("SELECT kind FROM llm_changes ORDER BY id", &[])
         .await
         .unwrap();
     assert_eq!(kinds, ["vendor_removed", "vendor_added"]);
-    let urls: Vec<String> =
-        sqlx::query_scalar("SELECT url FROM llm_sources WHERE vendor_id = 'deepseek'")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
+    let urls: Vec<String> = state
+        .pool
+        .values(
+            "SELECT url FROM llm_sources WHERE vendor_id = 'deepseek'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(urls, [deepseek().url]);
 
     // A change is news for a day, then it is gone from the page, the JSON and the feed.
-    sqlx::query("UPDATE llm_changes SET detected_at = detected_at - INTERVAL '25 hours'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE llm_changes SET detected_at = detected_at - INTERVAL '25 hours'",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(super::prune(&state).await.unwrap(), 2);
@@ -946,12 +953,14 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
         .unwrap();
     assert!(data["changes"].as_array().unwrap().is_empty());
     // A withdrawn model leaves with its last change.
-    sqlx::query(
-        "UPDATE llm_models SET removed_at = NOW() - INTERVAL '25 hours' WHERE vendor_id = 'deepseek'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE llm_models SET removed_at = NOW() - INTERVAL '25 hours' WHERE vendor_id = 'deepseek'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(super::prune(&state).await.unwrap(), 1);
 
     // Providers from the news wait as candidates and are forgotten if never listed.
@@ -988,12 +997,14 @@ async fn postgres_llm_catalog_import_changes_and_pages() {
             Some(Currency::Cny)
         )]
     );
-    sqlx::query(
-        "UPDATE llm_vendors SET state_changed_at = NOW() - INTERVAL '57 days' WHERE id = 'xiaomi-mimo'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE llm_vendors SET state_changed_at = NOW() - INTERVAL '57 days' WHERE id = 'xiaomi-mimo'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(super::prune(&state).await.unwrap(), 1);
     assert!(
         !super::store::known(&state)

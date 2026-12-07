@@ -5,7 +5,13 @@
 //! named there too. A guide that fails is tried again in later runs, at most three times.
 
 use super::{TOPIC_ID, place::fold};
-use crate::{error::Result, fetch::Usage, state::AppState, topics::Topic};
+use crate::{
+    db::{Db, row},
+    error::Result,
+    fetch::Usage,
+    state::AppState,
+    topics::Topic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -114,14 +120,15 @@ pub(crate) struct Reference {
     pub url: String,
 }
 
-#[derive(sqlx::FromRow)]
-struct Pending {
-    id: String,
-    name: String,
-    name_en: String,
-    voyage: String,
-    wiki_zh: Option<String>,
-    wiki_en: Option<String>,
+row! {
+    struct Pending {
+        id: String,
+        name: String,
+        name_en: String,
+        voyage: String,
+        wiki_zh: Option<String>,
+        wiki_en: Option<String>,
+    }
 }
 
 struct Material {
@@ -153,20 +160,22 @@ pub(super) async fn write(
 ) -> Result<Vec<Value>> {
     // A destination photographed again gets fresh tries, first in line: people go there, and a
     // failed guide often succeeds on another try.
-    sqlx::query("UPDATE travel_places SET guide_attempts = 0 WHERE id = ANY($1) AND guide IS NULL")
-        .bind(first)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE travel_places SET guide_attempts = 0 WHERE id = ANY($1) AND guide IS NULL",
+            &[&first],
+        )
         .await?;
-    let pending = sqlx::query_as::<_, Pending>(
-        "SELECT id, name, name_en, voyage, wiki_zh, wiki_en FROM travel_places
-         WHERE guide IS NULL AND guide_attempts < $1
-         ORDER BY id = ANY($2) DESC, guide_attempts, id LIMIT $3",
-    )
-    .bind(MAX_ATTEMPTS)
-    .bind(first)
-    .bind(PER_RUN)
-    .fetch_all(&state.pool)
-    .await?;
+    let pending = state
+        .pool
+        .all::<Pending>(
+            "SELECT id, name, name_en, voyage, wiki_zh, wiki_en FROM travel_places
+             WHERE guide IS NULL AND guide_attempts < $1
+             ORDER BY id = ANY($2) DESC, guide_attempts, id LIMIT $3",
+            &[&MAX_ATTEMPTS, &first, &PER_RUN],
+        )
+        .await?;
     let slots = Arc::new(Semaphore::new(AT_ONCE));
     let mut jobs = JoinSet::new();
     for place in pending {
@@ -196,33 +205,37 @@ pub(super) async fn write(
         match result {
             Written::Later(reason) => outcomes.push(json!({ "place": id, "skipped": reason })),
             Written::Guide(guide) => {
-                sqlx::query(
-                    "UPDATE travel_places SET guide = $2, guide_at = NOW(),
-                         guide_attempts = guide_attempts + 1 WHERE id = $1",
-                )
-                .bind(&id)
-                .bind(serde_json::to_value(&guide)?)
-                .execute(&state.pool)
-                .await?;
+                state
+                    .pool
+                    .run(
+                        "UPDATE travel_places SET guide = $2, guide_at = NOW(),
+                             guide_attempts = guide_attempts + 1 WHERE id = $1",
+                        &[&id, &serde_json::to_value(&guide)?],
+                    )
+                    .await?;
                 outcomes.push(json!({ "place": id, "written": true }));
                 any_written = true;
             }
             Written::Failed(error) => {
-                sqlx::query(
-                    "UPDATE travel_places SET guide_attempts = guide_attempts + 1 WHERE id = $1",
-                )
-                .bind(&id)
-                .execute(&state.pool)
-                .await?;
+                state
+                    .pool
+                    .run(
+                        "UPDATE travel_places SET guide_attempts = guide_attempts + 1 WHERE id = $1",
+                        &[&id],
+                    )
+                    .await?;
                 outcomes.push(json!({ "place": id, "error": error }));
             }
         }
     }
     if any_written {
         // Moments link to their destination's guide; their days load again when asked for.
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-            .bind(TOPIC_ID)
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+                &[&TOPIC_ID],
+            )
             .await?;
         state.digest.forget_topic(TOPIC_ID).await;
     }

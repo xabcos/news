@@ -7,8 +7,8 @@ use crate::{
     reads,
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::IgnoredAny};
+use std::time::SystemTime;
 use url::Url;
 
 /// The data behind X's embedded posts.
@@ -21,7 +21,8 @@ pub(crate) const MIN_LONGER_SIDE: u32 = 1000;
 /// these fields and do not parse.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Post {
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub created_at: SystemTime,
     pub user: Author,
     #[serde(default)]
     pub possibly_sensitive: bool,

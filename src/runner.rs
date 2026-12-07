@@ -1,5 +1,7 @@
 use crate::{
     auth::{self, PlanLimits},
+    clock::{self, Day},
+    db::Db,
     error::{AppError, Result},
     fetch::{self, Known, NewsWindow},
     gallery, insight, media, reads,
@@ -7,11 +9,10 @@ use crate::{
     topics::{self, Topic},
     travel,
 };
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
@@ -24,7 +25,7 @@ const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const KNOWN_LIMIT: i64 = 80;
 /// A story collected in the last week is a repeat even when the model dates its page anew; older
 /// news leaves with retention.
-const REPEAT_DAYS: i64 = 7;
+const REPEAT_DAYS: i32 = 7;
 const RUN_RETENTION_DAYS: i64 = 3;
 const INSIGHT_RETENTION_DAYS: i64 = 32;
 pub(crate) const CLEANUP_BATCH_SIZE: i64 = 500;
@@ -37,7 +38,6 @@ pub fn spawn(state: AppState) -> BackgroundTasks {
     let mut tasks = JoinSet::new();
     tasks.spawn(crate::payment::maintenance_loop(
         state.pool.clone(),
-        state.config.timezone,
         state.shutdown.clone(),
     ));
     tasks.spawn(media_refresh_loop(state.clone()));
@@ -116,30 +116,37 @@ async fn schedule_loop(state: AppState) {
 
 /// Runs cut short by a restart are closed out, and every enabled topic gets a next slot.
 async fn recover(state: &AppState) -> Result<()> {
-    sqlx::query(
-        "UPDATE runs SET status = 'interrupted', finished_at = NOW() WHERE status = 'running'",
-    )
-    .execute(&state.pool)
-    .await?;
-    sqlx::query(
+    state
+        .pool
+        .run(
+            "UPDATE runs SET status = 'interrupted', finished_at = NOW() WHERE status = 'running'",
+            &[],
+        )
+        .await?;
+    state.pool.run(
         "UPDATE ai_insights SET status = 'failed', finished_at = NOW(), error = '进程重启中断' WHERE status = 'running'",
+        &[],
     )
-    .execute(&state.pool)
     .await?;
     // `register_run` marks the topic as running before the async task starts.
     // Clear that marker on restart as well, otherwise the workspace would show
     // a permanently running topic even though its run was interrupted.
-    sqlx::query(
-        "UPDATE topics
-         SET last_status = 'interrupted', consecutive_failures = consecutive_failures + 1
-         WHERE last_status = 'running'",
-    )
-    .execute(&state.pool)
-    .await?;
-    let unscheduled =
-        sqlx::query_as::<_, Topic>("SELECT * FROM topics WHERE enabled AND next_run_at IS NULL")
-            .fetch_all(&state.pool)
-            .await?;
+    state
+        .pool
+        .run(
+            "UPDATE topics
+             SET last_status = 'interrupted', consecutive_failures = consecutive_failures + 1
+             WHERE last_status = 'running'",
+            &[],
+        )
+        .await?;
+    let unscheduled = state
+        .pool
+        .all::<Topic>(
+            "SELECT * FROM topics WHERE enabled AND next_run_at IS NULL",
+            &[],
+        )
+        .await?;
     for topic in unscheduled {
         if let Err(error) = reschedule_or_defer(state, &topic).await {
             tracing::warn!(topic = %topic.id, %error, "failed to recover topic schedule");
@@ -157,12 +164,13 @@ async fn reschedule(state: &AppState, topic: &Topic) -> Result<Topic> {
     {
         // Keep the topic visible for a later upgrade, but remove its due slot
         // so the scheduler does not repeatedly attempt a downgraded topic.
-        return Ok(sqlx::query_as(
-            "UPDATE topics SET next_run_at = NULL WHERE id = $1 RETURNING *",
-        )
-        .bind(&topic.id)
-        .fetch_one(&state.pool)
-        .await?);
+        return state
+            .pool
+            .one(
+                "UPDATE topics SET next_run_at = NULL WHERE id = $1 RETURNING *",
+                &[&topic.id],
+            )
+            .await;
     }
     let mut schedule_topic = topic.clone();
     // A plan change takes effect without rewriting every stored topic.  The
@@ -176,21 +184,20 @@ async fn reschedule(state: &AppState, topic: &Topic) -> Result<Topic> {
     let next = match topic.enabled {
         true => Some(topics::next_run_with_min_interval(
             &schedule_topic,
-            state.config.timezone,
-            Utc::now(),
+            SystemTime::now(),
             topic.last_run_at,
             today_runs(state, topic).await?,
             limits.min_interval_minutes,
         )),
         false => None,
     };
-    Ok(
-        sqlx::query_as("UPDATE topics SET next_run_at = $2 WHERE id = $1 RETURNING *")
-            .bind(&topic.id)
-            .bind(next)
-            .fetch_one(&state.pool)
-            .await?,
-    )
+    state
+        .pool
+        .one(
+            "UPDATE topics SET next_run_at = $2 WHERE id = $1 RETURNING *",
+            &[&topic.id, &next],
+        )
+        .await
 }
 
 /// A topic is already committed before scheduling is recalculated (for
@@ -201,15 +208,16 @@ pub(crate) async fn reschedule_or_defer(state: &AppState, topic: &Topic) -> Resu
         Ok(topic) => Ok(topic),
         Err(error) => {
             tracing::warn!(topic = %topic.id, %error, "topic reschedule failed; deferring retry");
-            match sqlx::query_as::<_, Topic>(
-                "UPDATE topics
-                 SET next_run_at = COALESCE(next_run_at, NOW() + INTERVAL '1 minute')
-                 WHERE id = $1
-                 RETURNING *",
-            )
-            .bind(&topic.id)
-            .fetch_optional(&state.pool)
-            .await
+            match state
+                .pool
+                .optional::<Topic>(
+                    "UPDATE topics
+                     SET next_run_at = COALESCE(next_run_at, NOW() + INTERVAL '1 minute')
+                     WHERE id = $1
+                     RETURNING *",
+                    &[&topic.id],
+                )
+                .await
             {
                 Ok(Some(topic)) => Ok(topic),
                 Ok(None) => Err(error),
@@ -223,25 +231,21 @@ pub(crate) async fn reschedule_or_defer(state: &AppState, topic: &Topic) -> Resu
 }
 
 async fn today_runs(state: &AppState, topic: &Topic) -> Result<i64> {
-    let since = topics::day_start(state);
+    let since = Day::today().start();
     if let Some(owner_user_id) = topic.owner_user_id {
-        Ok(sqlx::query_scalar(
+        state.pool.value(
             "SELECT COUNT(*) FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
+            &[&owner_user_id, &since],
         )
-        .bind(owner_user_id)
-        .bind(since)
-        .fetch_one(&state.pool)
-        .await?)
+        .await
     } else {
-        Ok(
-            sqlx::query_scalar(
+        state
+            .pool
+            .value(
                 "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
+                &[&topic.id, &since],
             )
-            .bind(&topic.id)
-            .bind(since)
-            .fetch_one(&state.pool)
-            .await?,
-        )
+            .await
     }
 }
 
@@ -255,8 +259,10 @@ async fn tick(state: &AppState) -> Result<()> {
     if slots == 0 {
         return Ok(());
     }
-    let due = sqlx::query_as::<_, Topic>(
-        r#"
+    let due = state
+        .pool
+        .all::<Topic>(
+            r#"
         WITH due AS (
             SELECT id FROM topics
             WHERE enabled AND next_run_at <= NOW()
@@ -268,11 +274,9 @@ async fn tick(state: &AppState) -> Result<()> {
         UPDATE topics SET next_run_at = NULL FROM due WHERE topics.id = due.id
         RETURNING topics.*
         "#,
-    )
-    .bind(slots as i64)
-    .bind(!insight::is_running(state))
-    .fetch_all(&state.pool)
-    .await?;
+            &[&(slots as i64), &!insight::is_running(state)],
+        )
+        .await?;
     for topic in due {
         // A manual run may be in flight; it reschedules the topic when it finishes.
         if let Err(error) = start(state, &topic, "schedule").await {
@@ -296,16 +300,16 @@ pub(crate) async fn collect_briefing(state: &AppState, window: NewsWindow) -> Re
     // Reads collects on its own schedule and 𝑳𝑳𝑴 writes no news.
     let mut outside = crate::insight::outside_briefing();
     outside.extend(["reads", crate::llm::TOPIC_ID]);
-    let topics = sqlx::query_as::<_, Topic>(
-        "SELECT * FROM topics WHERE enabled AND visible AND owner_user_id IS NULL AND id <> ALL($2)
-         AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.topic_id = topics.id
-                         AND triggered_by = 'briefing' AND status = 'ok' AND window_end = $1)
-         ORDER BY sort_weight, id",
-    )
-    .bind(window.end)
-    .bind(outside)
-    .fetch_all(&state.pool)
-    .await?;
+    let topics = state
+        .pool
+        .all::<Topic>(
+            "SELECT * FROM topics WHERE enabled AND visible AND owner_user_id IS NULL AND id <> ALL($2)
+             AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.topic_id = topics.id
+                             AND triggered_by = 'briefing' AND status = 'ok' AND window_end = $1)
+             ORDER BY sort_weight, id",
+            &[&window.end, &outside],
+        )
+        .await?;
     let mut jobs = JoinSet::new();
     for topic in topics {
         let state = state.clone();
@@ -341,7 +345,7 @@ async fn collect_topic(state: &AppState, topic: &Topic, window: NewsWindow) -> R
         return Err(AppError::Conflict("主题正在采集中".into()));
     }
     let run_id = Uuid::new_v4();
-    let started_at = Utc::now();
+    let started_at = SystemTime::now();
     let registered = register_run(state, topic, run_id, started_at, "briefing", Some(window)).await;
     let topic = match registered {
         Ok(topic) => topic,
@@ -377,7 +381,7 @@ pub(crate) async fn start(
         return Err(AppError::Conflict("该主题正在抓取中".into()));
     }
     let run_id = Uuid::new_v4();
-    let started_at = Utc::now();
+    let started_at = SystemTime::now();
     let topic_id = topic.id.clone();
     let registered = register_run(state, topic, run_id, started_at, triggered_by, None).await;
     let topic = match registered {
@@ -401,20 +405,22 @@ async fn register_run(
     state: &AppState,
     requested: &Topic,
     run_id: Uuid,
-    started_at: DateTime<Utc>,
+    started_at: SystemTime,
     triggered_by: &'static str,
     window: Option<NewsWindow>,
 ) -> Result<Topic> {
-    let mut transaction = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
     if let Some(owner_user_id) = requested.owner_user_id {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(owner_user_id)
-            .execute(&mut *transaction)
+        transaction
+            .run("SELECT pg_advisory_xact_lock($1)", &[&owner_user_id])
             .await?;
     }
-    let topic = sqlx::query_as::<_, Topic>("SELECT * FROM topics WHERE id = $1 FOR UPDATE")
-        .bind(&requested.id)
-        .fetch_optional(&mut *transaction)
+    let topic = transaction
+        .optional::<Topic>(
+            "SELECT * FROM topics WHERE id = $1 FOR UPDATE",
+            &[&requested.id],
+        )
         .await?
         .ok_or_else(|| AppError::NotFound("主题不存在".into()))?;
     if !topic.enabled {
@@ -424,13 +430,13 @@ async fn register_run(
         return Err(AppError::Conflict("该主题正在抓取中".into()));
     }
     let limits = if let Some(owner_user_id) = topic.owner_user_id {
-        let pro_until = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-            "SELECT pro_until FROM users WHERE id = $1",
-        )
-        .bind(owner_user_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if pro_until.is_some_and(|until| until > Utc::now()) {
+        let pro_until = transaction
+            .value::<Option<SystemTime>>(
+                "SELECT pro_until FROM users WHERE id = $1",
+                &[&owner_user_id],
+            )
+            .await?;
+        if pro_until.is_some_and(|until| until > SystemTime::now()) {
             auth::PRO_LIMITS
         } else {
             auth::FREE_LIMITS
@@ -443,16 +449,14 @@ async fn register_run(
         }
     };
     if let Some(owner_user_id) = topic.owner_user_id {
-        let position = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM topics
-             WHERE owner_user_id = $1
-               AND (created_at < $2 OR (created_at = $2 AND id <= $3))",
-        )
-        .bind(owner_user_id)
-        .bind(topic.created_at)
-        .bind(&topic.id)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let position = transaction
+            .value::<i64>(
+                "SELECT COUNT(*) FROM topics
+                 WHERE owner_user_id = $1
+                   AND (created_at < $2 OR (created_at = $2 AND id <= $3))",
+                &[&owner_user_id, &topic.created_at, &topic.id],
+            )
+            .await?;
         if position > limits.max_topics {
             return Err(AppError::Conflict(
                 "当前套餐只支持部分主题，请升级 Pro 或删除多余主题".into(),
@@ -467,51 +471,54 @@ async fn register_run(
     if let Some(last) = topic.last_run_at
         && triggered_by != "briefing"
     {
-        let elapsed = (Utc::now() - last).num_minutes();
+        // Whole minutes, negative when `last` is ahead of this clock.
+        let elapsed = match SystemTime::now().duration_since(last) {
+            Ok(elapsed) => (elapsed.as_secs() / 60) as i64,
+            Err(ahead) => -((ahead.duration().as_secs() / 60) as i64),
+        };
         if elapsed < interval {
             return Err(AppError::TooManyRequests(
                 format!("请在 {} 分钟后再运行该主题", interval - elapsed).into(),
             ));
         }
     }
-    let since = topics::day_start(state);
+    let since = Day::today().start();
     let runs_today = if let Some(owner_user_id) = topic.owner_user_id {
-        sqlx::query_scalar::<_, i64>(
+        transaction.value::<i64>(
             "SELECT COUNT(*) FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
+            &[&owner_user_id, &since],
         )
-        .bind(owner_user_id)
-        .bind(since)
-        .fetch_one(&mut *transaction)
         .await?
     } else {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
-        )
-        .bind(&topic.id)
-        .bind(since)
-        .fetch_one(&mut *transaction)
-        .await?
+        transaction
+            .value::<i64>(
+                "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
+                &[&topic.id, &since],
+            )
+            .await?
     };
     if runs_today >= i64::from(limits.daily_run_cap) {
         return Err(AppError::TooManyRequests("今日运行次数已达到上限".into()));
     }
-    sqlx::query(
+    transaction.run(
         "INSERT INTO runs (id, topic_id, triggered_by, status, started_at, model, window_end) VALUES ($1, $2, $3, 'running', $4, $5, $6)",
+        &[
+            &run_id,
+            &topic.id,
+            &triggered_by,
+            &started_at,
+            &topic.model,
+            &window.map(|window| window.end),
+        ],
     )
-    .bind(run_id)
-    .bind(&topic.id)
-    .bind(triggered_by)
-    .bind(started_at)
-    .bind(&topic.model)
-    .bind(window.map(|window| window.end))
-    .execute(&mut *transaction)
     .await?;
     // Reserve the cadence before releasing the row lock. This also prevents a
     // second process from starting the same topic while the first fetch runs.
-    sqlx::query("UPDATE topics SET last_run_at = $2, last_status = 'running' WHERE id = $1")
-        .bind(&topic.id)
-        .bind(started_at)
-        .execute(&mut *transaction)
+    transaction
+        .run(
+            "UPDATE topics SET last_run_at = $2, last_status = 'running' WHERE id = $1",
+            &[&topic.id, &started_at],
+        )
         .await?;
     transaction.commit().await?;
     Ok(topic)
@@ -521,7 +528,7 @@ async fn run(
     state: AppState,
     topic: Topic,
     run_id: Uuid,
-    started_at: DateTime<Utc>,
+    started_at: SystemTime,
     _permit: OwnedSemaphorePermit,
     window: Option<NewsWindow>,
 ) -> Result<()> {
@@ -535,7 +542,7 @@ async fn run(
             return Err(AppError::Internal("采集已中断".into()));
         }
         outcome = tokio::time::timeout(state.config.fetch_timeout, execute(&state, &topic, run_id, window.unwrap_or(NewsWindow {
-            start: started_at - ChronoDuration::hours(i64::from(topic.lookback_hours)),
+            start: started_at - clock::HOUR * topic.lookback_hours as u32,
             end: started_at,
         }))) => {
             match outcome {
@@ -583,19 +590,20 @@ async fn interrupt_run(
     state: &AppState,
     topic_id: &str,
     run_id: Uuid,
-    started_at: DateTime<Utc>,
+    started_at: SystemTime,
 ) -> Result<()> {
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query("UPDATE runs SET status = 'interrupted', finished_at = NOW() WHERE id = $1")
-        .bind(run_id)
-        .execute(&mut *transaction)
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .run(
+            "UPDATE runs SET status = 'interrupted', finished_at = NOW() WHERE id = $1",
+            &[&run_id],
+        )
         .await?;
-    sqlx::query(
+    transaction.run(
         "UPDATE topics SET last_run_at = $2, last_status = 'interrupted', consecutive_failures = consecutive_failures + 1 WHERE id = $1",
+        &[&topic_id, &started_at],
     )
-    .bind(topic_id)
-    .bind(started_at)
-    .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
     Ok(())
@@ -604,7 +612,7 @@ async fn interrupt_run(
 struct Completed {
     usage: fetch::Usage,
     payload: Value,
-    day: NaiveDate,
+    day: Day,
     returned: i32,
     new: i32,
     dup: i32,
@@ -619,7 +627,7 @@ async fn execute(
     window: NewsWindow,
 ) -> Result<Completed> {
     let started = Instant::now();
-    let today = state.digest.today();
+    let today = Day::today();
     if crate::llm::is_catalog(topic) {
         // The catalogue keeps its own records; the run counts providers and changes.
         let outcome = crate::llm::execute(state, topic).await?;
@@ -644,7 +652,7 @@ async fn execute(
     let pictured = is_fashion || picture_topic;
     let window = if is_reads {
         NewsWindow {
-            start: window.end - ChronoDuration::days(30),
+            start: window.end - clock::DAY * 30,
             ..window
         }
     } else {
@@ -662,23 +670,16 @@ async fn execute(
         });
     }
     // The model is shown the newest stories since the window's first day, or since yesterday.
-    let since = window
-        .start
-        .with_timezone(&state.config.timezone)
-        .date_naive()
-        .min(today.pred_opt().expect("date in range"));
-    let known = sqlx::query_as::<_, Known>(
-        "SELECT title, url FROM items WHERE topic_id = $1 AND ($4 OR day >= $2) ORDER BY first_seen_at DESC LIMIT $3",
-    )
-    .bind(&topic.id)
-    .bind(since)
-    .bind(if is_gallery {
+    let since = Day::of(window.start).min(today.pred());
+    let limit = if is_gallery {
         gallery::KNOWN_LIMIT
     } else {
         KNOWN_LIMIT
-    })
-    .bind(is_reads)
-    .fetch_all(&state.pool)
+    };
+    let known = state.pool.all::<Known>(
+        "SELECT title, url FROM items WHERE topic_id = $1 AND ($4 OR day >= $2) ORDER BY first_seen_at DESC LIMIT $3",
+        &[&topic.id, &since, &limit, &is_reads],
+    )
     .await?;
     let mut fetched = if is_reads {
         reads::discover(state, topic, &known, window).await?
@@ -718,18 +719,17 @@ async fn execute(
         candidates.push(item);
     }
     // Only this response's addresses are looked up.
-    let mut fingerprints = sqlx::query_scalar::<_, Vec<u8>>(
+    let mut fingerprints = state.pool.values::<Vec<u8>>(
         "SELECT fingerprint FROM items WHERE topic_id = $1 AND fingerprint = ANY($2) AND day >= $3",
+        &[
+            &topic.id,
+            &candidates
+                .iter()
+                .map(|item| &item.fingerprint)
+                .collect::<Vec<_>>(),
+            &(today - REPEAT_DAYS),
+        ],
     )
-    .bind(&topic.id)
-    .bind(
-        candidates
-            .iter()
-            .map(|item| &item.fingerprint)
-            .collect::<Vec<_>>(),
-    )
-    .bind(today - ChronoDuration::days(REPEAT_DAYS))
-    .fetch_all(&state.pool)
     .await?
     .into_iter()
     .collect::<HashSet<_>>();
@@ -853,11 +853,7 @@ async fn execute(
     });
 
     // A long read may finish after midnight; charge its publication to the new day.
-    let today = if is_reads {
-        state.digest.today()
-    } else {
-        today
-    };
+    let today = if is_reads { Day::today() } else { today };
     let (new, conflicts, capped) = persist_items(
         state,
         topic,
@@ -926,7 +922,7 @@ pub(crate) async fn persist_items(
     state: &AppState,
     topic: &Topic,
     run_id: Uuid,
-    today: NaiveDate,
+    today: Day,
     items: Vec<fetch::NewItem>,
     mut articles: HashMap<Vec<u8>, reads::Article>,
     mut moments: HashMap<Vec<u8>, travel::Moment>,
@@ -936,17 +932,18 @@ pub(crate) async fn persist_items(
     // 𝑾's photographs start hidden (`gallery`).
     let hidden = gallery::is_gallery(topic);
     let (mut new, mut dup, mut dropped) = (0, 0, 0);
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
     let mut available = i64::MAX;
     if is_reads {
-        sqlx::query("SELECT id FROM topics WHERE id = 'reads' FOR UPDATE")
-            .execute(&mut *tx)
+        tx.run("SELECT id FROM topics WHERE id = 'reads' FOR UPDATE", &[])
             .await?;
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE topic_id = 'reads' AND day = $1")
-                .bind(today)
-                .fetch_one(&mut *tx)
-                .await?;
+        let count = tx
+            .value::<i64>(
+                "SELECT COUNT(*) FROM items WHERE topic_id = 'reads' AND day = $1",
+                &[&today],
+            )
+            .await?;
         available = (reads::DAILY_LIMIT - count).max(0);
     }
     for item in items {
@@ -955,40 +952,41 @@ pub(crate) async fn persist_items(
             continue;
         }
         let id = Uuid::new_v4();
-        let inserted = sqlx::query(
+        let image = item.image.map(serde_json::to_value).transpose()?;
+        let inserted = tx.run(
             "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, title_en, summary_en, url, source, published_at, tags, tags_en, importance, first_run_id, image, hidden) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING",
+            &[
+                &id,
+                &topic.id,
+                &today,
+                &item.fingerprint,
+                &item.title,
+                &item.summary,
+                &item.title_en,
+                &item.summary_en,
+                &item.url,
+                &item.source,
+                &item.published_at,
+                &item.tags,
+                &item.tags_en,
+                &item.importance,
+                &run_id,
+                &image,
+                &hidden,
+            ],
         )
-        .bind(id)
-        .bind(&topic.id)
-        .bind(today)
-        .bind(&item.fingerprint)
-        .bind(&item.title)
-        .bind(&item.summary)
-        .bind(&item.title_en)
-        .bind(&item.summary_en)
-        .bind(&item.url)
-        .bind(&item.source)
-        .bind(item.published_at)
-        .bind(&item.tags)
-        .bind(&item.tags_en)
-        .bind(item.importance)
-        .bind(run_id)
-        .bind(item.image.map(serde_json::to_value).transpose()?)
-        .bind(hidden)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
         if inserted == 1 {
             if is_reads {
                 let article = articles
                     .remove(&item.fingerprint)
                     .ok_or_else(|| AppError::Internal("Reads 缺少正文，取消发布".into()))?;
-                reads::insert(&mut tx, id, &item.fingerprint, article).await?;
+                reads::insert(&tx, id, &item.fingerprint, article).await?;
                 available -= 1;
             }
             if let Some(moment) = moments.remove(&item.fingerprint) {
-                travel::insert(&mut tx, id, moment).await?;
+                travel::insert(&tx, id, moment).await?;
             }
             new += 1;
         } else {
@@ -999,21 +997,18 @@ pub(crate) async fn persist_items(
     // Apply duplicate sightings after inserts so a repeated story in this same response
     // updates the row that was just inserted, matching the previous per-item ordering.
     for fingerprint in duplicate_fingerprints {
-        sqlx::query(
+        tx.run(
             "UPDATE items SET seen_count = seen_count + 1 WHERE topic_id = $1 AND fingerprint = $2 AND ($4 OR day >= $3)",
+            &[&topic.id, &fingerprint, &(today - REPEAT_DAYS), &is_reads],
         )
-        .bind(&topic.id)
-        .bind(fingerprint)
-        .bind(today - ChronoDuration::days(REPEAT_DAYS))
-        .bind(is_reads)
-        .execute(&mut *tx)
         .await?;
     }
     if new > 0 {
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-            .bind(&topic.id)
-            .execute(&mut *tx)
-            .await?;
+        tx.run(
+            "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+            &[&topic.id],
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok((new, dup, dropped))
@@ -1025,72 +1020,72 @@ async fn finish(
     topic_id: &str,
     public_topic: bool,
     run_id: Uuid,
-    started_at: DateTime<Utc>,
+    started_at: SystemTime,
     outcome: Result<Completed>,
 ) -> Result<()> {
     let (status, refreshed_day) = match outcome {
         Ok(done) => {
             let usage = &done.usage;
-            if let Err(error) = sqlx::query(
+            if let Err(error) = state.pool.run(
                 "UPDATE runs SET status = 'ok', finished_at = NOW(), input_tokens = $2, cached_tokens = $3, \
                  output_tokens = $4, reasoning_tokens = $5, web_search_calls = $6, x_search_calls = $7, cost_ticks = $8, \
                  returned_count = $9, new_count = $10, dup_count = $11, dropped_count = $12, payload = $13 WHERE id = $1",
+                &[
+                    &run_id,
+                    &usage.input_tokens,
+                    &usage.input_tokens_details.cached_tokens,
+                    &usage.output_tokens,
+                    &usage.output_tokens_details.reasoning_tokens,
+                    &usage.server_side_tool_usage_details.web_search_calls,
+                    &usage.server_side_tool_usage_details.x_search_calls,
+                    &usage.cost_in_usd_ticks,
+                    &done.returned,
+                    &done.new,
+                    &done.dup,
+                    &done.dropped,
+                    &done.payload,
+                ],
             )
-            .bind(run_id)
-            .bind(usage.input_tokens)
-            .bind(usage.input_tokens_details.cached_tokens)
-            .bind(usage.output_tokens)
-            .bind(usage.output_tokens_details.reasoning_tokens)
-            .bind(usage.server_side_tool_usage_details.web_search_calls)
-            .bind(usage.server_side_tool_usage_details.x_search_calls)
-            .bind(usage.cost_in_usd_ticks)
-            .bind(done.returned)
-            .bind(done.new)
-            .bind(done.dup)
-            .bind(done.dropped)
-            .bind(&done.payload)
-            .execute(&state.pool)
             .await
             {
                 defer_after_finish_error(state, topic_id).await;
-                return Err(error.into());
+                return Err(error);
             }
             // 𝑳𝑳𝑴 changes live outside the news snapshots.
             let news = topic_id != crate::llm::TOPIC_ID;
             ("ok", (news && done.new > 0).then_some(done.day))
         }
         Err(error) => {
-            if let Err(update_error) = sqlx::query(
-                "UPDATE runs SET status = 'failed', finished_at = NOW(), error = $2 WHERE id = $1",
-            )
-            .bind(run_id)
-            .bind(error.to_string())
-            .execute(&state.pool)
-            .await
+            if let Err(update_error) = state
+                .pool
+                .run(
+                    "UPDATE runs SET status = 'failed', finished_at = NOW(), error = $2 WHERE id = $1",
+                    &[&run_id, &error.to_string()],
+                )
+                .await
             {
                 defer_after_finish_error(state, topic_id).await;
-                return Err(update_error.into());
+                return Err(update_error);
             }
             ("failed", None)
         }
     };
-    let topic = match sqlx::query_as::<_, Topic>(
-        "UPDATE topics SET last_run_at = $2, last_status = $3, \
-         consecutive_failures = CASE WHEN $3 = 'ok' THEN 0 ELSE consecutive_failures + 1 END \
-         WHERE id = $1 RETURNING *",
-    )
-    .bind(topic_id)
-    .bind(started_at)
-    .bind(status)
-    .fetch_one(&state.pool)
-    .await
+    let topic = match state
+        .pool
+        .one::<Topic>(
+            "UPDATE topics SET last_run_at = $2, last_status = $3, \
+             consecutive_failures = CASE WHEN $3 = 'ok' THEN 0 ELSE consecutive_failures + 1 END \
+             WHERE id = $1 RETURNING *",
+            &[&topic_id, &started_at, &status],
+        )
+        .await
     {
         Ok(topic) => topic,
         Err(error) => {
             // The claim cleared next_run_at before the fetch started. A transient
             // status-write failure must not turn the topic into a permanent orphan.
             defer_after_finish_error(state, topic_id).await;
-            return Err(error.into());
+            return Err(error);
         }
     };
     reschedule_or_defer(state, &topic).await?;
@@ -1107,15 +1102,16 @@ async fn finish(
 /// If either completion write fails, leave a short retry slot so a transient
 /// database error cannot orphan the topic indefinitely.
 async fn defer_after_finish_error(state: &AppState, topic_id: &str) {
-    if let Err(error) = sqlx::query(
-        "UPDATE topics
-         SET next_run_at = COALESCE(next_run_at, NOW() + INTERVAL '1 minute'),
-             last_status = CASE WHEN last_status = 'running' THEN 'interrupted' ELSE last_status END
-         WHERE id = $1",
-    )
-    .bind(topic_id)
-    .execute(&state.pool)
-    .await
+    if let Err(error) = state
+        .pool
+        .run(
+            "UPDATE topics
+             SET next_run_at = COALESCE(next_run_at, NOW() + INTERVAL '1 minute'),
+                 last_status = CASE WHEN last_status = 'running' THEN 'interrupted' ELSE last_status END
+             WHERE id = $1",
+            &[&topic_id],
+        )
+        .await
     {
         tracing::warn!(%error, topic = %topic_id, "failed to defer topic after finish error");
     }
@@ -1145,14 +1141,14 @@ async fn media_refresh_loop(state: AppState) {
 async fn maintenance_loop(state: AppState) {
     let mut interval = tokio::time::interval(MAINTENANCE_TICK);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut day = state.digest.today();
+    let mut day = Day::today();
     let mut next_cleanup = Instant::now();
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => break,
             _ = interval.tick() => {}
         }
-        let today = state.digest.today();
+        let today = Day::today();
         if today != day {
             day = today;
             state.digest.rollover();
@@ -1171,7 +1167,7 @@ async fn maintenance_loop(state: AppState) {
 
 /// Removes old runtime history and news items in bounded batches. A failed table does not
 /// prevent the other tables from being attempted during the same maintenance pass.
-async fn prune(state: &AppState, today: NaiveDate) -> Result<()> {
+async fn prune(state: &AppState, today: Day) -> Result<()> {
     let mut first_error = None;
     if let Err(error) = cleanup_runs(state).await {
         tracing::warn!(%error, "run history pruning failed");
@@ -1195,7 +1191,7 @@ async fn prune(state: &AppState, today: NaiveDate) -> Result<()> {
         }
     }
     if state.config.retention_days > 0 {
-        let keep_from = today - ChronoDuration::days(i64::from(state.config.retention_days));
+        let keep_from = today - state.config.retention_days as i32;
         if let Err(error) = cleanup_items(state, keep_from).await {
             tracing::warn!(%error, "news item pruning failed");
             if first_error.is_none() {
@@ -1215,13 +1211,13 @@ async fn prune(state: &AppState, today: NaiveDate) -> Result<()> {
 
 async fn cleanup_runs(state: &AppState) -> Result<u64> {
     delete_in_batches("runs", || {
-        sqlx::query(
+        state.pool.run(
             r#"
             WITH expired AS (
                 SELECT id
                 FROM runs
                 WHERE status <> 'running'
-                  AND started_at < NOW() - ($2 * INTERVAL '1 day')
+                  AND started_at < NOW() - ($2::bigint * INTERVAL '1 day')
                 ORDER BY started_at
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -1230,23 +1226,21 @@ async fn cleanup_runs(state: &AppState) -> Result<u64> {
             USING expired
             WHERE runs.id = expired.id
             "#,
+            &[&CLEANUP_BATCH_SIZE, &RUN_RETENTION_DAYS],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .bind(RUN_RETENTION_DAYS)
-        .execute(&state.pool)
     })
     .await
 }
 
 pub(crate) async fn cleanup_insights(state: &AppState) -> Result<u64> {
     delete_in_batches("ai_insights", || {
-        sqlx::query(
+        state.pool.run(
             r#"
             WITH expired AS (
                 SELECT id
                 FROM ai_insights
                 WHERE status <> 'running'
-                  AND started_at < NOW() - ($2 * INTERVAL '1 day')
+                  AND started_at < NOW() - ($2::bigint * INTERVAL '1 day')
                 ORDER BY started_at
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -1255,17 +1249,15 @@ pub(crate) async fn cleanup_insights(state: &AppState) -> Result<u64> {
             USING expired
             WHERE ai_insights.id = expired.id
             "#,
+            &[&CLEANUP_BATCH_SIZE, &INSIGHT_RETENTION_DAYS],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .bind(INSIGHT_RETENTION_DAYS)
-        .execute(&state.pool)
     })
     .await
 }
 
-pub(crate) async fn cleanup_items(state: &AppState, keep_from: NaiveDate) -> Result<()> {
-    delete_in_batches("items", || {
-        sqlx::query(
+pub(crate) async fn cleanup_items(state: &AppState, keep_from: Day) -> Result<()> {
+    delete_in_batches("items", || async move {
+        state.pool.run(
             r#"
             WITH expired AS (
                 SELECT id
@@ -1281,27 +1273,29 @@ pub(crate) async fn cleanup_items(state: &AppState, keep_from: NaiveDate) -> Res
             USING expired
             WHERE items.id = expired.id
             "#,
+            &[
+                &CLEANUP_BATCH_SIZE,
+                &keep_from,
+                &crate::catalog::KEPT_TOPICS.as_slice(),
+            ],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .bind(keep_from)
-        .bind(crate::catalog::KEPT_TOPICS)
-        .execute(&state.pool)
+        .await
     })
     .await?;
     Ok(())
 }
 
 /// Deletes in bounded batches so a large backlog never holds locks for a whole pass. `batch`
-/// deletes at most `CLEANUP_BATCH_SIZE` rows and runs again while it fills. Returns how many
-/// rows went.
+/// deletes at most `CLEANUP_BATCH_SIZE` rows and runs again while it fills, answering how many
+/// it deleted. Returns how many rows went.
 pub(crate) async fn delete_in_batches<F, Fut>(table: &'static str, mut batch: F) -> Result<u64>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = sqlx::Result<sqlx::postgres::PgQueryResult>>,
+    Fut: std::future::Future<Output = Result<u64>>,
 {
     let mut total = 0_u64;
     for batch_index in 0..CLEANUP_MAX_BATCHES {
-        let deleted = batch().await?.rows_affected();
+        let deleted = batch().await?;
         total += deleted;
         if deleted < CLEANUP_BATCH_SIZE as u64 {
             return Ok(total);

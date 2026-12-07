@@ -1,4 +1,6 @@
 use crate::{
+    clock::{self, Day},
+    db::{Db, row},
     digest::Rendered,
     error::{AppError, Result},
     fetch::{NewsImage, NewsWindow},
@@ -6,16 +8,15 @@ use crate::{
     state::AppState,
 };
 use axum::{extract::State, http::HeaderMap, response::Response};
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::FromRow;
 use std::{
     collections::HashSet,
     sync::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -55,21 +56,21 @@ pub(crate) fn outside_briefing() -> Vec<&'static str> {
     .collect()
 }
 
-fn due_day(now: DateTime<Utc>, timezone: chrono_tz::Tz, cutoff: NaiveTime) -> NaiveDate {
-    let local = now.with_timezone(&timezone);
-    let day = local.date_naive();
-    if local.time() < cutoff {
-        day.pred_opt().expect("previous day")
+/// The day of the last edition closed by `now`; an edition closes `cutoff` minutes past midnight.
+fn due_day(now: SystemTime, cutoff: u32) -> Day {
+    let day = Day::of(now);
+    if clock::beijing_minute(now) < cutoff {
+        day.pred()
     } else {
         day
     }
 }
 
 /// The latest edition that has closed: its day and its cutoff.
-fn latest_edition(state: &AppState) -> (NaiveDate, DateTime<Utc>) {
-    let (timezone, time) = (state.config.timezone, state.config.briefing_time);
-    let day = due_day(Utc::now(), timezone, time);
-    (day, crate::topics::to_utc(timezone, day.and_time(time)))
+fn latest_edition(state: &AppState) -> (Day, SystemTime) {
+    let minute = state.config.briefing_minute;
+    let day = due_day(SystemTime::now(), minute);
+    (day, day.at(minute))
 }
 
 pub(crate) fn is_running(state: &AppState) -> bool {
@@ -135,8 +136,10 @@ pub(crate) struct InsightSource {
     pub source: String,
     pub tags: Vec<String>,
     pub importance: i16,
-    pub first_seen_at: DateTime<Utc>,
-    pub published_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub first_seen_at: SystemTime,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    pub published_at: Option<SystemTime>,
     pub image: Option<NewsImage>,
 }
 
@@ -149,12 +152,16 @@ pub(crate) struct Sampling {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InsightDocument {
-    pub briefing_day: NaiveDate,
-    pub timezone: String,
-    pub generated_at: DateTime<Utc>,
-    pub window_start: DateTime<Utc>,
-    pub window_end: DateTime<Utc>,
-    pub trend_window_start: DateTime<Utc>,
+    pub briefing_day: Day,
+    pub timezone: &'static str,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub generated_at: SystemTime,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub window_start: SystemTime,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub window_end: SystemTime,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub trend_window_start: SystemTime,
     pub model: String,
     pub images: Vec<InsightArticleImage>,
     pub sampling: Sampling,
@@ -179,32 +186,36 @@ pub(crate) struct InsightResponse {
     pub insight: Option<InsightDocument>,
 }
 
-#[derive(Debug, FromRow)]
-struct InsightRow {
-    finished_at: DateTime<Utc>,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-    briefing_day: NaiveDate,
-    model: String,
-    payload: Value,
+row! {
+    #[derive(Debug)]
+    struct InsightRow {
+        finished_at: SystemTime,
+        window_start: SystemTime,
+        window_end: SystemTime,
+        briefing_day: Day,
+        model: String,
+        payload: Value,
+    }
 }
 
-#[derive(Debug, FromRow)]
-struct SourceRow {
-    topic_id: String,
-    topic: String,
-    topic_en: String,
-    title: String,
-    title_en: String,
-    summary: String,
-    summary_en: String,
-    url: String,
-    source: String,
-    tags: Vec<String>,
-    importance: i16,
-    first_seen_at: DateTime<Utc>,
-    published_at: Option<DateTime<Utc>>,
-    cover: Option<Value>,
+row! {
+    #[derive(Debug)]
+    struct SourceRow {
+        topic_id: String,
+        topic: String,
+        topic_en: String,
+        title: String,
+        title_en: String,
+        summary: String,
+        summary_en: String,
+        url: String,
+        source: String,
+        tags: Vec<String>,
+        importance: i16,
+        first_seen_at: SystemTime,
+        published_at: Option<SystemTime>,
+        cover: Option<Value>,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,19 +299,18 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
         return Ok(());
     }
     let (day, cutoff) = latest_edition(state);
-    let already_started = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM ai_insights
-         WHERE status = 'running' OR (window_end = $1 AND (
-             status = 'ok'
-             OR (status = 'failed' AND finished_at >= NOW() - ($2 * INTERVAL '1 minute')))))
-         OR (SELECT COUNT(*) FROM ai_insights
-             WHERE window_end = $1 AND status = 'failed') >= $3",
-    )
-    .bind(cutoff)
-    .bind(FAILED_RETRY_MINUTES)
-    .bind(MAX_FAILED_ATTEMPTS)
-    .fetch_one(&state.pool)
-    .await?;
+    let already_started = state
+        .pool
+        .value::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM ai_insights
+             WHERE status = 'running' OR (window_end = $1 AND (
+                 status = 'ok'
+                 OR (status = 'failed' AND finished_at >= NOW() - ($2::bigint * INTERVAL '1 minute')))))
+             OR (SELECT COUNT(*) FROM ai_insights
+                 WHERE window_end = $1 AND status = 'failed') >= $3",
+            &[&cutoff, &FAILED_RETRY_MINUTES, &MAX_FAILED_ATTEMPTS],
+        )
+        .await?;
     if !already_started {
         match start_generation(state, day, cutoff).await {
             Ok(_) | Err(AppError::Conflict(_)) => {}
@@ -310,52 +320,53 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-async fn start_generation(
-    state: &AppState,
-    day: NaiveDate,
-    window_end: DateTime<Utc>,
-) -> Result<Uuid> {
+async fn start_generation(state: &AppState, day: Day, window_end: SystemTime) -> Result<Uuid> {
     if !state.in_flight().insert(IN_FLIGHT_KEY.to_owned()) {
         return Err(AppError::Conflict("XAI 日报正在生成中".into()));
     }
     let run_id = Uuid::new_v4();
-    let now = Utc::now();
-    let window_start = window_end - ChronoDuration::hours(24);
+    let now = SystemTime::now();
+    let window_start = window_end - clock::HOUR * 24;
     let inserted = async {
-        let mut transaction = state.pool.begin().await?;
-        let locked: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(IN_FLIGHT_KEY)
-                .fetch_one(&mut *transaction)
-                .await?;
+        let mut client = state.pool.get().await?;
+        let transaction = client.transaction().await?;
+        let locked = transaction
+            .value::<bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&IN_FLIGHT_KEY],
+            )
+            .await?;
         if !locked {
             transaction.rollback().await?;
             return Err(AppError::Conflict("XAI 日报正在生成中".into()));
         }
-        let running = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM ai_insights WHERE status = 'running')",
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
+        let running = transaction
+            .value::<bool>(
+                "SELECT EXISTS(SELECT 1 FROM ai_insights WHERE status = 'running')",
+                &[],
+            )
+            .await?;
         if running {
             transaction.rollback().await?;
             return Err(AppError::Conflict("XAI 日报正在生成中".into()));
         }
         // Failed attempts stay so the scheduler can count them; a previous successful brief
         // remains available to readers until this attempt succeeds.
-        sqlx::query(
-            "INSERT INTO ai_insights
-             (id, status, started_at, window_start, briefing_day, model, window_end)
-             VALUES ($1, 'running', $2, $3, $4, $5, $6)",
-        )
-        .bind(run_id)
-        .bind(now)
-        .bind(window_start)
-        .bind(day)
-        .bind(&state.config.ai_insight_model)
-        .bind(window_end)
-        .execute(&mut *transaction)
-        .await?;
+        transaction
+            .run(
+                "INSERT INTO ai_insights
+                 (id, status, started_at, window_start, briefing_day, model, window_end)
+                 VALUES ($1, 'running', $2, $3, $4, $5, $6)",
+                &[
+                    &run_id,
+                    &now,
+                    &window_start,
+                    &day,
+                    &state.config.ai_insight_model,
+                    &window_end,
+                ],
+            )
+            .await?;
         transaction.commit().await?;
         Ok::<(), AppError>(())
     }
@@ -386,13 +397,15 @@ pub(crate) async fn latest(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn render_latest(state: &AppState) -> Result<Rendered> {
-    let row = sqlx::query_as::<_, InsightRow>(
-        "SELECT finished_at, window_start, window_end, briefing_day, model, payload
-         FROM ai_insights WHERE status = 'ok'
-         ORDER BY briefing_day DESC, finished_at DESC LIMIT 1",
-    )
-    .fetch_optional(&state.pool)
-    .await?;
+    let row = state
+        .pool
+        .optional::<InsightRow>(
+            "SELECT finished_at, window_start, window_end, briefing_day, model, payload
+             FROM ai_insights WHERE status = 'ok'
+             ORDER BY briefing_day DESC, finished_at DESC LIMIT 1",
+            &[],
+        )
+        .await?;
     let insight = match row {
         Some(row) => {
             let stored = serde_json::from_value::<StoredInsight>(row.payload)
@@ -419,11 +432,11 @@ async fn render_latest(state: &AppState) -> Result<Rendered> {
                 .collect();
             Some(InsightDocument {
                 briefing_day: row.briefing_day,
-                timezone: state.config.timezone.name().to_owned(),
+                timezone: clock::ZONE,
                 generated_at: row.finished_at,
                 window_start: row.window_start,
                 window_end: row.window_end,
-                trend_window_start: row.window_end - ChronoDuration::days(7),
+                trend_window_start: row.window_end - clock::DAY * 7,
                 model: row.model,
                 images,
                 sampling: stats,
@@ -451,21 +464,26 @@ fn cited_sources(analysis: &InsightAnalysis, sources: Vec<InsightSource>) -> Vec
 }
 
 async fn collect_stats(state: &AppState, window: NewsWindow) -> Result<Value> {
-    Ok(sqlx::query_scalar(include_str!("insight/stats.sql"))
-        .bind(window.end - ChronoDuration::days(7))
-        .bind(window.start)
-        .bind(window.end)
-        .bind(STAT_TOPICS.as_slice())
-        .fetch_one(&state.pool)
-        .await?)
+    state
+        .pool
+        .value(
+            include_str!("insight/stats.sql"),
+            &[
+                &(window.end - clock::DAY * 7),
+                &window.start,
+                &window.end,
+                &STAT_TOPICS.as_slice(),
+            ],
+        )
+        .await
 }
 
 async fn run(
     state: AppState,
     run_id: Uuid,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-    started_at: DateTime<Utc>,
+    window_start: SystemTime,
+    window_end: SystemTime,
+    started_at: SystemTime,
 ) {
     let window = NewsWindow {
         start: window_start,
@@ -504,20 +522,25 @@ async fn run(
 
 async fn execute(
     state: &AppState,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
+    window_start: SystemTime,
+    window_end: SystemTime,
 ) -> Result<Value> {
     let window = NewsWindow {
         start: window_start,
         end: window_end,
     };
-    let rows = sqlx::query_as::<_, SourceRow>(include_str!("insight/sources.sql"))
-        .bind(window_end - ChronoDuration::days(7))
-        .bind(window_start)
-        .bind(window_end)
-        .bind(SOURCE_LIMIT)
-        .bind(outside_briefing())
-        .fetch_all(&state.pool)
+    let rows = state
+        .pool
+        .all::<SourceRow>(
+            include_str!("insight/sources.sql"),
+            &[
+                &(window_end - clock::DAY * 7),
+                &window_start,
+                &window_end,
+                &SOURCE_LIMIT,
+                &outside_briefing(),
+            ],
+        )
         .await?;
     let stats = collect_stats(state, window).await?;
     // Number the final SQL sample; model input and validation share these indexes.
@@ -550,21 +573,21 @@ async fn execute(
             }
         })
         .collect::<Vec<_>>();
-    let recent_images = sqlx::query_scalar::<_, Value>(
-        "SELECT source->'image' FROM ai_insights
-         CROSS JOIN LATERAL jsonb_array_elements(payload->'sources') AS source
-         WHERE status = 'ok' AND window_end >= $1
-           AND window_end < $2
-           AND source->>'index' = payload->'analysis'->>'cover_source_index'
-           AND source->'image' IS NOT NULL",
-    )
-    .bind(window_end - ChronoDuration::days(7))
-    .bind(window_end)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .filter_map(|value| serde_json::from_value::<NewsImage>(value).ok())
-    .collect::<Vec<_>>();
+    let recent_images = state
+        .pool
+        .values::<Value>(
+            "SELECT source->'image' FROM ai_insights
+             CROSS JOIN LATERAL jsonb_array_elements(payload->'sources') AS source
+             WHERE status = 'ok' AND window_end >= $1
+               AND window_end < $2
+               AND source->>'index' = payload->'analysis'->>'cover_source_index'
+               AND source->'image' IS NOT NULL",
+            &[&(window_end - clock::DAY * 7), &window_end],
+        )
+        .await?
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<NewsImage>(value).ok())
+        .collect::<Vec<_>>();
     let recent_covers = recent_images
         .iter()
         .flat_map(|image| image.identities().map(str::to_owned))
@@ -944,16 +967,19 @@ fn insight_task(window: NewsWindow, sources: &[InsightSource], stats: &Value) ->
                 "index": source.index, "current": source.current, "topic_id": source.topic_id,
                 "title": source.title, "summary": source.summary, "url": source.url,
                 "source": source.source, "tags": source.tags, "importance": source.importance,
-                "published_at": source.published_at, "first_seen_at": source.first_seen_at,
+                "published_at": source.published_at.map(clock::format_rfc3339),
+                "first_seen_at": clock::format_rfc3339(source.first_seen_at),
             })
         })
         .collect::<Vec<_>>();
+    // The model is told the windows in UTC, as `2026-09-20 22:00:00 UTC`.
+    let utc = |at| clock::format_utc(at, "%Y-%m-%d %H:%M:%S UTC");
     Ok(format!(
         "本期新闻区间：[{}, {})；趋势区间：[{}, {})。\n最近7天新闻原文摘录（按日、主题均衡取样；current=true 且 published_at 已知才属于今日新闻）：{}\n日报栏目7天完整去重统计（范围为 topic_ids，不受摘录条数限制）：{}\n正文与标题只引用相应窗口内材料；主标题的事实只依据本期24小时已确认新闻，判断可以概括趋势分析，历史原文用于趋势，不能当作今日热点或主标题的事实依据；首见时间不等于发布时间。统计仅包含 topic_ids 指定的启用公共栏目和发布时间明确的报道；图片和热议也按原文链接去重计数，收录条目数不代表事件已确认；其他栏目可作相关事实或反馈的补充来源。统计是按原文链接去重的报道条目数，不是独立事件数、故障数或全网热度，不能从摘录重新计数。observed_days 仅表示有新闻收录的天数；不足7天或基线为零时不写增幅，零条日不等于没有事件。统计仅供内部分析，不在标题或正文展示采样说明，不以采样量充当今日数字；正文不附新闻起止时间、时区或趋势天数说明。随后附的真实图片是可选配图池，仅可选择实际看过的图片索引。",
-        window.start,
-        window.end,
-        window.end - ChronoDuration::days(7),
-        window.end,
+        utc(window.start),
+        utc(window.end),
+        utc(window.end - clock::DAY * 7),
+        utc(window.end),
         serde_json::to_string(&sources)?,
         stats,
     ))
@@ -1051,44 +1077,48 @@ fn parse_reply(reply: &Value) -> Result<InsightAnalysis> {
 async fn finish(
     state: &AppState,
     run_id: Uuid,
-    started_at: DateTime<Utc>,
+    started_at: SystemTime,
     outcome: &Result<Value>,
 ) -> Result<()> {
     match outcome {
         Ok(payload) => {
-            let mut transaction = state.pool.begin().await?;
-            sqlx::query(
-                "UPDATE ai_insights SET status = 'ok', finished_at = NOW(), payload = $2 WHERE id = $1",
-            )
-            .bind(run_id)
-            .bind(payload)
-            .execute(&mut *transaction)
-            .await?;
+            let mut client = state.pool.get().await?;
+            let transaction = client.transaction().await?;
+            transaction
+                .run(
+                    "UPDATE ai_insights SET status = 'ok', finished_at = NOW(), payload = $2 WHERE id = $1",
+                    &[&run_id, payload],
+                )
+                .await?;
             // A manual regeneration replaces the successful result for the same
             // local day once the new article is safely written.
-            sqlx::query(
-                "DELETE FROM ai_insights old
-                 USING ai_insights current
-                 WHERE current.id = $1
-                   AND old.briefing_day = current.briefing_day
-                   AND old.id <> current.id
-                   AND old.status <> 'running'",
-            )
-            .bind(run_id)
-            .execute(&mut *transaction)
-            .await?;
+            transaction
+                .run(
+                    "DELETE FROM ai_insights old
+                     USING ai_insights current
+                     WHERE current.id = $1
+                       AND old.briefing_day = current.briefing_day
+                       AND old.id <> current.id
+                       AND old.status <> 'running'",
+                    &[&run_id],
+                )
+                .await?;
             transaction.commit().await?;
             state.insight.invalidate();
         }
         Err(error) => {
-            sqlx::query(
-                "UPDATE ai_insights SET status = 'failed', finished_at = NOW(), error = $2 WHERE id = $1",
-            )
-            .bind(run_id)
-            .bind(error.to_string())
-            .execute(&state.pool)
-            .await?;
-            tracing::warn!(%error, started_at = %started_at, "AI insight failed");
+            state
+                .pool
+                .run(
+                    "UPDATE ai_insights SET status = 'failed', finished_at = NOW(), error = $2 WHERE id = $1",
+                    &[&run_id, &error.to_string()],
+                )
+                .await?;
+            tracing::warn!(
+                %error,
+                started_at = %clock::format_rfc3339(started_at),
+                "AI insight failed"
+            );
         }
     }
     Ok(())

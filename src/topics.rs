@@ -1,5 +1,7 @@
 use crate::{
     auth::{self, PlanLimits, User},
+    clock::{self, Day},
+    db::{Db, FromRow, row},
     error::{ApiJson, ApiQuery, AppError, Result},
     runner,
     state::AppState,
@@ -11,26 +13,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use chrono::{
-    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc,
-};
-use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::FromRow;
+use std::time::SystemTime;
+use tokio_postgres::{Row, error::SqlState};
 use uuid::Uuid;
 
-/// The local date boundary is shared by the user dashboard and scheduler.
-pub(crate) fn day_start(state: &AppState) -> DateTime<Utc> {
-    to_utc(
-        state.config.timezone,
-        state.digest.today().and_time(NaiveTime::MIN),
-    )
-}
-
-/// One editorial direction with its fetch cadence. Hours and weekdays are in the service
-/// timezone; `weekdays` uses ISO numbering (1 = Monday).
-#[derive(Debug, Clone, Serialize, FromRow)]
+/// The Beijing date boundary is shared by the user dashboard and scheduler.
+/// One editorial direction with its fetch cadence. Hours and weekdays are Beijing's;
+/// `weekdays` uses ISO numbering (1 = Monday).
+#[derive(Debug, Clone, Serialize)]
 pub struct Topic {
     pub id: String,
     /// NULL marks one of the administrator-managed public topics.  Non-NULL
@@ -40,7 +32,6 @@ pub struct Topic {
     /// Set only on personal API responses when the current plan no longer
     /// covers this retained topic. It is not persisted in the database.
     #[serde(skip_serializing_if = "is_false")]
-    #[sqlx(default)]
     pub plan_locked: bool,
     pub name: String,
     pub name_en: String,
@@ -59,12 +50,50 @@ pub struct Topic {
     pub lookback_hours: i32,
     pub daily_run_cap: i32,
     pub sort_weight: i32,
-    pub next_run_at: Option<DateTime<Utc>>,
-    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    pub next_run_at: Option<SystemTime>,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    pub last_run_at: Option<SystemTime>,
     pub last_status: Option<String>,
     pub consecutive_failures: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "crate::clock::rfc3339")]
+    pub updated_at: SystemTime,
+}
+
+impl FromRow for Topic {
+    fn from_row(row: &Row) -> std::result::Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            owner_user_id: row.try_get("owner_user_id")?,
+            // Not a column: the plan decides it once the topics are listed.
+            plan_locked: false,
+            name: row.try_get("name")?,
+            name_en: row.try_get("name_en")?,
+            description: row.try_get("description")?,
+            brief: row.try_get("brief")?,
+            enabled: row.try_get("enabled")?,
+            visible: row.try_get("visible")?,
+            interval_minutes: row.try_get("interval_minutes")?,
+            window_start: row.try_get("window_start")?,
+            window_start_minute: row.try_get("window_start_minute")?,
+            window_end: row.try_get("window_end")?,
+            weekdays: row.try_get("weekdays")?,
+            model: row.try_get("model")?,
+            reasoning_effort: row.try_get("reasoning_effort")?,
+            max_items: row.try_get("max_items")?,
+            lookback_hours: row.try_get("lookback_hours")?,
+            daily_run_cap: row.try_get("daily_run_cap")?,
+            sort_weight: row.try_get("sort_weight")?,
+            next_run_at: row.try_get("next_run_at")?,
+            last_run_at: row.try_get("last_run_at")?,
+            last_status: row.try_get("last_status")?,
+            consecutive_failures: row.try_get("consecutive_failures")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -107,47 +136,55 @@ impl FromRequestParts<AppState> for Scoped {
     }
 }
 
-#[derive(Debug, Serialize, FromRow)]
-struct Run {
-    id: Uuid,
-    triggered_by: String,
-    status: String,
-    started_at: DateTime<Utc>,
-    finished_at: Option<DateTime<Utc>>,
-    model: String,
-    input_tokens: i32,
-    cached_tokens: i32,
-    output_tokens: i32,
-    reasoning_tokens: i32,
-    web_search_calls: i32,
-    x_search_calls: i32,
-    cost_ticks: i64,
-    returned_count: i32,
-    new_count: i32,
-    dup_count: i32,
-    dropped_count: i32,
-    error: Option<String>,
+row! {
+    #[derive(Debug, Serialize)]
+    struct Run {
+        id: Uuid,
+        triggered_by: String,
+        status: String,
+        #[serde(with = "crate::clock::rfc3339")]
+        started_at: SystemTime,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        finished_at: Option<SystemTime>,
+        model: String,
+        input_tokens: i32,
+        cached_tokens: i32,
+        output_tokens: i32,
+        reasoning_tokens: i32,
+        web_search_calls: i32,
+        x_search_calls: i32,
+        cost_ticks: i64,
+        returned_count: i32,
+        new_count: i32,
+        dup_count: i32,
+        dropped_count: i32,
+        error: Option<String>,
+    }
 }
 
-#[derive(Debug, Serialize, FromRow)]
-struct Item {
-    id: Uuid,
-    topic_id: String,
-    day: NaiveDate,
-    title: String,
-    summary: String,
-    title_en: String,
-    summary_en: String,
-    url: String,
-    source: String,
-    published_at: Option<DateTime<Utc>>,
-    tags: Vec<String>,
-    tags_en: Vec<String>,
-    importance: i16,
-    first_seen_at: DateTime<Utc>,
-    seen_count: i32,
-    hidden: bool,
-    pinned: bool,
+row! {
+    #[derive(Debug, Serialize)]
+    struct Item {
+        id: Uuid,
+        topic_id: String,
+        day: Day,
+        title: String,
+        summary: String,
+        title_en: String,
+        summary_en: String,
+        url: String,
+        source: String,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        published_at: Option<SystemTime>,
+        tags: Vec<String>,
+        tags_en: Vec<String>,
+        importance: i16,
+        #[serde(with = "crate::clock::rfc3339")]
+        first_seen_at: SystemTime,
+        seen_count: i32,
+        hidden: bool,
+        pinned: bool,
+    }
 }
 
 /// Every editable column, all optional: a PATCH body, or the settings part of a create.
@@ -194,7 +231,7 @@ struct RunsQuery {
 
 #[derive(Debug, Deserialize)]
 struct ItemsQuery {
-    day: Option<NaiveDate>,
+    day: Option<Day>,
 }
 
 /// Returns the limits currently effective for a topic owner. Public topics are
@@ -207,17 +244,21 @@ pub(crate) async fn limits_for_topic(state: &AppState, topic: &Topic) -> Result<
             daily_run_cap: topic.daily_run_cap.max(1),
         });
     };
-    let pro_until =
-        sqlx::query_scalar::<_, Option<DateTime<Utc>>>("SELECT pro_until FROM users WHERE id = $1")
-            .bind(owner_user_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .flatten();
-    Ok(if pro_until.is_some_and(|until| until > Utc::now()) {
-        auth::PRO_LIMITS
-    } else {
-        auth::FREE_LIMITS
-    })
+    let pro_until = state
+        .pool
+        .optional_value::<Option<SystemTime>>(
+            "SELECT pro_until FROM users WHERE id = $1",
+            &[&owner_user_id],
+        )
+        .await?
+        .flatten();
+    Ok(
+        if pro_until.is_some_and(|until| until > SystemTime::now()) {
+            auth::PRO_LIMITS
+        } else {
+            auth::FREE_LIMITS
+        },
+    )
 }
 
 /// A downgraded account keeps its old topics, but only the oldest topics that
@@ -231,16 +272,15 @@ pub(crate) async fn personal_topic_allowed(
     let Some(owner_user_id) = topic.owner_user_id else {
         return Ok(true);
     };
-    let position = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM topics
-         WHERE owner_user_id = $1
-           AND (created_at < $2 OR (created_at = $2 AND id <= $3))",
-    )
-    .bind(owner_user_id)
-    .bind(topic.created_at)
-    .bind(&topic.id)
-    .fetch_one(&state.pool)
-    .await?;
+    let position = state
+        .pool
+        .value::<i64>(
+            "SELECT COUNT(*) FROM topics
+             WHERE owner_user_id = $1
+               AND (created_at < $2 OR (created_at = $2 AND id <= $3))",
+            &[&owner_user_id, &topic.created_at, &topic.id],
+        )
+        .await?;
     Ok(position <= max_topics)
 }
 
@@ -252,35 +292,40 @@ pub(crate) async fn wake_personal_topics(
     user_id: i64,
     max_topics: i64,
 ) -> Result<()> {
-    sqlx::query(
-        "WITH allowed AS (
-             SELECT id FROM topics
-             WHERE owner_user_id = $1
-             ORDER BY created_at, id
-             LIMIT $2
-         )
-         UPDATE topics
-         SET next_run_at = COALESCE(next_run_at, NOW())
-         WHERE enabled AND id IN (SELECT id FROM allowed)",
-    )
-    .bind(user_id)
-    .bind(max_topics)
-    .execute(&state.pool)
-    .await?;
+    state
+        .pool
+        .run(
+            "WITH allowed AS (
+                 SELECT id FROM topics
+                 WHERE owner_user_id = $1
+                 ORDER BY created_at, id
+                 LIMIT $2
+             )
+             UPDATE topics
+             SET next_run_at = COALESCE(next_run_at, NOW())
+             WHERE enabled AND id IN (SELECT id FROM allowed)",
+            &[&user_id, &max_topics],
+        )
+        .await?;
     Ok(())
 }
 
 async fn load_topic(state: &AppState, id: &str, user: &User, scope: TopicScope) -> Result<Topic> {
     let topic = if scope.is_public() {
-        sqlx::query_as::<_, Topic>("SELECT * FROM topics WHERE id = $1 AND owner_user_id IS NULL")
-            .bind(id)
-            .fetch_optional(&state.pool)
+        state
+            .pool
+            .optional::<Topic>(
+                "SELECT * FROM topics WHERE id = $1 AND owner_user_id IS NULL",
+                &[&id],
+            )
             .await?
     } else {
-        sqlx::query_as::<_, Topic>("SELECT * FROM topics WHERE id = $1 AND owner_user_id = $2")
-            .bind(id)
-            .bind(user.id)
-            .fetch_optional(&state.pool)
+        state
+            .pool
+            .optional::<Topic>(
+                "SELECT * FROM topics WHERE id = $1 AND owner_user_id = $2",
+                &[&id, &user.id],
+            )
             .await?
     };
     topic.ok_or_else(|| AppError::NotFound("主题不存在".into()))
@@ -330,7 +375,7 @@ pub(crate) fn router() -> Router<AppState> {
 /// An interval covering a whole day means "once per active day, at the start time".
 const DAILY_INTERVAL_MINUTES: i32 = 1440;
 
-/// When the topic should run next, in UTC. `last` is the run the cadence continues from;
+/// When the topic should run next. `last` is the run the cadence continues from;
 /// `None` (a new or re-enabled topic) asks for the first run as soon as the window allows.
 /// Failures back off exponentially from 15 minutes, never beyond the normal interval, and
 /// a topic that has hit its daily cap waits for the next day's window. When
@@ -342,68 +387,64 @@ const DAILY_INTERVAL_MINUTES: i32 = 1440;
 /// topic at 15 minutes only for the same admission policy to reject it.
 pub fn next_run_with_min_interval(
     topic: &Topic,
-    tz: Tz,
-    now: DateTime<Utc>,
-    last: Option<DateTime<Utc>>,
+    now: SystemTime,
+    last: Option<SystemTime>,
     today_runs: i64,
     min_interval_minutes: i32,
-) -> DateTime<Utc> {
-    let local = |at: DateTime<Utc>| at.with_timezone(&tz).naive_local();
-    let delay = Duration::minutes(effective_run_delay_minutes(
-        topic.interval_minutes,
-        topic.consecutive_failures,
-        min_interval_minutes,
-    ));
-    let now = local(now);
+) -> SystemTime {
+    let delay = clock::MINUTE
+        * effective_run_delay_minutes(
+            topic.interval_minutes,
+            topic.consecutive_failures,
+            min_interval_minutes,
+        ) as u32;
     let daily = topic.interval_minutes >= DAILY_INTERVAL_MINUTES && topic.consecutive_failures <= 0;
     let mut candidate = match last {
-        Some(at) if daily => next_start_after(topic, local(at)),
-        Some(at) => local(at) + delay,
+        Some(at) if daily => next_start_after(topic, at),
+        Some(at) => at + delay,
         None => now,
     }
     .max(now);
     let start = window_start_time(topic);
     let overnight = topic.window_start > topic.window_end;
     if today_runs >= i64::from(topic.daily_run_cap) {
-        let anchor_day = if overnight && (now.hour() as i32) < topic.window_end {
-            now.date().pred_opt().expect("date in range")
-        } else {
-            now.date()
-        };
-        candidate = candidate.max(next_window_start(topic, next_day(anchor_day)));
+        let anchor_day =
+            if overnight && ((clock::beijing_minute(now) / 60) as i32) < topic.window_end {
+                Day::of(now).pred()
+            } else {
+                Day::of(now)
+            };
+        candidate = candidate.max(next_window_start(topic, anchor_day.succ()));
     }
     loop {
-        let day = candidate.date();
-        let hour = candidate.hour() as i32;
+        let day = Day::of(candidate);
+        let minute = clock::beijing_minute(candidate);
+        let hour = (minute / 60) as i32;
         if overnight {
             // After midnight, the active window belongs to the previous day's
             // start date. The daytime gap rolls forward to the next start.
             let anchor_day = if hour < topic.window_end {
-                day.pred_opt().expect("date in range")
+                day.pred()
             } else {
                 day
             };
-            let in_window = candidate.time() >= start || hour < topic.window_end;
-            if in_window
-                && topic
-                    .weekdays
-                    .contains(&(anchor_day.weekday().number_from_monday() as i16))
-            {
+            let in_window = minute >= start || hour < topic.window_end;
+            if in_window && topic.weekdays.contains(&(anchor_day.weekday() as i16)) {
                 break;
             }
             candidate = next_window_start(topic, day);
         } else {
-            let weekday = day.weekday().number_from_monday() as i16;
+            let weekday = day.weekday() as i16;
             if !topic.weekdays.contains(&weekday) || hour >= topic.window_end {
-                candidate = next_window_start(topic, next_day(day));
-            } else if candidate.time() < start {
+                candidate = next_window_start(topic, day.succ());
+            } else if minute < start {
                 candidate = next_window_start(topic, day);
             } else {
                 break;
             }
         }
     }
-    to_utc(tz, candidate)
+    candidate
 }
 
 /// Returns the delay admission should enforce after the last run. Failed runs
@@ -427,49 +468,29 @@ pub(crate) fn effective_run_delay_minutes(
     interval.min(backoff).max(i64::from(min_interval_minutes))
 }
 
-fn next_day(day: NaiveDate) -> NaiveDate {
-    day.succ_opt().expect("date in range")
+/// The time of day the window opens, in minutes past midnight.
+fn window_start_time(topic: &Topic) -> u32 {
+    topic.window_start as u32 * 60 + topic.window_start_minute as u32
 }
 
-fn window_start_time(topic: &Topic) -> NaiveTime {
-    NaiveTime::from_hms_opt(
-        topic.window_start as u32,
-        topic.window_start_minute as u32,
-        0,
-    )
-    .expect("hour below 24 and minute below 60")
-}
-
-fn next_window_start(topic: &Topic, from: NaiveDate) -> NaiveDateTime {
+fn next_window_start(topic: &Topic, from: Day) -> SystemTime {
     let mut day = from;
     loop {
-        let weekday = day.weekday().number_from_monday() as i16;
+        let weekday = day.weekday() as i16;
         if topic.weekdays.contains(&weekday) {
-            return day.and_time(window_start_time(topic));
+            return day.at(window_start_time(topic));
         }
-        day = next_day(day);
+        day = day.succ();
     }
 }
 
 /// The first window start strictly after `at`.
-fn next_start_after(topic: &Topic, at: NaiveDateTime) -> NaiveDateTime {
-    if at.time() < window_start_time(topic) {
-        next_window_start(topic, at.date())
+fn next_start_after(topic: &Topic, at: SystemTime) -> SystemTime {
+    if clock::beijing_minute(at) < window_start_time(topic) {
+        next_window_start(topic, Day::of(at))
     } else {
-        next_window_start(topic, next_day(at.date()))
+        next_window_start(topic, Day::of(at).succ())
     }
-}
-
-/// Resolves a wall-clock time in `tz`; a time skipped by a DST gap rolls forward an hour.
-pub fn to_utc(tz: Tz, local: NaiveDateTime) -> DateTime<Utc> {
-    tz.from_local_datetime(&local)
-        .earliest()
-        .or_else(|| {
-            tz.from_local_datetime(&(local + Duration::hours(1)))
-                .earliest()
-        })
-        .expect("a local time exists within an hour")
-        .with_timezone(&Utc)
 }
 
 // ---------------------------------------------------------------------------
@@ -481,52 +502,51 @@ async fn status(
     Scoped { user, scope }: Scoped,
 ) -> Result<Json<serde_json::Value>> {
     let mut running = state.in_flight().iter().cloned().collect::<Vec<_>>();
-    let since = day_start(&state);
+    let since = Day::today().start();
     let (runs, cost_ticks) = if scope.is_public() {
-        let public =
-            sqlx::query_scalar::<_, String>("SELECT id FROM topics WHERE owner_user_id IS NULL")
-                .fetch_all(&state.pool)
-                .await?
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
+        let public = state
+            .pool
+            .values::<String>("SELECT id FROM topics WHERE owner_user_id IS NULL", &[])
+            .await?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         running.retain(|id| public.contains(id));
-        sqlx::query_as::<_, (i64, i64)>(
+        state.pool.one::<(i64, i64)>(
             "SELECT COUNT(runs.*), COALESCE(SUM(runs.cost_ticks), 0)::BIGINT FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id IS NULL AND runs.started_at >= $1",
+            &[&since],
         )
-        .bind(since)
-        .fetch_one(&state.pool)
         .await?
     } else {
-        let owned =
-            sqlx::query_scalar::<_, String>("SELECT id FROM topics WHERE owner_user_id = $1")
-                .bind(user.id)
-                .fetch_all(&state.pool)
-                .await?
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
+        let owned = state
+            .pool
+            .values::<String>(
+                "SELECT id FROM topics WHERE owner_user_id = $1",
+                &[&user.id],
+            )
+            .await?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         running.retain(|id| owned.contains(id));
-        sqlx::query_as::<_, (i64, i64)>(
+        state.pool.one::<(i64, i64)>(
             "SELECT COUNT(*), COALESCE(SUM(runs.cost_ticks), 0)::BIGINT FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
+            &[&user.id, &since],
         )
-        .bind(user.id)
-        .bind(since)
-        .fetch_one(&state.pool)
         .await?
     };
     let mut response = json!({
         "running": running,
         "today": { "runs": runs, "cost_ticks": cost_ticks },
-        "timezone": state.config.timezone.name(),
-        "now": Utc::now(),
+        "timezone": clock::ZONE,
+        "now": clock::format_rfc3339(SystemTime::now()),
     });
     if scope.is_public() {
         // The total is an O(1) counter maintained by a database trigger.  The weekly
         // range uses the partial last-login index and is refreshed with the existing
         // admin status poll, so the browser does not need another request.
-        let (registered, active_7d) = sqlx::query_as::<_, (i64, i64)>(
+        let (registered, active_7d) = state.pool.one::<(i64, i64)>(
             "SELECT registered_count, (SELECT COUNT(*) FROM users WHERE status AND last_login_at >= NOW() - INTERVAL '7 days') FROM user_metrics WHERE id = TRUE",
+            &[],
         )
-        .fetch_one(&state.pool)
         .await?;
         response["users"] = json!({
             "active_7d": active_7d,
@@ -543,18 +563,21 @@ async fn list_topics(
     Scoped { user, scope }: Scoped,
 ) -> Result<Json<Vec<Topic>>> {
     let mut topics = if scope.is_public() {
-        sqlx::query_as::<_, Topic>(
-            "SELECT * FROM topics WHERE owner_user_id IS NULL ORDER BY sort_weight, created_at",
-        )
-        .fetch_all(&state.pool)
-        .await?
+        state
+            .pool
+            .all::<Topic>(
+                "SELECT * FROM topics WHERE owner_user_id IS NULL ORDER BY sort_weight, created_at",
+                &[],
+            )
+            .await?
     } else {
-        sqlx::query_as::<_, Topic>(
-            "SELECT * FROM topics WHERE owner_user_id = $1 ORDER BY created_at, id",
-        )
-        .bind(user.id)
-        .fetch_all(&state.pool)
-        .await?
+        state
+            .pool
+            .all::<Topic>(
+                "SELECT * FROM topics WHERE owner_user_id = $1 ORDER BY created_at, id",
+                &[&user.id],
+            )
+            .await?
     };
     if !scope.is_public() {
         let max_topics = user.limits().max_topics as usize;
@@ -645,65 +668,72 @@ async fn create_topic(
         // normal daytime window; calendar controls remain administrator-only.
         (Some(6), Some(0), Some(24), Some(vec![1, 2, 3, 4, 5, 6, 7]))
     };
-    let mut transaction = state.pool.begin().await?;
-    if !scope.is_public() {
-        // Serialising the count and insert keeps two tabs from creating a
-        // second topic at the same time without requiring a trigger.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(user.id)
-            .execute(&mut *transaction)
-            .await?;
-        let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM topics WHERE owner_user_id = $1")
-                .bind(user.id)
-                .fetch_one(&mut *transaction)
+    // The connection returns to the pool once committed, before the reloads below.
+    let topic = {
+        let mut client = state.pool.get().await?;
+        let transaction = client.transaction().await?;
+        if !scope.is_public() {
+            // Serialising the count and insert keeps two tabs from creating a
+            // second topic at the same time without requiring a trigger.
+            transaction
+                .run("SELECT pg_advisory_xact_lock($1)", &[&user.id])
                 .await?;
-        if count >= limits.max_topics {
-            return Err(AppError::TooManyRequests(
-                format!("当前套餐最多创建 {} 个主题", limits.max_topics).into(),
-            ));
+            let count = transaction
+                .value::<i64>(
+                    "SELECT COUNT(*) FROM topics WHERE owner_user_id = $1",
+                    &[&user.id],
+                )
+                .await?;
+            if count >= limits.max_topics {
+                return Err(AppError::TooManyRequests(
+                    format!("当前套餐最多创建 {} 个主题", limits.max_topics).into(),
+                ));
+            }
         }
-    }
-    let topic = sqlx::query_as::<_, Topic>(
-        r#"
-        INSERT INTO topics (
-            id, owner_user_id, name, name_en, description, brief, enabled, interval_minutes, window_start,
-            window_end, weekdays, model, reasoning_effort, max_items, lookback_hours,
-            daily_run_cap, sort_weight, visible, window_start_minute
-        ) VALUES (
-            LOWER(BTRIM($1)), $2, BTRIM($3), BTRIM(COALESCE($4, '')), BTRIM(COALESCE($5, '')), BTRIM($6),
-            COALESCE($7, TRUE), $8, COALESCE($9, 6), COALESCE($10, 24),
-            COALESCE($11, '{1,2,3,4,5}'), COALESCE(NULLIF(BTRIM($12), ''), $18), COALESCE($13, 'low'),
-            COALESCE($14, 8), COALESCE($15, 24), COALESCE($16, 24), COALESCE($17, 0), COALESCE($19, TRUE),
-            COALESCE($20, 0)
-        )
-        RETURNING *
-        "#,
-    )
-    .bind(id)
-    .bind(owner_user_id)
-    .bind(name)
-    .bind(f.name_en)
-    .bind(f.description)
-    .bind(brief)
-    .bind(f.enabled)
-    .bind(interval)
-    .bind(window_start)
-    .bind(window_end)
-    .bind(weekdays)
-    .bind(model)
-    .bind(reasoning_effort)
-    .bind(max_items)
-    .bind(lookback_hours)
-    .bind(daily_run_cap)
-    .bind(sort_weight)
-    .bind(&state.config.ai_default_model)
-    .bind(f.visible)
-    .bind(window_start_minute)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(map_db_error)?;
-    transaction.commit().await?;
+        let topic = transaction
+            .one::<Topic>(
+                r#"
+            INSERT INTO topics (
+                id, owner_user_id, name, name_en, description, brief, enabled, interval_minutes, window_start,
+                window_end, weekdays, model, reasoning_effort, max_items, lookback_hours,
+                daily_run_cap, sort_weight, visible, window_start_minute
+            ) VALUES (
+                LOWER(BTRIM($1)), $2, BTRIM($3), BTRIM(COALESCE($4, '')), BTRIM(COALESCE($5, '')), BTRIM($6),
+                COALESCE($7, TRUE), $8, COALESCE($9, 6), COALESCE($10, 24),
+                COALESCE($11::smallint[], '{1,2,3,4,5}'), COALESCE(NULLIF(BTRIM($12), ''), $18), COALESCE($13, 'low'),
+                COALESCE($14, 8), COALESCE($15, 24), COALESCE($16, 24), COALESCE($17, 0), COALESCE($19, TRUE),
+                COALESCE($20, 0)
+            )
+            RETURNING *
+            "#,
+                &[
+                    &id,
+                    &owner_user_id,
+                    &name,
+                    &f.name_en,
+                    &f.description,
+                    &brief,
+                    &f.enabled,
+                    &interval,
+                    &window_start,
+                    &window_end,
+                    &weekdays,
+                    &model,
+                    &reasoning_effort,
+                    &max_items,
+                    &lookback_hours,
+                    &daily_run_cap,
+                    &sort_weight,
+                    &state.config.ai_default_model,
+                    &f.visible,
+                    &window_start_minute,
+                ],
+            )
+            .await
+            .map_err(map_db_error)?;
+        transaction.commit().await?;
+        topic
+    };
     // Both follow the committed row even when one of them fails.
     let reloaded = if scope.is_public() {
         state.digest.reload_topics(&state).await
@@ -762,8 +792,10 @@ async fn update_topic(
     };
     // COALESCE merges the provided fields in the database, so no read-before-write is
     // needed and the schema's CHECK constraints validate exactly what changed.
-    let topic = sqlx::query_as::<_, Topic>(
-        r#"
+    let topic = state
+        .pool
+        .optional::<Topic>(
+            r#"
         UPDATE topics SET
             name = COALESCE(BTRIM($2), name),
             name_en = COALESCE(BTRIM($3), name_en),
@@ -786,31 +818,32 @@ async fn update_topic(
         WHERE id = $1 AND (($17 AND owner_user_id IS NULL) OR (NOT $17 AND owner_user_id = $18))
         RETURNING *
         "#,
-    )
-    .bind(&id)
-    .bind(f.name)
-    .bind(f.name_en)
-    .bind(f.description)
-    .bind(f.brief)
-    .bind(f.enabled)
-    .bind(f.interval_minutes)
-    .bind(window_start)
-    .bind(window_end)
-    .bind(weekdays)
-    .bind(model)
-    .bind(reasoning_effort)
-    .bind(max_items)
-    .bind(lookback_hours)
-    .bind(daily_run_cap)
-    .bind(sort_weight)
-    .bind(scope.is_public())
-    .bind(user.id)
-    .bind(f.visible)
-    .bind(window_start_minute)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(map_db_error)?
-    .ok_or_else(|| AppError::NotFound("主题不存在".into()))?;
+            &[
+                &id,
+                &f.name,
+                &f.name_en,
+                &f.description,
+                &f.brief,
+                &f.enabled,
+                &f.interval_minutes,
+                &window_start,
+                &window_end,
+                &weekdays,
+                &model,
+                &reasoning_effort,
+                &max_items,
+                &lookback_hours,
+                &daily_run_cap,
+                &sort_weight,
+                &scope.is_public(),
+                &user.id,
+                &f.visible,
+                &window_start_minute,
+            ],
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or_else(|| AppError::NotFound("主题不存在".into()))?;
     // Both follow the committed row even when one of them fails.
     let reloaded = if scope.is_public() {
         if current.enabled != topic.enabled || current.visible != topic.visible {
@@ -830,26 +863,28 @@ async fn delete_topic(
     Scoped { user, scope }: Scoped,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let mut transaction = state.pool.begin().await?;
-    if !scope.is_public() {
-        // Keep deletion and the quota-promotion wake-up ordered with create and
-        // run admission for this account.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(user.id)
-            .execute(&mut *transaction)
+    // The connection returns to the pool once committed, before the reloads below.
+    {
+        let mut client = state.pool.get().await?;
+        let transaction = client.transaction().await?;
+        if !scope.is_public() {
+            // Keep deletion and the quota-promotion wake-up ordered with create and
+            // run admission for this account.
+            transaction
+                .run("SELECT pg_advisory_xact_lock($1)", &[&user.id])
+                .await?;
+        }
+        let deleted = transaction
+            .run(
+                "DELETE FROM topics WHERE id = $1 AND (($2 AND owner_user_id IS NULL) OR (NOT $2 AND owner_user_id = $3))",
+                &[&id, &scope.is_public(), &user.id],
+            )
             .await?;
+        if deleted == 0 {
+            return Err(AppError::NotFound("主题不存在".into()));
+        }
+        transaction.commit().await?;
     }
-    let deleted = sqlx::query("DELETE FROM topics WHERE id = $1 AND (($2 AND owner_user_id IS NULL) OR (NOT $2 AND owner_user_id = $3))")
-        .bind(&id)
-        .bind(scope.is_public())
-        .bind(user.id)
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
-    if deleted == 0 {
-        return Err(AppError::NotFound("主题不存在".into()));
-    }
-    transaction.commit().await?;
     if scope.is_public() {
         state.digest.forget_topic(&id).await;
         state.digest.reload_topics(&state).await?;
@@ -878,17 +913,17 @@ async fn list_runs(
     ApiQuery(query): ApiQuery<RunsQuery>,
 ) -> Result<Json<Vec<Run>>> {
     load_topic(&state, &id, &user, scope).await?;
-    let runs = sqlx::query_as::<_, Run>(
-        "SELECT id, triggered_by, status, started_at, finished_at, model,
-                input_tokens, cached_tokens, output_tokens, reasoning_tokens,
-                web_search_calls, x_search_calls, cost_ticks, returned_count,
-                new_count, dup_count, dropped_count, error
-         FROM runs WHERE topic_id = $1 ORDER BY started_at DESC LIMIT $2",
-    )
-    .bind(&id)
-    .bind(query.limit.unwrap_or(50).clamp(1, 200))
-    .fetch_all(&state.pool)
-    .await?;
+    let runs = state
+        .pool
+        .all::<Run>(
+            "SELECT id, triggered_by, status, started_at, finished_at, model,
+                    input_tokens, cached_tokens, output_tokens, reasoning_tokens,
+                    web_search_calls, x_search_calls, cost_ticks, returned_count,
+                    new_count, dup_count, dropped_count, error
+             FROM runs WHERE topic_id = $1 ORDER BY started_at DESC LIMIT $2",
+            &[&id, &query.limit.unwrap_or(50).clamp(1, 200)],
+        )
+        .await?;
     Ok(Json(runs))
 }
 
@@ -901,25 +936,23 @@ async fn list_items(
     load_topic(&state, &id, &user, scope).await?;
     let day = match query.day {
         Some(day) => day,
-        None => sqlx::query_scalar::<_, Option<NaiveDate>>(
-            "SELECT MAX(day) FROM items WHERE topic_id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&state.pool)
-        .await?
-        .unwrap_or_else(|| state.digest.today()),
+        None => state
+            .pool
+            .value::<Option<Day>>("SELECT MAX(day) FROM items WHERE topic_id = $1", &[&id])
+            .await?
+            .unwrap_or_else(Day::today),
     };
-    let items = sqlx::query_as::<_, Item>(
-        "SELECT id, topic_id, day, title, summary, title_en, summary_en, url, source,
-                published_at, tags, tags_en, importance, first_seen_at,
-                seen_count, hidden, pinned
-         FROM items WHERE topic_id = $1 AND day = $2
-         ORDER BY pinned DESC, published_at DESC NULLS LAST, first_seen_at DESC",
-    )
-    .bind(&id)
-    .bind(day)
-    .fetch_all(&state.pool)
-    .await?;
+    let items = state
+        .pool
+        .all::<Item>(
+            "SELECT id, topic_id, day, title, summary, title_en, summary_en, url, source,
+                    published_at, tags, tags_en, importance, first_seen_at,
+                    seen_count, hidden, pinned
+             FROM items WHERE topic_id = $1 AND day = $2
+             ORDER BY pinned DESC, published_at DESC NULLS LAST, first_seen_at DESC",
+            &[&id, &day],
+        )
+        .await?;
     Ok(Json(items))
 }
 
@@ -929,32 +962,41 @@ async fn update_item(
     Path(id): Path<Uuid>,
     ApiJson(request): ApiJson<UpdateItem>,
 ) -> Result<Json<Item>> {
-    let mut transaction = state.pool.begin().await?;
-    let item = sqlx::query_as::<_, Item>(
-        "UPDATE items SET hidden = COALESCE($2, hidden), pinned = COALESCE($3, pinned)
-         WHERE id = $1 AND EXISTS (
-             SELECT 1 FROM topics WHERE topics.id = items.topic_id
-             AND (($4 AND topics.owner_user_id IS NULL) OR (NOT $4 AND topics.owner_user_id = $5))
-         )
-         RETURNING id, topic_id, day, title, summary, title_en, summary_en, url, source,
-                   published_at, tags, tags_en, importance, first_seen_at,
-                   seen_count, hidden, pinned",
-    )
-    .bind(id)
-    .bind(request.hidden)
-    .bind(request.pinned)
-    .bind(scope.is_public())
-    .bind(user.id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    .ok_or_else(|| AppError::NotFound("条目不存在".into()))?;
-    if request.hidden.is_some() || request.pinned.is_some() {
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-            .bind(&item.topic_id)
-            .execute(&mut *transaction)
-            .await?;
-    }
-    transaction.commit().await?;
+    // The connection returns to the pool once committed, before the refresh below.
+    let item = {
+        let mut client = state.pool.get().await?;
+        let transaction = client.transaction().await?;
+        let item = transaction
+            .optional::<Item>(
+                "UPDATE items SET hidden = COALESCE($2, hidden), pinned = COALESCE($3, pinned)
+                 WHERE id = $1 AND EXISTS (
+                     SELECT 1 FROM topics WHERE topics.id = items.topic_id
+                     AND (($4 AND topics.owner_user_id IS NULL) OR (NOT $4 AND topics.owner_user_id = $5))
+                 )
+                 RETURNING id, topic_id, day, title, summary, title_en, summary_en, url, source,
+                           published_at, tags, tags_en, importance, first_seen_at,
+                           seen_count, hidden, pinned",
+                &[
+                    &id,
+                    &request.hidden,
+                    &request.pinned,
+                    &scope.is_public(),
+                    &user.id,
+                ],
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound("条目不存在".into()))?;
+        if request.hidden.is_some() || request.pinned.is_some() {
+            transaction
+                .run(
+                    "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+                    &[&item.topic_id],
+                )
+                .await?;
+        }
+        transaction.commit().await?;
+        item
+    };
     if scope.is_public() {
         republish(&state, &item.topic_id, item.day).await;
     }
@@ -966,26 +1008,29 @@ async fn delete_item(
     Scoped { user, scope }: Scoped,
     Path(id): Path<Uuid>,
 ) -> Result<Response> {
-    let mut transaction = state.pool.begin().await?;
-    let (topic_id, day) = sqlx::query_as::<_, (String, NaiveDate)>(
-        "DELETE FROM items WHERE id = $1 AND EXISTS (SELECT 1 FROM topics WHERE topics.id = items.topic_id AND (($2 AND topics.owner_user_id IS NULL) OR (NOT $2 AND topics.owner_user_id = $3))) RETURNING topic_id, day",
-    )
-    .bind(id)
-    .bind(scope.is_public())
-    .bind(user.id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    .ok_or_else(|| AppError::NotFound("条目不存在".into()))?;
-    // An item deleted by hand is taken down, unlike one pruned by age: its bookmarks go too.
-    sqlx::query("DELETE FROM bookmarks WHERE target = $1")
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
-    sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-        .bind(&topic_id)
-        .execute(&mut *transaction)
-        .await?;
-    transaction.commit().await?;
+    // The connection returns to the pool once committed, before the refresh below.
+    let (topic_id, day) = {
+        let mut client = state.pool.get().await?;
+        let transaction = client.transaction().await?;
+        let (topic_id, day) = transaction.optional::<(String, Day)>(
+            "DELETE FROM items WHERE id = $1 AND EXISTS (SELECT 1 FROM topics WHERE topics.id = items.topic_id AND (($2 AND topics.owner_user_id IS NULL) OR (NOT $2 AND topics.owner_user_id = $3))) RETURNING topic_id, day",
+            &[&id, &scope.is_public(), &user.id],
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("条目不存在".into()))?;
+        // An item deleted by hand is taken down, unlike one pruned by age: its bookmarks go too.
+        transaction
+            .run("DELETE FROM bookmarks WHERE target = $1", &[&id])
+            .await?;
+        transaction
+            .run(
+                "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+                &[&topic_id],
+            )
+            .await?;
+        transaction.commit().await?;
+        (topic_id, day)
+    };
     if scope.is_public() {
         republish(&state, &topic_id, day).await;
     }
@@ -994,7 +1039,7 @@ async fn delete_item(
 
 /// Shows readers an edit that is already committed. Should reloading the day fail, the
 /// topic's kept days go, so the next read loads them again instead of serving the old ones.
-async fn republish(state: &AppState, topic: &str, day: NaiveDate) {
+async fn republish(state: &AppState, topic: &str, day: Day) {
     if let Err(error) = state.digest.refresh(state, topic, day).await {
         tracing::warn!(%error, topic, "feed refresh after an edit failed");
         state.digest.forget_topic(topic).await;
@@ -1003,14 +1048,13 @@ async fn republish(state: &AppState, topic: &str, day: NaiveDate) {
 
 /// Translates the schema's own guarantees back into the API's error contract, so the
 /// checks live once, in the database.
-fn map_db_error(error: sqlx::Error) -> AppError {
-    let Some(db_error) = error.as_database_error() else {
-        return AppError::Sqlx(error);
-    };
-    match (db_error.code().as_deref(), db_error.constraint()) {
-        (Some("23505"), _) => AppError::Conflict("主题 ID 已存在".into()),
-        (Some("23514"), constraint) => AppError::BadRequest(
-            match constraint {
+fn map_db_error(error: AppError) -> AppError {
+    let code = error.sql_state();
+    if code == Some(&SqlState::UNIQUE_VIOLATION) {
+        AppError::Conflict("主题 ID 已存在".into())
+    } else if code == Some(&SqlState::CHECK_VIOLATION) {
+        AppError::BadRequest(
+            match error.constraint() {
                 Some("topics_id_valid") => "主题 ID 只能包含小写字母、数字和连字符，最长 32 位",
                 Some("topics_name_valid") => "名称不能为空且不超过 60 字",
                 Some("topics_name_en_valid") => "英文名称不超过 60 字",
@@ -1030,26 +1074,26 @@ fn map_db_error(error: sqlx::Error) -> AppError {
                 _ => "请求内容不符合要求",
             }
             .into(),
-        ),
-        _ => AppError::Sqlx(error),
+        )
+    } else {
+        error
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Topic, effective_run_delay_minutes, next_run_with_min_interval};
-    use chrono::{DateTime, TimeZone, Utc};
-    use chrono_tz::{Asia::Shanghai, Tz};
+    use crate::clock::Day;
+    use std::time::SystemTime;
 
     /// The scheduler with the 15-minute floor.
     fn next_run(
         topic: &Topic,
-        tz: Tz,
-        now: DateTime<Utc>,
-        last: Option<DateTime<Utc>>,
+        now: SystemTime,
+        last: Option<SystemTime>,
         today_runs: i64,
-    ) -> DateTime<Utc> {
-        next_run_with_min_interval(topic, tz, now, last, today_runs, 15)
+    ) -> SystemTime {
+        next_run_with_min_interval(topic, now, last, today_runs, 15)
     }
 
     fn topic() -> Topic {
@@ -1078,8 +1122,8 @@ mod tests {
             last_run_at: None,
             last_status: None,
             consecutive_failures: 0,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: SystemTime::now(),
+            updated_at: SystemTime::now(),
         }
     }
 
@@ -1093,23 +1137,19 @@ mod tests {
     }
 
     // 2026-09-03 is a Thursday.
-    fn local(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Shanghai
-            .with_ymd_and_hms(y, m, d, h, min, 0)
-            .single()
-            .expect("valid time")
-            .with_timezone(&Utc)
+    fn local(y: i64, m: u32, d: u32, h: u32, min: u32) -> SystemTime {
+        Day::from_ymd(y, m, d).expect("valid date").at(h * 60 + min)
     }
 
     #[test]
     fn continues_the_cadence_inside_the_window() {
         let now = local(2026, 9, 3, 10, 5);
         assert_eq!(
-            next_run(&topic(), Shanghai, now, Some(local(2026, 9, 3, 10, 0)), 5),
+            next_run(&topic(), now, Some(local(2026, 9, 3, 10, 0)), 5),
             local(2026, 9, 3, 11, 0)
         );
         // A first run happens right away.
-        assert_eq!(next_run(&topic(), Shanghai, now, None, 0), now);
+        assert_eq!(next_run(&topic(), now, None, 0), now);
     }
 
     #[test]
@@ -1118,7 +1158,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &topic(),
-                Shanghai,
                 local(2026, 9, 3, 23, 30),
                 Some(local(2026, 9, 3, 23, 30)),
                 1
@@ -1129,7 +1168,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &topic(),
-                Shanghai,
                 local(2026, 9, 4, 23, 30),
                 Some(local(2026, 9, 4, 23, 30)),
                 1
@@ -1138,7 +1176,7 @@ mod tests {
         );
         // Before the window opens.
         assert_eq!(
-            next_run(&topic(), Shanghai, local(2026, 9, 3, 4, 0), None, 0),
+            next_run(&topic(), local(2026, 9, 3, 4, 0), None, 0),
             local(2026, 9, 3, 6, 0)
         );
     }
@@ -1150,7 +1188,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &overnight,
-                Shanghai,
                 local(2026, 9, 3, 21, 0),
                 Some(local(2026, 9, 3, 21, 0)),
                 1
@@ -1161,7 +1198,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &overnight,
-                Shanghai,
                 local(2026, 9, 4, 2, 0),
                 Some(local(2026, 9, 4, 1, 0)),
                 1
@@ -1172,7 +1208,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &overnight,
-                Shanghai,
                 local(2026, 9, 4, 7, 0),
                 Some(local(2026, 9, 4, 5, 0)),
                 1
@@ -1183,7 +1218,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &overnight,
-                Shanghai,
                 local(2026, 9, 5, 7, 0),
                 Some(local(2026, 9, 5, 5, 0)),
                 1
@@ -1196,7 +1230,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &capped,
-                Shanghai,
                 local(2026, 9, 4, 2, 0),
                 Some(local(2026, 9, 4, 1, 0)),
                 1
@@ -1211,17 +1244,17 @@ mod tests {
         failing.consecutive_failures = 1;
         let at = local(2026, 9, 3, 10, 0);
         assert_eq!(
-            next_run(&failing, Shanghai, at, Some(at), 1),
+            next_run(&failing, at, Some(at), 1),
             local(2026, 9, 3, 10, 15)
         );
         failing.consecutive_failures = 3;
         assert_eq!(
-            next_run(&failing, Shanghai, at, Some(at), 1),
+            next_run(&failing, at, Some(at), 1),
             local(2026, 9, 3, 11, 0)
         );
 
         assert_eq!(
-            next_run(&topic(), Shanghai, at, Some(at), 24),
+            next_run(&topic(), at, Some(at), 24),
             local(2026, 9, 4, 6, 0)
         );
     }
@@ -1254,7 +1287,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &daily,
-                Shanghai,
                 local(2026, 9, 3, 4, 41),
                 Some(local(2026, 9, 3, 4, 31)),
                 1
@@ -1265,7 +1297,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &daily,
-                Shanghai,
                 local(2026, 9, 3, 2, 5),
                 Some(local(2026, 9, 3, 2, 0)),
                 1
@@ -1275,7 +1306,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &daily,
-                Shanghai,
                 local(2026, 9, 3, 15, 1),
                 Some(local(2026, 9, 3, 15, 0)),
                 2
@@ -1286,7 +1316,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &daily,
-                Shanghai,
                 local(2026, 9, 5, 9, 0),
                 Some(local(2026, 9, 3, 4, 30)),
                 0
@@ -1295,7 +1324,7 @@ mod tests {
         );
         // Before the start minute a new topic waits for it.
         assert_eq!(
-            next_run(&daily, Shanghai, local(2026, 9, 3, 4, 10), None, 0),
+            next_run(&daily, local(2026, 9, 3, 4, 10), None, 0),
             local(2026, 9, 3, 4, 30)
         );
     }
@@ -1306,14 +1335,13 @@ mod tests {
         failing.consecutive_failures = 1;
         let at = local(2026, 9, 3, 4, 30);
         assert_eq!(
-            next_run(&failing, Shanghai, at, Some(at), 1),
+            next_run(&failing, at, Some(at), 1),
             local(2026, 9, 3, 4, 45)
         );
         failing.consecutive_failures = 3;
         assert_eq!(
             next_run(
                 &failing,
-                Shanghai,
                 local(2026, 9, 3, 5, 50),
                 Some(local(2026, 9, 3, 5, 45)),
                 3
@@ -1326,7 +1354,6 @@ mod tests {
         assert_eq!(
             next_run(
                 &weekdays,
-                Shanghai,
                 local(2026, 9, 4, 4, 35),
                 Some(local(2026, 9, 4, 4, 30)),
                 1
@@ -1337,7 +1364,7 @@ mod tests {
         let mut narrow = daily_topic();
         narrow.window_end = 5;
         assert_eq!(
-            next_run(&narrow, Shanghai, local(2026, 9, 3, 5, 10), None, 0),
+            next_run(&narrow, local(2026, 9, 3, 5, 10), None, 0),
             local(2026, 9, 4, 4, 30)
         );
     }
@@ -1347,17 +1374,17 @@ mod tests {
         let mut regular = topic();
         regular.window_start_minute = 15;
         assert_eq!(
-            next_run(&regular, Shanghai, local(2026, 9, 3, 6, 5), None, 0),
+            next_run(&regular, local(2026, 9, 3, 6, 5), None, 0),
             local(2026, 9, 3, 6, 15)
         );
         let mut overnight = overnight_topic();
         overnight.window_start_minute = 30;
         assert_eq!(
-            next_run(&overnight, Shanghai, local(2026, 9, 3, 22, 10), None, 0),
+            next_run(&overnight, local(2026, 9, 3, 22, 10), None, 0),
             local(2026, 9, 3, 22, 30)
         );
         assert_eq!(
-            next_run(&overnight, Shanghai, local(2026, 9, 4, 2, 0), None, 0),
+            next_run(&overnight, local(2026, 9, 4, 2, 0), None, 0),
             local(2026, 9, 4, 2, 0)
         );
     }

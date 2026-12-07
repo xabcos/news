@@ -12,6 +12,8 @@
 use super::{Kind, LISTED, Listed, Quota, check, parse, take, xabc};
 use crate::{
     auth::User,
+    clock::Day,
+    db::{Db, QueryBuilder, row},
     error::{ApiJson, AppError, Result},
     state::AppState,
 };
@@ -21,10 +23,10 @@ use axum::{
     http::StatusCode,
     routing::{get, patch},
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{FromRow, QueryBuilder};
+use std::time::SystemTime;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 /// Where 调研 lists its articles.
@@ -62,40 +64,47 @@ struct Public {
     public: bool,
 }
 
-/// A question waiting, being written or failed, whether the reader asked it, and how it stands
-/// while it waits (`standing`); for a request to bring an article up to date, that article's
-/// title.
-#[derive(FromRow, Serialize)]
-struct Queued {
-    id: Uuid,
-    question: String,
-    updating: Option<String>,
-    author: String,
-    mine: bool,
-    pro: bool,
-    public: bool,
-    asked_at: DateTime<Utc>,
-    started_at: Option<DateTime<Utc>>,
-    writing: bool,
-    failed: bool,
-    ahead: Option<i64>,
-    minutes: Option<i64>,
-    now: Option<bool>,
+row! {
+    /// A question waiting, being written or failed, whether the reader asked it, and how it stands
+    /// while it waits (`standing`); for a request to bring an article up to date, that article's
+    /// title.
+    #[derive(Serialize)]
+    struct Queued {
+        id: Uuid,
+        question: String,
+        updating: Option<String>,
+        author: String,
+        mine: bool,
+        pro: bool,
+        public: bool,
+        #[serde(with = "crate::clock::rfc3339")]
+        asked_at: SystemTime,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        started_at: Option<SystemTime>,
+        writing: bool,
+        failed: bool,
+        ahead: Option<i64>,
+        minutes: Option<i64>,
+        now: Option<bool>,
+    }
 }
 
-/// A research article, whether the reader asked for it and whether its author is on Pro now or
-/// an administrator, who asks with Pro.
-#[derive(FromRow, Serialize)]
-struct Researched {
-    id: Uuid,
-    title: String,
-    author: String,
-    mine: bool,
-    status: String,
-    held: Option<String>,
-    views: i64,
-    created_at: DateTime<Utc>,
-    pro: bool,
+row! {
+    /// A research article, whether the reader asked for it and whether its author is on Pro now or
+    /// an administrator, who asks with Pro.
+    #[derive(Serialize)]
+    struct Researched {
+        id: Uuid,
+        title: String,
+        author: String,
+        mine: bool,
+        status: String,
+        held: Option<String>,
+        views: i64,
+        #[serde(with = "crate::clock::rfc3339")]
+        created_at: SystemTime,
+        pro: bool,
+    }
 }
 
 /// Whether a reader may keep research to themselves and waits with Pro: on Pro, or an
@@ -117,7 +126,7 @@ fn writing(state: &AppState) -> Vec<Uuid> {
 /// Pushes the questions waiting, all but failed ones and those being `written`, in the order
 /// XABC takes them, each with how many wait before it (`ahead`): any cut off by a restart first,
 /// then Pro before Free, each in the order asked.
-fn queue(query: &mut QueryBuilder<sqlx::Postgres>, written: &[Uuid]) {
+fn queue(query: &mut QueryBuilder<'_>, written: &[Uuid]) {
     query
         .push(
             "SELECT id, row_number() OVER (ORDER BY started_at IS NULL, NOT pro, asked_at, id) - 1 AS ahead
@@ -130,7 +139,7 @@ fn queue(query: &mut QueryBuilder<sqlx::Postgres>, written: &[Uuid]) {
 /// Pushes how a waiting question `q` of `queue` stands while `written` are being written,
 /// `writers` at a time: how many wait before it (`ahead`), about how many minutes until it is
 /// written (`minutes`), and whether a writer is free for it at once (`now`).
-fn standing(query: &mut QueryBuilder<sqlx::Postgres>, written: usize, writers: usize) {
+fn standing(query: &mut QueryBuilder<'_>, written: usize, writers: usize) {
     let (written, writers) = (written as i64, writers as i64);
     query
         .push("q.ahead, ((q.ahead + ")
@@ -177,40 +186,38 @@ async fn list(State(state): State<AppState>, user: User) -> Result<Json<Value>> 
           LEFT JOIN articles a ON a.id = r.article LEFT JOIN (",
     );
     queue(&mut query, &written);
-    let queue: Vec<Queued> = query
+    query
         .push(") q ON q.id = r.id WHERE r.author_id = ")
         .push_bind(user.id)
         .push(" OR ")
         .push_bind(admin)
-        .push(" ORDER BY r.failed, q.ahead NULLS FIRST, r.asked_at")
-        .build_query_as()
-        .fetch_all(&state.pool)
+        .push(" ORDER BY r.failed, q.ahead NULLS FIRST, r.asked_at");
+    let queue: Vec<Queued> = state.pool.all(query.sql(), &query.params()).await?;
+    let mut articles: Vec<Researched> = state
+        .pool
+        .all(
+            "SELECT a.id, a.title, w.name AS author, a.author_id = $1 AS mine, a.status, a.held,
+                    a.views, a.created_at, u.role = 'admin' OR COALESCE(u.pro_until > now(), false) AS pro
+             FROM articles a JOIN authors w ON w.user_id = a.author_id JOIN users u ON u.id = a.author_id
+             WHERE a.kind = 'question' AND (a.author_id = $1 OR $2)
+             ORDER BY a.created_at DESC, a.id DESC LIMIT $3",
+            &[&user.id, &admin, &admin.then_some(30_i64)],
+        )
         .await?;
-    let mut articles: Vec<Researched> = sqlx::query_as(
-        "SELECT a.id, a.title, w.name AS author, a.author_id = $1 AS mine, a.status, a.held,
-                a.views, a.created_at, u.role = 'admin' OR COALESCE(u.pro_until > now(), false) AS pro
-         FROM articles a JOIN authors w ON w.user_id = a.author_id JOIN users u ON u.id = a.author_id
-         WHERE a.kind = 'question' AND (a.author_id = $1 OR $2)
-         ORDER BY a.created_at DESC, a.id DESC LIMIT $3",
-    )
-    .bind(user.id)
-    .bind(admin)
-    .bind(admin.then_some(30_i64))
-    .fetch_all(&state.pool)
-    .await?;
     // A reader isn't told why an article waits: it would help word around the review.
     if !admin {
         for article in &mut articles {
             article.held = None;
         }
     }
-    let used: i16 =
-        sqlx::query_scalar("SELECT research FROM authors WHERE user_id = $1 AND day = $2")
-            .bind(user.id)
-            .bind(state.digest.today())
-            .fetch_optional(&state.pool)
-            .await?
-            .unwrap_or(0);
+    let used: i16 = state
+        .pool
+        .optional_value(
+            "SELECT research FROM authors WHERE user_id = $1 AND day = $2",
+            &[&user.id, &Day::today()],
+        )
+        .await?
+        .unwrap_or(0);
     let private = private(&user);
     let limit = allowance(&state, &user, private);
     Ok(Json(json!({
@@ -242,9 +249,12 @@ async fn ask(
             format!("问题最多 {QUESTION_CHARS} 个字").into(),
         ));
     }
-    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM authors WHERE user_id = $1)")
-        .bind(user.id)
-        .fetch_one(&state.pool)
+    if !state
+        .pool
+        .value::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM authors WHERE user_id = $1)",
+            &[&user.id],
+        )
         .await?
     {
         return Err(AppError::Conflict(
@@ -253,11 +263,9 @@ async fn ask(
     }
     if let Some(article) = request.article {
         let updatable = user.is_admin()
-            && QueryBuilder::new(LISTED)
-                .push(" WHERE a.id = ")
-                .push_bind(article)
-                .build_query_as::<Listed>()
-                .fetch_optional(&state.pool)
+            && state
+                .pool
+                .optional::<Listed>(&format!("{LISTED} WHERE a.id = $1"), &[&article])
                 .await?
                 .is_some_and(|article| article.updatable);
         if !updatable {
@@ -281,7 +289,7 @@ async fn ask(
         ));
     }
     if !user.is_admin() {
-        take(&state.pool, user.id, state.digest.today(), Quota::Reviews).await?;
+        take(&state.pool, user.id, Day::today(), Quota::Reviews).await?;
         if let Some(reason) = check::question(&state, question).await {
             return Err(AppError::BadRequest(
                 format!("这个问题不能调研：{reason}").into(),
@@ -289,37 +297,32 @@ async fn ask(
         }
     }
     let id = Uuid::new_v4();
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
     let day = match limit {
-        Some(limit) => Some(
-            take(
-                &mut *tx,
-                user.id,
-                state.digest.today(),
-                Quota::Research(limit),
-            )
-            .await?,
-        ),
+        Some(limit) => Some(take(&tx, user.id, Day::today(), Quota::Research(limit)).await?),
         None => None,
     };
-    sqlx::query(
+    tx.run(
         "INSERT INTO research (id, author_id, question, pro, public, day, article)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &id,
+            &user.id,
+            &question,
+            &pro,
+            &request.public,
+            &day,
+            &request.article,
+        ],
     )
-    .bind(id)
-    .bind(user.id)
-    .bind(question)
-    .bind(pro)
-    .bind(request.public)
-    .bind(day)
-    .bind(request.article)
-    .execute(&mut *tx)
     .await
-    .map_err(|error| match &error {
-        sqlx::Error::Database(database) if database.is_unique_violation() => {
+    .map_err(|error| {
+        if error.sql_state() == Some(&SqlState::UNIQUE_VIOLATION) {
             AppError::Conflict("这篇文章已经在等 XABC 更新".into())
+        } else {
+            error
         }
-        _ => error.into(),
     })?;
     let written = writing(&state);
     let mut query = QueryBuilder::new("SELECT ");
@@ -330,12 +333,8 @@ async fn ask(
     );
     query.push(" FROM (");
     queue(&mut query, &written);
-    let (ahead, minutes, now): (i64, i64, bool) = query
-        .push(") q WHERE id = ")
-        .push_bind(id)
-        .build_query_as()
-        .fetch_one(&mut *tx)
-        .await?;
+    query.push(") q WHERE id = ").push_bind(id);
+    let (ahead, minutes, now): (i64, i64, bool) = tx.one(query.sql(), &query.params()).await?;
     tx.commit().await?;
     Ok(Json(
         json!({ "id": id, "ahead": ahead, "minutes": minutes, "now": now }),
@@ -356,13 +355,13 @@ async fn publicize(
         return Err(AppError::Forbidden("不公开是 Pro 功能".into()));
     }
     let id = parse(&id)?;
-    if sqlx::query("UPDATE research SET public = $3 WHERE id = $1 AND author_id = $2")
-        .bind(id)
-        .bind(user.id)
-        .bind(request.public)
-        .execute(&state.pool)
+    if state
+        .pool
+        .run(
+            "UPDATE research SET public = $3 WHERE id = $1 AND author_id = $2",
+            &[&id, &user.id, &request.public],
+        )
         .await?
-        .rows_affected()
         > 0
     {
         return Ok(Json(json!({ "public": request.public })));
@@ -372,19 +371,17 @@ async fn publicize(
         (true, true) => "published",
         (true, false) => "pending",
     };
-    let revision: i32 = sqlx::query_scalar(
-        "UPDATE articles SET status = $3, revision = revision + 1,
-             published_at = CASE WHEN $3 = 'published' THEN COALESCE(published_at, now()) ELSE published_at END
-         WHERE id = $1 AND author_id = $2 AND kind = 'question' AND (status = 'draft') = $4
-         RETURNING revision",
-    )
-    .bind(id)
-    .bind(user.id)
-    .bind(status)
-    .bind(request.public)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Conflict("调研不存在或刚有变化，请刷新后再试".into()))?;
+    let revision: i32 = state
+        .pool
+        .optional_value(
+            "UPDATE articles SET status = $3, revision = revision + 1,
+                 published_at = CASE WHEN $3 = 'published' THEN COALESCE(published_at, now()) ELSE published_at END
+             WHERE id = $1 AND author_id = $2 AND kind = 'question' AND (status = 'draft') = $4
+             RETURNING revision",
+            &[&id, &user.id, &status, &request.public],
+        )
+        .await?
+        .ok_or_else(|| AppError::Conflict("调研不存在或刚有变化，请刷新后再试".into()))?;
     let status = match status {
         "pending" => check::settled(&state, id, revision).await?.0,
         status => status.to_owned(),
@@ -400,22 +397,21 @@ async fn remove(
     user: User,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let taken: i64 = sqlx::query_scalar(
-        "WITH taken AS (
-             DELETE FROM research
-             WHERE id = $1 AND (author_id = $2 OR $3) AND (started_at IS NULL OR failed OR $3)
-             RETURNING author_id, CASE WHEN NOT failed THEN day END AS day
-         ), given AS (
-             UPDATE authors w SET research = research - 1 FROM taken t
-             WHERE w.user_id = t.author_id AND w.day = t.day AND w.research > 0
-         )
-         SELECT count(*) FROM taken",
-    )
-    .bind(parse(&id)?)
-    .bind(user.id)
-    .bind(user.is_admin())
-    .fetch_one(&state.pool)
-    .await?;
+    let taken: i64 = state
+        .pool
+        .value(
+            "WITH taken AS (
+                 DELETE FROM research
+                 WHERE id = $1 AND (author_id = $2 OR $3) AND (started_at IS NULL OR failed OR $3)
+                 RETURNING author_id, CASE WHEN NOT failed THEN day END AS day
+             ), given AS (
+                 UPDATE authors w SET research = research - 1 FROM taken t
+                 WHERE w.user_id = t.author_id AND w.day = t.day AND w.research > 0
+             )
+             SELECT count(*) FROM taken",
+            &[&parse(&id)?, &user.id, &user.is_admin()],
+        )
+        .await?;
     if taken == 0 {
         return Err(AppError::NotFound("调研不存在或已经开始写".into()));
     }
@@ -437,12 +433,13 @@ pub(crate) async fn tick(state: &AppState) {
     let mut query =
         QueryBuilder::new("UPDATE research SET started_at = now() WHERE id IN (SELECT id FROM (");
     queue(&mut query, &written);
-    let next = query
+    query
         .push(") q ORDER BY ahead LIMIT ")
         .push_bind(free as i64)
-        .push(") RETURNING id, question, article")
-        .build_query_as::<(Uuid, String, Option<Uuid>)>()
-        .fetch_all(&state.pool)
+        .push(") RETURNING id, question, article");
+    let next = state
+        .pool
+        .all::<(Uuid, String, Option<Uuid>)>(query.sql(), &query.params())
         .await;
     let next = match next {
         Ok(next) => next,
@@ -480,13 +477,10 @@ async fn write(state: &AppState, id: Uuid, question: &str, article: Option<Uuid>
     if let Some(article) = article {
         let (revision, cover, updated) = xabc::updated(state, article, question).await?;
         // The article first, then the request, as deleting the article takes them.
-        let mut tx = state.pool.begin().await?;
-        xabc::revised(&mut tx, article, revision, cover, &updated).await?;
-        let waiting = sqlx::query("DELETE FROM research WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let mut client = state.pool.get().await?;
+        let tx = client.transaction().await?;
+        xabc::revised(&tx, article, revision, cover, &updated).await?;
+        let waiting = tx.run("DELETE FROM research WHERE id = $1", &[&id]).await?;
         if waiting == 0 {
             tracing::info!(%id, "an update was taken back while XABC wrote it");
             return Ok(());
@@ -523,25 +517,26 @@ async fn save(
     question: &str,
     article: &xabc::Finished,
 ) -> Result<Option<String>> {
-    let mut tx = state.pool.begin().await?;
-    let Some((author, status)) = sqlx::query_as::<_, (i64, String)>(
-        "DELETE FROM research r USING users u WHERE r.id = $1 AND u.id = r.author_id
-         RETURNING r.author_id,
-             CASE WHEN NOT r.public THEN 'draft' WHEN u.role = 'admin' THEN 'published' ELSE 'pending' END",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    let Some((author, status)) = tx
+        .optional::<(i64, String)>(
+            "DELETE FROM research r USING users u WHERE r.id = $1 AND u.id = r.author_id
+             RETURNING r.author_id,
+                 CASE WHEN NOT r.public THEN 'draft' WHEN u.role = 'admin' THEN 'published' ELSE 'pending' END",
+            &[&id],
+        )
+        .await?
     else {
-        return Ok(
-            sqlx::query_scalar("SELECT status FROM articles WHERE id = $1 AND revision = 1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?,
-        );
+        return tx
+            .optional_value(
+                "SELECT status FROM articles WHERE id = $1 AND revision = 1",
+                &[&id],
+            )
+            .await;
     };
     let subject = Some((Kind::Question, question));
-    xabc::save(&mut tx, id, author, &status, subject, article).await?;
+    xabc::save(&tx, id, author, &status, subject, article).await?;
     tx.commit().await?;
     tracing::info!(%id, %status, "XABC wrote a research");
     Ok(Some(status))
@@ -549,15 +544,16 @@ async fn save(
 
 /// Marks a question XABC could not write, giving back the allowance it took.
 async fn fail(state: &AppState, id: Uuid) -> Result<()> {
-    sqlx::query(
-        "WITH failed AS (
-             UPDATE research SET failed = true WHERE id = $1 AND NOT failed RETURNING author_id, day
-         )
-         UPDATE authors w SET research = research - 1 FROM failed f
-         WHERE w.user_id = f.author_id AND w.day = f.day AND w.research > 0",
-    )
-    .bind(id)
-    .execute(&state.pool)
-    .await?;
+    state
+        .pool
+        .run(
+            "WITH failed AS (
+                 UPDATE research SET failed = true WHERE id = $1 AND NOT failed RETURNING author_id, day
+             )
+             UPDATE authors w SET research = research - 1 FROM failed f
+             WHERE w.user_id = f.author_id AND w.day = f.day AND w.research > 0",
+            &[&id],
+        )
+        .await?;
     Ok(())
 }

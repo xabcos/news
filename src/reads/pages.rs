@@ -1,4 +1,6 @@
 use crate::{
+    clock,
+    db::{Db, FromRow, QueryBuilder, row},
     digest::{Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
@@ -15,12 +17,11 @@ use axum::{
     response::Response,
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use pulldown_cmark::{Event, Parser};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::FromRow;
-use std::fmt::Write;
+use std::{fmt::Write, time::SystemTime};
+use tokio_postgres::{Row, types::Json};
 use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 24;
@@ -71,29 +72,41 @@ impl Params {
     }
 }
 
-#[derive(FromRow)]
-struct Card {
-    id: Uuid,
-    title: String,
-    title_en: String,
-    summary: String,
-    summary_en: String,
-    source: String,
-    url: String,
-    first_seen_at: DateTime<Utc>,
-    author: String,
-    views: Option<i64>,
+row! {
+    struct Card {
+        id: Uuid,
+        title: String,
+        title_en: String,
+        summary: String,
+        summary_en: String,
+        source: String,
+        url: String,
+        first_seen_at: SystemTime,
+        author: String,
+        views: Option<i64>,
+    }
 }
 
-#[derive(FromRow)]
 struct Detail {
-    #[sqlx(flatten)]
     card: Card,
     body: String,
     body_en: String,
     source_title: String,
     source_language: String,
-    full_text: Option<sqlx::types::Json<super::full_text::Document>>,
+    full_text: Option<Json<super::full_text::Document>>,
+}
+
+impl FromRow for Detail {
+    fn from_row(row: &Row) -> std::result::Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            card: Card::from_row(row)?,
+            body: row.try_get("body")?,
+            body_en: row.try_get("body_en")?,
+            source_title: row.try_get("source_title")?,
+            source_language: row.try_get("source_language")?,
+            full_text: row.try_get("full_text")?,
+        })
+    }
 }
 
 async fn index(
@@ -116,16 +129,13 @@ async fn index(
     }
     let mut rows;
     if hot {
-        let mut query = sqlx::QueryBuilder::new("SELECT ");
+        let mut query = QueryBuilder::new("SELECT ");
         query.push(CARD).push(" ").push(CONTENT).push(
             " AND a.hot_rank IS NOT NULL AND i.first_seen_at >= NOW() - INTERVAL '30 days' ORDER BY a.hot_rank LIMIT 24"
         );
-        rows = query
-            .build_query_as::<Card>()
-            .fetch_all(&state.pool)
-            .await?;
+        rows = state.pool.all::<Card>(query.sql(), &query.params()).await?;
     } else {
-        let mut query = sqlx::QueryBuilder::new("SELECT ");
+        let mut query = QueryBuilder::new("SELECT ");
         query.push(CARD).push(" ").push(CONTENT);
         if searching {
             // Articles whose titles hold the words come first.
@@ -145,10 +155,7 @@ async fn index(
             .push_bind(PAGE_SIZE + 1)
             .push(" OFFSET ")
             .push_bind(i64::from(page - 1) * PAGE_SIZE);
-        rows = query
-            .build_query_as::<Card>()
-            .fetch_all(&state.pool)
-            .await?;
+        rows = state.pool.all::<Card>(query.sql(), &query.params()).await?;
     }
     if page > 1 && rows.is_empty() {
         return Err(AppError::NotFound("页面不存在".into()));
@@ -175,15 +182,12 @@ async fn index(
         )
         .to_owned()
     } else {
-        let found: i64 = sqlx::QueryBuilder::new("SELECT count(*) ")
-            .push(CONTENT)
-            .push(" AND ")
-            .push(SEARCHED)
-            .push(" ILIKE ALL(")
-            .push_bind(&patterns)
-            .push(")")
-            .build_query_scalar()
-            .fetch_one(&state.pool)
+        let found: i64 = state
+            .pool
+            .value(
+                &format!("SELECT count(*) {CONTENT} AND {SEARCHED} ILIKE ALL($1)"),
+                &[&patterns],
+            )
             .await?;
         let words = escape(&words);
         choose(
@@ -224,12 +228,7 @@ async fn index(
         choose(en, "热读", "Popular")
     );
     for (index, row) in rows.iter().enumerate() {
-        content.push_str(&card(
-            row,
-            en,
-            hot.then_some(index + 1),
-            state.config.timezone,
-        ));
+        content.push_str(&card(row, en, hot.then_some(index + 1)));
     }
     if rows.is_empty() && searching {
         content.push_str(choose(
@@ -302,16 +301,16 @@ async fn detail(
 ) -> Result<Response> {
     reader.check(&state, "reads")?;
     let id = Uuid::parse_str(&id).map_err(|_| AppError::NotFound("文章不存在".into()))?;
-    let mut query = sqlx::QueryBuilder::new("SELECT ");
+    let mut query = QueryBuilder::new("SELECT ");
     query
         .push(CARD)
         .push(", a.body, a.body_en, a.source_title, a.source_language, a.full_text ")
         .push(CONTENT)
         .push(" AND i.id = ")
         .push_bind(id);
-    let row = query
-        .build_query_as::<Detail>()
-        .fetch_optional(&state.pool)
+    let row = state
+        .pool
+        .optional::<Detail>(query.sql(), &query.params())
         .await?
         .ok_or_else(|| AppError::NotFound("文章不存在".into()))?;
     let en = params.english();
@@ -332,10 +331,8 @@ async fn detail(
     );
     let mut content = format!(
         "<article class=read><header class=read-heading><div class=item-meta><time datetime=\"{}\">{}</time></div><div class=read-title><h1>{}</h1>{views}{}</div><p class=read-deck>{}</p><div class=item-meta><span>{}</span><span>·</span><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></div></header><div class=read-body lang=\"{}\">{}</div>",
-        item.first_seen_at.to_rfc3339(),
-        item.first_seen_at
-            .with_timezone(&state.config.timezone)
-            .format("%Y-%m-%d"),
+        clock::format_rfc3339(item.first_seen_at),
+        clock::format_beijing(item.first_seen_at, "%Y-%m-%d"),
         crate::site::headline(title),
         crate::site::bookmark(id),
         escape(summary),
@@ -345,7 +342,7 @@ async fn detail(
         escape(language),
         render_markdown(body)
     );
-    if let Some(document) = &row.full_text {
+    if let Some(Json(document)) = &row.full_text {
         let translated = document.translated(en);
         let _ = write!(
             content,
@@ -384,7 +381,7 @@ async fn detail(
     );
     content.push_str("</footer></article>");
     // Rank only the latest 200 visible alternatives, then load the three cards.
-    let mut query = sqlx::QueryBuilder::new(
+    let mut query = QueryBuilder::new(
         "WITH recent AS MATERIALIZED (
             SELECT id, tags, first_seen_at FROM items
             WHERE topic_id = 'reads' AND NOT hidden AND id <> ",
@@ -409,10 +406,7 @@ async fn detail(
             WHERE t.enabled AND t.owner_user_id IS NULL
             ORDER BY r.matches DESC, r.first_seen_at DESC, r.id DESC",
         );
-    let related = query
-        .build_query_as::<Card>()
-        .fetch_all(&state.pool)
-        .await?;
+    let related: Vec<Card> = state.pool.all(query.sql(), &query.params()).await?;
     if !related.is_empty() {
         let _ = write!(
             content,
@@ -420,7 +414,7 @@ async fn detail(
             choose(en, "继续阅读", "Keep reading")
         );
         for row in &related {
-            content.push_str(&card(row, en, None, state.config.timezone));
+            content.push_str(&card(row, en, None));
         }
         content.push_str("</aside>");
     }
@@ -436,7 +430,7 @@ async fn detail(
     let structured = json!({
         "@context": "https://schema.org", "@type":"Article", "headline":title,
         "description":summary, "url":canonical, "mainEntityOfPage":canonical,
-        "datePublished":item.first_seen_at.to_rfc3339(), "inLanguage":language,
+        "datePublished":clock::format_rfc3339(item.first_seen_at), "inLanguage":language,
         "publisher":{"@type":"Organization", "name":"News", "url":state.config.public_base_url},
         "author":{"@type":"Organization", "name":"News"},
         "isBasedOn": item.url,
@@ -458,13 +452,13 @@ async fn detail(
     ))
 }
 
-fn card(item: &Card, en: bool, rank: Option<usize>, timezone: chrono_tz::Tz) -> String {
+fn card(item: &Card, en: bool, rank: Option<usize>) -> String {
     let rank = rank
         .map(|rank| format!("<span class=read-rank aria-hidden=true>{rank:02}</span>"))
         .unwrap_or_default();
     let views = item
         .views
-        .filter(|views| *views > 0 && item.first_seen_at >= Utc::now() - chrono::Duration::days(30))
+        .filter(|views| *views > 0 && item.first_seen_at >= SystemTime::now() - clock::DAY * 30)
         .map(|views| {
             format!(
                 " · <span class=read-views title=\"{}\">{EYE}<span>{views}</span></span>",
@@ -475,10 +469,8 @@ fn card(item: &Card, en: bool, rank: Option<usize>, timezone: chrono_tz::Tz) -> 
     format!(
         "<article class=item>{rank}<div class=read-card><div class=item-meta><span>{}</span> · <span class=read-date><time datetime=\"{}\">{}</time>{views}</span></div><h2 class=item-title><a href=\"{}\">{}</a></h2><p class=item-summary>{}</p></div></article>",
         escape(&item.source),
-        item.first_seen_at.to_rfc3339(),
-        item.first_seen_at
-            .with_timezone(&timezone)
-            .format("%Y-%m-%d"),
+        clock::format_rfc3339(item.first_seen_at),
+        clock::format_beijing(item.first_seen_at, "%Y-%m-%d"),
         localized(&format!("/reads/{}", item.id), en),
         escape(choose(en, &item.title, &item.title_en)),
         escape(choose(en, &item.summary, &item.summary_en))
@@ -500,7 +492,7 @@ fn render_events<'a>(
             .and_then(|id| id.parse::<usize>().ok())
             .and_then(|index| images.get(index))
             .and_then(|image| image.stored.as_ref())
-            .filter(|stored| stored.expires_at > Utc::now())
+            .filter(|stored| stored.expires_at > SystemTime::now())
             .and_then(|stored| url::Url::parse(&stored.direct_link).ok())
             .filter(|url| {
                 crate::media::is_public_https_url(url)
@@ -534,11 +526,9 @@ async fn llms(headers: HeaderMap) -> Response {
 }
 
 async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
-    let count: i64 = sqlx::QueryBuilder::new("SELECT COUNT(*) ")
-        .push(CONTENT)
-        .push(" AND t.visible")
-        .build_query_scalar()
-        .fetch_one(&state.pool)
+    let count: i64 = state
+        .pool
+        .value(&format!("SELECT COUNT(*) {CONTENT} AND t.visible"), &[])
         .await?;
     let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">".to_owned();
     for page in 1..=((count + SITEMAP_SIZE - 1) / SITEMAP_SIZE).max(1) {
@@ -586,15 +576,15 @@ async fn sitemap_page(
     if page == 0 || page > 100000 {
         return Err(AppError::NotFound("页面不存在".into()));
     }
-    let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::QueryBuilder::new("SELECT i.id, i.first_seen_at ")
-        .push(CONTENT)
-        .push(" AND t.visible")
-        .push(" ORDER BY i.first_seen_at, i.id LIMIT ")
-        .push_bind(SITEMAP_SIZE)
-        .push(" OFFSET ")
-        .push_bind(i64::from(page - 1) * SITEMAP_SIZE)
-        .build_query_as()
-        .fetch_all(&state.pool)
+    let rows: Vec<(Uuid, SystemTime)> = state
+        .pool
+        .all(
+            &format!(
+                "SELECT i.id, i.first_seen_at {CONTENT} AND t.visible
+                 ORDER BY i.first_seen_at, i.id LIMIT $1 OFFSET $2"
+            ),
+            &[&SITEMAP_SIZE, &(i64::from(page - 1) * SITEMAP_SIZE)],
+        )
         .await?;
     if page > 1 && rows.is_empty() {
         return Err(AppError::NotFound("页面不存在".into()));
@@ -620,7 +610,7 @@ async fn sitemap_page(
                 xml,
                 "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
                 escape(&absolute(&state, &localized(&format!("/reads/{id}"), en))),
-                time.to_rfc3339()
+                clock::format_rfc3339(time)
             );
         }
     }
@@ -642,7 +632,7 @@ mod tests {
             origin: "https://original.example/diagram.png".into(),
             stored: Some(crate::media::UploadResponse {
                 direct_link: "https://media.example.test/diagram.png".into(),
-                expires_at: Utc::now() + chrono::Duration::days(7),
+                expires_at: SystemTime::now() + clock::DAY * 7,
             }),
             failures: 0,
             next_retry_at: None,
@@ -667,7 +657,8 @@ mod tests {
         assert!(!render(&images).contains("<img "));
         images[0].stored.as_mut().unwrap().direct_link =
             "https://media.example.test/diagram.png".into();
-        images[0].stored.as_mut().unwrap().expires_at = Utc::now() - chrono::Duration::seconds(1);
+        images[0].stored.as_mut().unwrap().expires_at =
+            SystemTime::now() - std::time::Duration::from_secs(1);
         assert!(!render(&images).contains("<img "));
     }
 

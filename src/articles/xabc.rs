@@ -25,13 +25,15 @@ mod tracker;
 use super::{ARTICLE_IMAGES, Kind, MARKDOWN, checked, image_kind, words};
 use crate::{
     ai,
+    clock::{self, Day},
+    db::Db,
     error::{AppError, Result},
     fetch::{NewsImage, Usage, canonical_url},
     media,
     state::AppState,
 };
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use deadpool_postgres::Transaction;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,7 +43,7 @@ use std::{
     fmt::Write,
     ops::Range,
     sync::{Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::sync::OwnedSemaphorePermit;
 use url::Url;
@@ -55,8 +57,8 @@ const XAI: &str = "xai@xabcnews.invalid";
 const SHARING: [&str; 2] = [EMAIL, XAI];
 /// After a failure XABC waits half an hour, twice as long after each failure in a row, eight
 /// hours at most: a lasting fault costs a few tries a day, not one every half hour.
-const RETRY_SECONDS: i64 = 30 * 60;
-const LONGEST_WAIT_SECONDS: i64 = 8 * 60 * 60;
+const RETRY_SECONDS: u64 = 30 * 60;
+const LONGEST_WAIT_SECONDS: u64 = 8 * 60 * 60;
 /// The image model's answer may weigh this much: a drawn 1536×1024 PNG is about 3 MB, and
 /// base64 adds a third.
 const DRAWN_BYTES: u64 = 16 * 1024 * 1024;
@@ -161,12 +163,12 @@ impl Line {
     /// How long after its last article the line writes again: 解说 and 评测 follow what 影视
     /// and 数码 gather through the day, 时代 who is talked about and 追踪 how events move; the
     /// handbook checks its official pages four times a day.
-    fn interval(self) -> chrono::Duration {
+    fn interval(self) -> Duration {
         match self {
-            Self::Share | Self::Trending | Self::People => chrono::Duration::hours(1),
-            Self::Tracker | Self::Review => chrono::Duration::hours(2),
-            Self::Film => chrono::Duration::hours(4),
-            Self::Handbook => chrono::Duration::hours(6),
+            Self::Share | Self::Trending | Self::People => clock::HOUR,
+            Self::Tracker | Self::Review => clock::HOUR * 2,
+            Self::Film => clock::HOUR * 4,
+            Self::Handbook => clock::HOUR * 6,
         }
     }
 
@@ -189,29 +191,29 @@ impl Line {
 
 /// When a line may write next, kept in the process; after a restart its last article tells.
 struct Progress {
-    next: DateTime<Utc>,
+    next: SystemTime,
     failures: u32,
 }
 
 impl Progress {
     /// A round ended, with an article or with nothing new to write: the line waits its interval.
-    fn finished(&mut self, line: Line, now: DateTime<Utc>) {
+    fn finished(&mut self, line: Line, now: SystemTime) {
         self.failures = 0;
         self.next = now + line.interval();
     }
 
-    fn failed(&mut self, now: DateTime<Utc>) {
+    fn failed(&mut self, now: SystemTime) {
         self.failures += 1;
         let wait = RETRY_SECONDS
             .saturating_mul(1 << (self.failures - 1).min(16))
             .min(LONGEST_WAIT_SECONDS);
-        self.next = now + chrono::Duration::seconds(wait);
+        self.next = now + Duration::from_secs(wait);
     }
 }
 
 static PROGRESS: [Mutex<Progress>; Line::ALL.len()] = [const {
     Mutex::new(Progress {
-        next: DateTime::<Utc>::MIN_UTC,
+        next: SystemTime::UNIX_EPOCH,
         failures: 0,
     })
 }; Line::ALL.len()];
@@ -262,7 +264,7 @@ pub(crate) async fn tick(state: &AppState) {
 /// Starts the line's next article: for 时代 and 追踪 the first name an administrator gave,
 /// whenever the line is free; otherwise the line's own once it is due.
 pub(super) async fn start(state: &AppState, line: Line) {
-    let now = Utc::now();
+    let now = SystemTime::now();
     if state.in_flight().contains(line.job()) {
         return;
     }
@@ -323,11 +325,11 @@ fn run(
                     Some(id) => tracing::info!(%id, ?line, "XABC published an article"),
                     None => tracing::debug!(?line, "XABC found nothing new to write"),
                 }
-                progress(line, |progress| progress.finished(line, Utc::now()));
+                progress(line, |progress| progress.finished(line, SystemTime::now()));
             }
             Err(error) => {
                 tracing::warn!(%error, ?line, "XABC's article failed");
-                progress(line, |progress| progress.failed(Utc::now()));
+                progress(line, |progress| progress.failed(SystemTime::now()));
             }
         }
         worker.in_flight().remove(line.job());
@@ -336,40 +338,37 @@ fn run(
 
 /// When the line last published, or for 解说, 时代 and 追踪 last revised, or for the handbook
 /// last checked its chapters. An article an administrator takes back keeps its time.
-pub(super) async fn last(state: &AppState, line: Line) -> Result<Option<DateTime<Utc>>> {
+pub(super) async fn last(state: &AppState, line: Line) -> Result<Option<SystemTime>> {
     if line == Line::Handbook {
         return handbook::last(state).await;
     }
-    Ok(sqlx::query_scalar(
-        "SELECT max(CASE WHEN a.kind = 'share' THEN a.published_at ELSE a.updated_at END)
-         FROM articles a JOIN users u ON u.id = a.author_id WHERE u.email = $1 AND a.kind = $2",
-    )
-    .bind(line.email())
-    .bind(line.kind())
-    .fetch_one(&state.pool)
-    .await?)
+    state
+        .pool
+        .value(
+            "SELECT max(CASE WHEN a.kind = 'share' THEN a.published_at ELSE a.updated_at END)
+             FROM articles a JOIN users u ON u.id = a.author_id WHERE u.email = $1 AND a.kind = $2",
+            &[&line.email(), &line.kind()],
+        )
+        .await
 }
 
 /// The account the line writes under, while it is open.
 pub(super) async fn author(state: &AppState, line: Line) -> Result<i64> {
-    sqlx::query_scalar(
-        "SELECT w.user_id FROM authors w JOIN users u ON u.id = w.user_id
-         WHERE u.email = $1 AND u.status",
-    )
-    .bind(line.email())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Conflict("这条线的笔名账户不存在或已停用".into()))
+    state
+        .pool
+        .optional_value(
+            "SELECT w.user_id FROM authors w JOIN users u ON u.id = w.user_id
+             WHERE u.email = $1 AND u.status",
+            &[&line.email()],
+        )
+        .await?
+        .ok_or_else(|| AppError::Conflict("这条线的笔名账户不存在或已停用".into()))
 }
 
 /// Writes the line's next article and publishes it; for 解说, 时代 and 追踪 this may revise one
 /// instead. 解说 writes nothing when no work is due, 追踪 when no event it may write about has
 /// anything new.
-pub(super) async fn write(
-    state: &AppState,
-    line: Line,
-    since: DateTime<Utc>,
-) -> Result<Option<Uuid>> {
+pub(super) async fn write(state: &AppState, line: Line, since: SystemTime) -> Result<Option<Uuid>> {
     let _turn = turn(state).await?;
     let author = author(state, line).await?;
     match line {
@@ -394,28 +393,28 @@ async fn turn(state: &AppState) -> Result<OwnedSemaphorePermit> {
 
 /// Finds two models look for, one 分享 article written from them: XABC's on what is worth
 /// sharing, XAI's on what X's tech circle talks about most.
-async fn share(state: &AppState, line: Line, author: i64, since: DateTime<Utc>) -> Result<Uuid> {
+async fn share(state: &AppState, line: Line, author: i64, since: SystemTime) -> Result<Uuid> {
     let (searching, writing) = match line {
         Line::Trending => (TRENDING, TRENDING_WRITING),
         _ => (SEARCHING, WRITING),
     };
     // What both pen names shared in the last week: the models are told the titles, and a find
     // about a page those articles linked to is left out.
-    let lately: Vec<(String, String)> = sqlx::query_as(
-        "SELECT a.title, a.body FROM articles a JOIN users u ON u.id = a.author_id
-         WHERE u.email = ANY($1) AND a.kind = 'share'
-           AND a.published_at >= NOW() - INTERVAL '7 days'
-         ORDER BY a.published_at DESC",
-    )
-    .bind(SHARING)
-    .fetch_all(&state.pool)
-    .await?;
+    let lately: Vec<(String, String)> = state
+        .pool
+        .all(
+            "SELECT a.title, a.body FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE u.email = ANY($1) AND a.kind = 'share'
+               AND a.published_at >= NOW() - INTERVAL '7 days'
+             ORDER BY a.published_at DESC",
+            &[&SHARING.as_slice()],
+        )
+        .await?;
     let covered: HashSet<String> = lately.iter().flat_map(|(_, body)| linked(body)).collect();
-    let zone = state.config.timezone;
     let context = format!(
         "现在是 {}（{}）。\n{}",
-        Utc::now().with_timezone(&zone).format("%Y-%m-%d %H:%M"),
-        zone.name(),
+        clock::format_beijing(SystemTime::now(), "%Y-%m-%d %H:%M"),
+        clock::ZONE,
         written_lately(lately.iter().map(|(title, _)| title.as_str()))
     );
     let mut found = look(state, line, searching, &context, &covered).await;
@@ -453,9 +452,7 @@ async fn share(state: &AppState, line: Line, author: i64, since: DateTime<Utc>) 
 /// first-hand sources first, and the writer makes of it as thorough an article as it takes, the
 /// sources it rests on listed at the end.
 pub(super) async fn researched(state: &AppState, id: Uuid, question: &str) -> Result<Finished> {
-    let today = Utc::now()
-        .with_timezone(&state.config.timezone)
-        .date_naive();
+    let today = Day::today();
     let asked = format!("今天是 {today}。\n读者的问题：{question}");
     let (understanding, read, usage) = understood(state, &asked).await?;
     tracing::info!(%id, question, understanding, "XABC understood a question to research");
@@ -494,17 +491,16 @@ pub(super) async fn updated(
     request: &str,
 ) -> Result<(i32, Option<Uuid>, Finished)> {
     type Due = (String, String, i32, Option<Uuid>, Kind, Option<String>);
-    let (title, body, revision, cover, kind, subject): Due = sqlx::query_as(
-        "SELECT title, body, revision, cover, kind, subject FROM articles
-         WHERE id = $1 AND status = 'published'",
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Conflict("文章已经不在线上".into()))?;
-    let today = Utc::now()
-        .with_timezone(&state.config.timezone)
-        .date_naive();
+    let (title, body, revision, cover, kind, subject): Due = state
+        .pool
+        .optional(
+            "SELECT title, body, revision, cover, kind, subject FROM articles
+             WHERE id = $1 AND status = 'published'",
+            &[&id],
+        )
+        .await?
+        .ok_or_else(|| AppError::Conflict("文章已经不在线上".into()))?;
+    let today = Day::today();
     let (text, kept) = figures(&body);
     let subject = subject.unwrap_or_default();
     // A research answers its reader's question, which the page shows above it.
@@ -1383,7 +1379,7 @@ pub(super) struct Picture {
     content_type: &'static str,
     width: i32,
     height: i32,
-    expires_at: DateTime<Utc>,
+    expires_at: SystemTime,
     /// Who the picture is by and the page it was on; none when the image model drew it.
     credit: Option<(String, String)>,
 }
@@ -1755,29 +1751,33 @@ fn plain(text: &str) -> String {
 pub(super) async fn publish(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
     subject: Option<(Kind, &str)>,
     article: &Finished,
 ) -> Result<Uuid> {
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM authors WHERE user_id = $1 FOR UPDATE")
-        .bind(author)
-        .execute(&mut *tx)
-        .await?;
-    if sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM articles
-           WHERE author_id = $1 AND published_at >= $2 AND kind = $3)",
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    tx.run(
+        "SELECT 1 FROM authors WHERE user_id = $1 FOR UPDATE",
+        &[&author],
     )
-    .bind(author)
-    .bind(since)
-    .bind(subject.map_or(Kind::Share, |(kind, _)| kind))
-    .fetch_one(&mut *tx)
-    .await?
+    .await?;
+    if tx
+        .value::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM articles
+               WHERE author_id = $1 AND published_at >= $2 AND kind = $3)",
+            &[
+                &author,
+                &since,
+                &subject.map_or(Kind::Share, |(kind, _)| kind),
+            ],
+        )
+        .await?
     {
         return Err(AppError::Conflict("这条线刚发过一篇文章".into()));
     }
     let id = Uuid::new_v4();
-    save(&mut tx, id, author, "published", subject, article).await?;
+    save(&tx, id, author, "published", subject, article).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -1786,7 +1786,7 @@ pub(super) async fn publish(
 /// public is dated now. Without a cover of its own, the first picture the body shows stands for
 /// the article.
 pub(super) async fn save(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &Transaction<'_>,
     id: Uuid,
     author: i64,
     status: &str,
@@ -1800,28 +1800,29 @@ pub(super) async fn save(
         .map(|cover| cover.id)
         .or_else(|| super::pictures(&article.body, None).first().copied());
     let content = checked(&article.title, &article.body, cover)?;
-    sqlx::query(
+    tx.run(
         "INSERT INTO articles (id, author_id, title, body, excerpt, status, published_at, kind, subject)
          VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6 = 'published' THEN now() END, $7, $8)",
+        &[
+            &id,
+            &author,
+            &content.title,
+            &content.body,
+            &content.excerpt,
+            &status,
+            &kind.unwrap_or(Kind::Share),
+            &subject,
+        ],
     )
-    .bind(id)
-    .bind(author)
-    .bind(&content.title)
-    .bind(&content.body)
-    .bind(&content.excerpt)
-    .bind(status)
-    .bind(kind.unwrap_or(Kind::Share))
-    .bind(subject)
-    .execute(&mut **tx)
     .await?;
     keep(tx, id, article.pictures.iter().chain(&article.cover)).await?;
     // The cover must be one of the article's pictures, which exist only now.
     if let Some(cover) = content.cover {
-        sqlx::query("UPDATE articles SET cover = $2 WHERE id = $1")
-            .bind(id)
-            .bind(cover)
-            .execute(&mut **tx)
-            .await?;
+        tx.run(
+            "UPDATE articles SET cover = $2 WHERE id = $1",
+            &[&id, &cover],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1835,15 +1836,16 @@ pub(super) async fn revise(
     cover: Option<Uuid>,
     article: &Finished,
 ) -> Result<()> {
-    let mut tx = state.pool.begin().await?;
-    revised(&mut tx, id, revision, cover, article).await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    revised(&tx, id, revision, cover, article).await?;
     tx.commit().await?;
     Ok(())
 }
 
 /// `revise` within a transaction, which whoever opened it commits.
 pub(super) async fn revised(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &Transaction<'_>,
     id: Uuid,
     revision: i32,
     cover: Option<Uuid>,
@@ -1852,20 +1854,21 @@ pub(super) async fn revised(
     let content = checked(&article.title, &article.body, cover)?;
     // The pictures go in first: the cover may be one of them.
     keep(tx, id, article.pictures.iter().chain(&article.cover)).await?;
-    let saved = sqlx::query(
-        "UPDATE articles SET title = $3, body = $4, excerpt = $5, cover = $6,
-           revision = revision + 1, updated_at = now()
-         WHERE id = $1 AND revision = $2 AND status = 'published'",
-    )
-    .bind(id)
-    .bind(revision)
-    .bind(&content.title)
-    .bind(&content.body)
-    .bind(&content.excerpt)
-    .bind(content.cover)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+    let saved = tx
+        .run(
+            "UPDATE articles SET title = $3, body = $4, excerpt = $5, cover = $6,
+               revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND revision = $2 AND status = 'published'",
+            &[
+                &id,
+                &revision,
+                &content.title,
+                &content.body,
+                &content.excerpt,
+                &content.cover,
+            ],
+        )
+        .await?;
     if saved == 0 {
         return Err(AppError::Conflict("文章刚被改过".into()));
     }
@@ -1874,23 +1877,24 @@ pub(super) async fn revised(
 
 /// Records the pictures an article shows.
 async fn keep(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &Transaction<'_>,
     article: Uuid,
     pictures: impl Iterator<Item = &Picture>,
 ) -> Result<()> {
     for picture in pictures {
-        sqlx::query(
+        tx.run(
             "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &picture.id,
+                &article,
+                &picture.url,
+                &picture.content_type,
+                &picture.width,
+                &picture.height,
+                &picture.expires_at,
+            ],
         )
-        .bind(picture.id)
-        .bind(article)
-        .bind(&picture.url)
-        .bind(picture.content_type)
-        .bind(picture.width)
-        .bind(picture.height)
-        .bind(picture.expires_at)
-        .execute(&mut **tx)
         .await?;
     }
     Ok(())
@@ -2127,7 +2131,7 @@ mod tests {
             content_type: "image/jpeg",
             width: 1536,
             height: 1024,
-            expires_at: Utc::now(),
+            expires_at: SystemTime::now(),
             credit: credit.map(|(by, page)| (by.into(), page.into())),
         }
     }
@@ -2163,30 +2167,26 @@ mod tests {
 
     #[test]
     fn a_line_writes_again_its_interval_after_and_failures_wait_longer_each_time() {
-        let now = DateTime::parse_from_rfc3339("2026-10-16T05:00:00+08:00")
-            .unwrap()
-            .to_utc();
+        let now = clock::parse_rfc3339("2026-10-16T05:00:00+08:00").unwrap();
         let mut progress = Progress {
-            next: DateTime::<Utc>::MIN_UTC,
+            next: SystemTime::UNIX_EPOCH,
             failures: 0,
         };
+        let wait = |progress: &Progress| progress.next.duration_since(now).unwrap();
         let mut waits = Vec::new();
         for _ in 0..6 {
             progress.failed(now);
-            waits.push((progress.next - now).num_minutes());
+            waits.push(wait(&progress).as_secs() / 60);
         }
         assert_eq!(waits, [30, 60, 120, 240, 480, 480]);
         progress.finished(Line::Share, now);
-        assert_eq!(
-            (progress.failures, progress.next - now),
-            (0, chrono::Duration::hours(1))
-        );
+        assert_eq!((progress.failures, wait(&progress)), (0, clock::HOUR));
         progress.finished(Line::Film, now);
-        assert_eq!(progress.next - now, chrono::Duration::hours(4));
+        assert_eq!(wait(&progress), clock::HOUR * 4);
         progress.finished(Line::Tracker, now);
-        assert_eq!(progress.next - now, chrono::Duration::hours(2));
+        assert_eq!(wait(&progress), clock::HOUR * 2);
         progress.failed(now);
-        assert_eq!(progress.next - now, chrono::Duration::minutes(30));
+        assert_eq!(wait(&progress), clock::MINUTE * 30);
     }
 
     #[test]

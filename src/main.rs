@@ -13,12 +13,7 @@ async fn main() -> Result<()> {
     fmt()
         .with_env_filter(
             EnvFilter::from_default_env()
-                .add_directive("news=info".parse().expect("valid log directive"))
-                .add_directive(
-                    "sqlx::postgres::notice=warn"
-                        .parse()
-                        .expect("valid log directive"),
-                ),
+                .add_directive("news=info".parse().expect("valid log directive")),
         )
         .init();
 

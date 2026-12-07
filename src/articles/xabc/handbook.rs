@@ -18,23 +18,25 @@ use crate::{
         MARKDOWN,
         handbook::{self, CHAPTERS, Chapter},
     },
+    clock::{DAY, ZONE, format_beijing, format_utc},
+    db::{Db, row},
     error::{AppError, Result},
     fetch::Usage,
     reads,
     site::{absolute, containing},
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::types::Json;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Write,
     sync::Arc,
+    time::SystemTime,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
+use tokio_postgres::types::Json;
 use url::Url;
 use uuid::Uuid;
 
@@ -47,12 +49,12 @@ const OFFICIAL_CHARS: usize = 480_000;
 const PAGE_CHARS: usize = 30_000;
 /// The site's stories a chapter's writer reads at most, and how far back a new chapter's go.
 const STORIES: i64 = 30;
-const FIRST_DAYS: i64 = 60;
+const FIRST_DAYS: u32 = 60;
 /// A chapter is brought up to date once this many new stories on its subject came, a day after
 /// its last check at least; and checked again a week after, whatever came.
 const FRESH: usize = 3;
-const FRESH_DAYS: i64 = 1;
-const CHECK_DAYS: i64 = 7;
+const FRESH_DAYS: u32 = 1;
+const CHECK_DAYS: u32 = 7;
 /// Where a chapter's stories come from, and the names each must hold: news, problems and their
 /// fixes, open source and long reads on Claude, Codex, DeepSeek and their makers.
 const SOURCES: [&str; 5] = [handbook::TOPIC, "issues", "overseas-ai", "github", "reads"];
@@ -71,77 +73,83 @@ struct Page {
     print: String,
 }
 
-/// A chapter XABC has written, as it reads now.
-#[derive(sqlx::FromRow)]
-struct Kept {
-    id: Uuid,
-    chapter: String,
-    title: String,
-    body: String,
-    revision: i32,
-    published: bool,
-    updated_at: DateTime<Utc>,
-    /// The fingerprint of each official page as the chapter was last checked against it.
-    sources: Option<Json<HashMap<String, String>>>,
-    checked_at: Option<DateTime<Utc>>,
+row! {
+    /// A chapter XABC has written, as it reads now.
+    struct Kept {
+        id: Uuid,
+        chapter: String,
+        title: String,
+        body: String,
+        revision: i32,
+        published: bool,
+        updated_at: SystemTime,
+        /// The fingerprint of each official page as the chapter was last checked against it.
+        sources: Option<Json<HashMap<String, String>>>,
+        checked_at: Option<SystemTime>,
+    }
 }
 
 /// A chapter due to be brought up to date: why, by rank, when it was last checked, the official
 /// pages changed since and the stories that came.
 struct Due<'a> {
     rank: (u8, usize),
-    checked: DateTime<Utc>,
+    checked: SystemTime,
     kept: &'a Kept,
     chapter: &'static Chapter,
     changed: Vec<&'static str>,
     stories: Vec<Story>,
 }
 
-/// A story the site keeps on a chapter's subject.
-#[derive(sqlx::FromRow)]
-struct Story {
-    title: String,
-    summary: String,
-    url: String,
-    source: String,
-    at: DateTime<Utc>,
+row! {
+    /// A story the site keeps on a chapter's subject.
+    struct Story {
+        title: String,
+        summary: String,
+        url: String,
+        source: String,
+        at: SystemTime,
+    }
 }
 
 /// When the line's last round ended: the latest check of a chapter, or none while a chapter is
 /// still to write, which makes the line due at once.
-pub(super) async fn last(state: &AppState) -> Result<Option<DateTime<Utc>>> {
+pub(super) async fn last(state: &AppState) -> Result<Option<SystemTime>> {
     let keys: Vec<&str> = CHAPTERS.iter().map(|chapter| chapter.key).collect();
-    Ok(sqlx::query_scalar(
-        "SELECT CASE WHEN count(*) = $2 THEN max(checked_at) END FROM articles
-         WHERE kind = 'chapter' AND subject = ANY($1)",
-    )
-    .bind(&keys)
-    .bind(keys.len() as i64)
-    .fetch_one(&state.pool)
-    .await?)
+    state
+        .pool
+        .value(
+            "SELECT CASE WHEN count(*) = $2 THEN max(checked_at) END FROM articles
+             WHERE kind = 'chapter' AND subject = ANY($1)",
+            &[&keys, &(keys.len() as i64)],
+        )
+        .await
 }
 
 /// Writes every chapter not yet written, or else brings the one most due up to date; none while
 /// the topic collects nothing or no chapter is due.
 pub(super) async fn write(state: &AppState, author: i64) -> Result<Option<Uuid>> {
-    let collecting: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM topics WHERE id = $1 AND enabled)")
-            .bind(handbook::TOPIC)
-            .fetch_one(&state.pool)
-            .await?;
+    let collecting: bool = state
+        .pool
+        .value(
+            "SELECT EXISTS (SELECT 1 FROM topics WHERE id = $1 AND enabled)",
+            &[&handbook::TOPIC],
+        )
+        .await?;
     if !collecting {
         return Ok(None);
     }
     // What came before this moment is the round's material; what comes later, the next round's.
-    let cutoff = Utc::now();
+    let cutoff = SystemTime::now();
     let pages = official(state).await;
-    let kept: Vec<Kept> = sqlx::query_as(
-        "SELECT id, subject AS chapter, title, body, revision, status = 'published' AS published,
-                updated_at, sources, checked_at
-         FROM articles WHERE kind = 'chapter'",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let kept: Vec<Kept> = state
+        .pool
+        .all(
+            "SELECT id, subject AS chapter, title, body, revision, status = 'published' AS published,
+                    updated_at, sources, checked_at
+             FROM articles WHERE kind = 'chapter'",
+            &[],
+        )
+        .await?;
     let mut written = None;
     for chapter in CHAPTERS
         .iter()
@@ -178,9 +186,9 @@ pub(super) async fn write(state: &AppState, author: i64) -> Result<Option<Uuid>>
         let stories = stories(state, chapter, checked, cutoff).await?;
         let rank = if !changed.is_empty() {
             (0, 0)
-        } else if stories.len() >= FRESH && cutoff - checked >= chrono::Duration::days(FRESH_DAYS) {
+        } else if stories.len() >= FRESH && checked + DAY * FRESH_DAYS <= cutoff {
             (1, usize::MAX - stories.len())
-        } else if cutoff - checked >= chrono::Duration::days(CHECK_DAYS) {
+        } else if checked + DAY * CHECK_DAYS <= cutoff {
             (2, 0)
         } else {
             continue;
@@ -271,17 +279,17 @@ async fn create(
     author: i64,
     chapter: &Chapter,
     pages: &HashMap<&str, Page>,
-    cutoff: DateTime<Utc>,
+    cutoff: SystemTime,
 ) -> Result<Uuid> {
-    let begun = Utc::now();
+    let begun = SystemTime::now();
     let (official, _) = told(chapter, pages, &[]).ok_or_else(|| {
         AppError::Internal(format!("「{}」的官方文档一页都没读到", chapter.title).into())
     })?;
-    let since = cutoff - chrono::Duration::days(FIRST_DAYS);
+    let since = cutoff - DAY * FIRST_DAYS;
     let stories = stories(state, chapter, since, cutoff).await?;
     let input = format!(
         "{}\n这一章：「{}」（{}）\n范围：{}\n",
-        clock(state, begun),
+        clock(begun),
         chapter.title,
         chapter.group(false),
         chapter.about
@@ -328,7 +336,7 @@ async fn update(
     state: &AppState,
     due: &Due<'_>,
     pages: &HashMap<&str, Page>,
-    cutoff: DateTime<Utc>,
+    cutoff: SystemTime,
 ) -> Result<Option<Uuid>> {
     let Due {
         kept,
@@ -337,19 +345,18 @@ async fn update(
         stories,
         ..
     } = due;
-    let begun = Utc::now();
+    let begun = SystemTime::now();
     let (official, whole) = told(chapter, pages, changed).unwrap_or_default();
-    let zone = state.config.timezone;
     let (body, shown) = figures(&kept.body);
     let material = format!(
         "{}\n这一章：「{}」（{}）\n范围：{}\n{}\n{official}\n上次核对以来，{}\n这一章上次更新于 {}，现有全文：\n标题：{}\n\n{body}",
-        clock(state, begun),
+        clock(begun),
         chapter.title,
         chapter.group(false),
         chapter.about,
         contents(state),
         listed_stories(stories),
-        kept.updated_at.with_timezone(&zone).format("%Y-%m-%d"),
+        format_beijing(kept.updated_at, "%Y-%m-%d"),
         kept.title,
     );
     let mut known = reachable(state);
@@ -479,7 +486,7 @@ async fn note(
     pages: &HashMap<&str, Page>,
     stored: Option<&HashMap<String, String>>,
     whole: &[&str],
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<()> {
     let sources: HashMap<&str, &str> = chapter
         .pages
@@ -493,17 +500,14 @@ async fn note(
             Some((*url, print))
         })
         .collect();
-    let noted = sqlx::query(
-        "UPDATE articles SET sources = $3, checked_at = $4
-         WHERE id = $1 AND revision = $2 AND status = 'published'",
-    )
-    .bind(id)
-    .bind(revision)
-    .bind(Json(sources))
-    .bind(at)
-    .execute(&state.pool)
-    .await?
-    .rows_affected();
+    let noted = state
+        .pool
+        .run(
+            "UPDATE articles SET sources = $3, checked_at = $4
+             WHERE id = $1 AND revision = $2 AND status = 'published'",
+            &[&id, &revision, &Json(sources), &at],
+        )
+        .await?;
     if noted == 0 {
         tracing::info!(
             chapter = chapter.key,
@@ -518,12 +522,14 @@ async fn note(
 async fn stories(
     state: &AppState,
     chapter: &Chapter,
-    since: DateTime<Utc>,
-    until: DateTime<Utc>,
+    since: SystemTime,
+    until: SystemTime,
 ) -> Result<Vec<Story>> {
     let words: Vec<String> = chapter.words.iter().map(|word| containing(word)).collect();
-    Ok(sqlx::query_as(
-        "SELECT title, summary, url, source, at FROM (
+    state
+        .pool
+        .all(
+            "SELECT title, summary, url, source, at FROM (
              SELECT DISTINCT ON (i.fingerprint) i.title, i.summary, i.url, i.source,
                     COALESCE(i.published_at, i.first_seen_at) AS at
              FROM items i
@@ -533,15 +539,16 @@ async fn stories(
                AND concat_ws(' ', i.title, i.summary, i.title_en, i.summary_en) ILIKE ANY($4)
              ORDER BY i.fingerprint, i.first_seen_at DESC
          ) found ORDER BY at DESC LIMIT $5",
-    )
-    .bind(SOURCES)
-    .bind(since)
-    .bind(PRODUCTS)
-    .bind(&words)
-    .bind(STORIES)
-    .bind(until)
-    .fetch_all(&state.pool)
-    .await?)
+            &[
+                &SOURCES.as_slice(),
+                &since,
+                &PRODUCTS.as_slice(),
+                &words,
+                &STORIES,
+                &until,
+            ],
+        )
+        .await
 }
 
 fn listed_stories(stories: &[Story]) -> String {
@@ -553,7 +560,7 @@ fn listed_stories(stories: &[Story]) -> String {
         let _ = writeln!(
             listed,
             "- {}｜{}｜{}｜{}｜{}",
-            story.at.format("%Y-%m-%d"),
+            format_utc(story.at, "%Y-%m-%d"),
             story.title,
             story.summary,
             story.source,
@@ -628,12 +635,10 @@ fn told(
     any.then_some((told, whole))
 }
 
-fn clock(state: &AppState, at: DateTime<Utc>) -> String {
-    let zone = state.config.timezone;
+fn clock(at: SystemTime) -> String {
     format!(
-        "现在是 {}（{}）。",
-        at.with_timezone(&zone).format("%Y-%m-%d %H:%M"),
-        zone.name()
+        "现在是 {}（{ZONE}）。",
+        format_beijing(at, "%Y-%m-%d %H:%M")
     )
 }
 

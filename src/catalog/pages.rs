@@ -5,6 +5,8 @@
 //! of one topic's entries.
 use super::{Guide, ITEM_JOIN, Section, culture, gadgets, item_json};
 use crate::{
+    clock,
+    db::{Db, QueryBuilder, row},
     digest::{PublicItem, Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
@@ -18,10 +20,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fmt::Write;
+use std::{fmt::Write, time::SystemTime};
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 const LIMIT: usize = 18;
@@ -251,9 +253,9 @@ async fn items(
     filter: Filter<'_>,
     before: Option<After>,
 ) -> Result<(Vec<PublicItem>, Option<String>)> {
-    let mut query = sqlx::QueryBuilder::new("SELECT items.id, items.title, items.title_en, items.summary, items.summary_en, items.url, items.source,
+    let mut query = QueryBuilder::new("SELECT items.id, items.title, items.title_en, items.summary, items.summary_en, items.url, items.source,
         items.published_at, items.first_seen_at, items.tags, items.tags_en, items.importance, items.pinned,
-        items.image - 'origin_url' - 'expires_at' - 'content_hash' AS image, ");
+        items.image - 'origin_url' - 'expires_at' - 'content_hash' AS image, items.hidden, NULL::jsonb AS travel, ");
     query
         .push(item_json(section))
         .push(" AS catalog FROM items JOIN topics t ON t.id = items.topic_id ")
@@ -284,9 +286,9 @@ async fn items(
         }
     }
     push_page(&mut query, before, LIMIT);
-    let mut rows = query
-        .build_query_as::<PublicItem>()
-        .fetch_all(&state.pool)
+    let mut rows = state
+        .pool
+        .all::<PublicItem>(query.sql(), &query.params())
         .await?;
     let next = next_page(&mut rows, LIMIT, |item| (item.first_seen_at, item.id));
     Ok((rows, next))
@@ -326,8 +328,8 @@ fn card(item: &PublicItem, topic: &str, en: bool) -> String {
             format!("<span class=\"badge catalog-role\">{role}</span> ")
         },
         escape(&item.source),
-        at.to_rfc3339(),
-        at.format("%m-%d"),
+        clock::format_rfc3339(at),
+        clock::format_utc(at, "%m-%d"),
         escape(&item.url),
         escape(title),
         escape(choose(en, &item.summary, &item.summary_en))
@@ -420,18 +422,19 @@ enum Shelf<'a> {
     /// Of one kind in a topic, but the given entries.
     Kind(&'a str, &'a str, &'a [Uuid]),
 }
-#[derive(sqlx::FromRow)]
-struct Shelved {
-    id: Uuid,
-    topic_id: String,
-    slug: String,
-    name: String,
-    name_en: String,
-    kind: String,
-    image: Option<Value>,
-    guide: Option<sqlx::types::Json<Guide>>,
-    /// Reviews and posts of the last `TALKED_DAYS` days.
-    talked: i64,
+row! {
+    struct Shelved {
+        id: Uuid,
+        topic_id: String,
+        slug: String,
+        name: String,
+        name_en: String,
+        kind: String,
+        image: Option<Value>,
+        guide: Option<Json<Guide>>,
+        /// Reviews and posts of the last `TALKED_DAYS` days.
+        talked: i64,
+    }
 }
 async fn shelved(
     state: &AppState,
@@ -441,7 +444,7 @@ async fn shelved(
 ) -> Result<Vec<Shelved>> {
     // An entry's visible items, counted once: how many there are, how many reviews and posts
     // came lately, and when the latest was published.
-    let mut query = sqlx::QueryBuilder::new(format!(
+    let mut query = QueryBuilder::new(format!(
         "SELECT e.id, e.topic_id, e.slug, e.name, e.name_en, e.kind, {} AS image, e.guide, s.talked
          FROM catalog_entries e
          CROSS JOIN LATERAL (SELECT COUNT(*) AS items,
@@ -511,7 +514,7 @@ async fn shelved(
         })
         .push("s.recent DESC NULLS LAST, e.guide_at DESC NULLS LAST LIMIT ")
         .push_bind(limit);
-    Ok(query.build_query_as().fetch_all(&state.pool).await?)
+    state.pool.all(query.sql(), &query.params()).await
 }
 /// Entries as shelf cards: picture, kind, name and first facts.
 fn shelf_cards(section: Section, entries: &[Shelved], talked: bool, en: bool) -> String {
@@ -924,17 +927,18 @@ async fn more(
         "application/json",
     ))
 }
-#[derive(sqlx::FromRow)]
-struct Work {
-    id: Uuid,
-    name: String,
-    name_en: String,
-    creator: String,
-    kind: String,
-    image: Option<Value>,
-    images: sqlx::types::Json<Vec<Value>>,
-    guide: Option<sqlx::types::Json<Guide>>,
-    guide_at: Option<DateTime<Utc>>,
+row! {
+    struct Work {
+        id: Uuid,
+        name: String,
+        name_en: String,
+        creator: String,
+        kind: String,
+        image: Option<Value>,
+        images: Json<Vec<Value>>,
+        guide: Option<Json<Guide>>,
+        guide_at: Option<SystemTime>,
+    }
 }
 fn paragraphs(text: &str) -> String {
     text.split("\n\n")
@@ -953,18 +957,19 @@ async fn detail(
 ) -> Result<Response> {
     let en = params.en();
     let topics = check(&state, section, &topic, reader, en)?;
-    let work: Work = sqlx::QueryBuilder::new(format!(
-        "SELECT e.id, e.name, e.name_en, e.creator, e.kind, {} AS image, e.images, e.guide, e.guide_at
-         FROM catalog_entries e WHERE (e.guide IS NOT NULL OR {LISTED}) AND e.topic_id = ",
-        cover(section)
-    ))
-    .push_bind(&topic)
-    .push(" AND e.slug = ")
-    .push_bind(&slug)
-    .build_query_as()
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(missing)?;
+    let work: Work = state
+        .pool
+        .optional(
+            &format!(
+                "SELECT e.id, e.name, e.name_en, e.creator, e.kind, {} AS image, e.images, e.guide, e.guide_at
+                 FROM catalog_entries e WHERE (e.guide IS NOT NULL OR {LISTED}) AND e.topic_id = $1
+                 AND e.slug = $2",
+                cover(section)
+            ),
+            &[&topic, &slug],
+        )
+        .await?
+        .ok_or_else(missing)?;
     let name = choose(en, &work.name, &work.name_en);
     let guide = work.guide.as_ref().map(|guide| &guide.0);
     let intro = guide.map_or("", |guide| choose(en, &guide.intro, &guide.intro_en));
@@ -1054,7 +1059,7 @@ async fn detail(
     };
     let schema = match section {
         Section::Culture => {
-            json!({"@context":"https://schema.org","@type":match topic.as_str(){"book"=>"Book","game"=>"VideoGame","music"=>"CreativeWork",_=>if work.kind=="series"{"TVSeries"}else{"Movie"}},"name":name,"description":description,"url":url,"dateModified":work.guide_at.map(|at| at.to_rfc3339())})
+            json!({"@context":"https://schema.org","@type":match topic.as_str(){"book"=>"Book","game"=>"VideoGame","music"=>"CreativeWork",_=>if work.kind=="series"{"TVSeries"}else{"Movie"}},"name":name,"description":description,"url":url,"dateModified":work.guide_at.map(clock::format_rfc3339)})
         }
         Section::Gadgets => {
             json!({"@context":"https://schema.org","@type":"Product","name":name,"brand":{"@type":"Brand","name":work.creator},"description":description,"url":url,"image":work.image.as_ref().and_then(|image| image["url"].as_str())})
@@ -1078,7 +1083,7 @@ async fn detail(
     ))
 }
 /// The guide below an entry's heading: its facts, links and sections, then the sources they cite.
-fn guide_html(section: Section, guide: &Guide, at: DateTime<Utc>, en: bool) -> String {
+fn guide_html(section: Section, guide: &Guide, at: SystemTime, en: bool) -> String {
     let mut html = String::new();
     if !guide.facts.is_empty() {
         let _ = write!(
@@ -1132,7 +1137,7 @@ fn guide_html(section: Section, guide: &Guide, at: DateTime<Utc>, en: bool) -> S
             Section::Culture => choose(en, "资料导读", "About this work"),
             Section::Gadgets => choose(en, "官方资料", "Official sources"),
         },
-        at.format("%Y-%m-%d")
+        clock::format_utc(at, "%Y-%m-%d")
     );
     let mut wiki = false;
     for (i, source) in guide.sources.iter().enumerate() {
@@ -1159,8 +1164,8 @@ async fn sitemap(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let rows: Vec<(String,String,DateTime<Utc>)> = sqlx::query_as("SELECT e.topic_id, e.slug, e.guide_at FROM catalog_entries e JOIN topics t ON t.id = e.topic_id WHERE t.id = ANY($1) AND t.enabled AND t.visible AND t.owner_user_id IS NULL AND e.guide IS NOT NULL ORDER BY e.topic_id, e.slug LIMIT 25000")
-        .bind(section.topics()).fetch_all(&state.pool).await?;
+    let rows: Vec<(String, String, SystemTime)> = state.pool.all("SELECT e.topic_id, e.slug, e.guide_at FROM catalog_entries e JOIN topics t ON t.id = e.topic_id WHERE t.id = ANY($1) AND t.enabled AND t.visible AND t.owner_user_id IS NULL AND e.guide IS NOT NULL ORDER BY e.topic_id, e.slug LIMIT 25000",
+        &[&section.topics()]).await?;
     let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">".to_owned();
     for (topic, slug, at) in rows {
         for en in [false, true] {
@@ -1171,7 +1176,7 @@ async fn sitemap(
                     &state,
                     &localized(&format!("/{}/{topic}/{slug}", section.path()), en)
                 )),
-                at.to_rfc3339()
+                clock::format_rfc3339(at)
             );
         }
     }

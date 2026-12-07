@@ -2,13 +2,12 @@
 //! owns the structure; translation cannot change code, links or image destinations.
 
 use super::{invalid_source, source};
-use crate::{error::Result, fetch::Usage, media, state::AppState, topics::Topic};
-use chrono::{DateTime, TimeDelta, Utc};
+use crate::{clock, db::Db, error::Result, fetch::Usage, media, state::AppState, topics::Topic};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::types::Json;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 pub(super) const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH.union(Options::ENABLE_TABLES);
@@ -32,12 +31,16 @@ pub(super) struct Image {
     /// Consecutive failed transfers; a success resets it.
     pub failures: u8,
     /// Kept per image so another illustration's renewal cannot shorten its backoff.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_retry_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::clock::rfc3339::option"
+    )]
+    pub next_retry_at: Option<SystemTime>,
 }
 
 impl Image {
-    fn due(&self, now: DateTime<Utc>) -> bool {
+    fn due(&self, now: SystemTime) -> bool {
         self.failures < MAX_IMAGE_FAILURES
             && self.next_retry_at.is_none_or(|at| at <= now)
             && self
@@ -46,7 +49,7 @@ impl Image {
                 .is_none_or(|stored| stored.expires_at <= now + media::RENEW_BEFORE)
     }
 
-    fn record_transfer(&mut self, stored: Option<media::UploadResponse>, now: DateTime<Utc>) {
+    fn record_transfer(&mut self, stored: Option<media::UploadResponse>, now: SystemTime) {
         match stored {
             Some(stored) => {
                 self.stored = Some(stored);
@@ -56,7 +59,7 @@ impl Image {
             None => {
                 self.failures += 1;
                 self.next_retry_at = (self.failures < MAX_IMAGE_FAILURES)
-                    .then(|| now + TimeDelta::hours(1 << self.failures));
+                    .then(|| now + clock::HOUR * (1 << self.failures));
             }
         }
     }
@@ -90,15 +93,15 @@ impl Document {
     }
 
     /// Before the first copy expires, or after the backoff of an origin that keeps failing.
-    pub fn renew_at(&self) -> Option<DateTime<Utc>> {
-        let now = Utc::now();
+    pub fn renew_at(&self) -> Option<SystemTime> {
+        let now = SystemTime::now();
         self.images
             .iter()
             .filter(|image| image.failures < MAX_IMAGE_FAILURES)
             .map(|image| {
                 image.next_retry_at.unwrap_or_else(|| match &image.stored {
                     Some(stored) if image.failures == 0 => stored.expires_at - media::RENEW_BEFORE,
-                    _ => now + TimeDelta::hours(1 << image.failures),
+                    _ => now + clock::HOUR * (1 << image.failures),
                 })
             })
             .min()
@@ -243,7 +246,7 @@ fn validate_translation(translation: &Translation, source: &[String], english: b
 }
 
 async fn mirror_images(state: &AppState, images: &mut [Image]) {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let jobs = images
         .iter()
         .enumerate()
@@ -286,21 +289,22 @@ async fn mirror_images(state: &AppState, images: &mut [Image]) {
         })
         .collect::<Vec<_>>();
     for (index, stored) in media::batch(state, jobs).await {
-        images[index].record_transfer(stored, Utc::now());
+        images[index].record_transfer(stored, SystemTime::now());
     }
 }
 
 /// The existing hourly media task renews a bounded, indexed batch, including archived
 /// Reads. Failed transfers keep the previous URL and retry after their backoff.
 pub(crate) async fn refresh_images(state: &AppState) -> Result<()> {
-    let mut rows: Vec<(Uuid, Json<Document>)> = sqlx::query_as(
+    let mut rows: Vec<(Uuid, Json<Document>)> = state.pool.all(
         "SELECT a.item_id, a.full_text FROM read_articles a JOIN items i ON i.id=a.item_id JOIN topics t ON t.id=i.topic_id \
          WHERE a.images_renew_at <= NOW() AND NOT i.hidden AND t.enabled AND t.owner_user_id IS NULL \
-         ORDER BY a.images_renew_at LIMIT 24"
-    ).fetch_all(&state.pool).await?;
+         ORDER BY a.images_renew_at LIMIT 24",
+        &[],
+    ).await?;
     let mut images: Vec<_> = rows
         .iter()
-        .flat_map(|(_, document)| document.images.iter().cloned())
+        .flat_map(|(_, Json(document))| document.images.iter().cloned())
         .collect();
     mirror_images(state, &mut images).await;
     let mut images = images.into_iter();
@@ -316,14 +320,10 @@ pub(crate) async fn refresh_images(state: &AppState) -> Result<()> {
         }
         let next = document
             .renew_at()
-            .map(|at| at.max(Utc::now() + TimeDelta::hours(1)));
+            .map(|at| at.max(SystemTime::now() + clock::HOUR));
         // A document up to 2 MiB is rewritten only when one of its images changed.
-        sqlx::query("UPDATE read_articles SET full_text=COALESCE($2, full_text), images_renew_at=$3 WHERE item_id=$1")
-            .bind(*id)
-            .bind(changed.then_some(Json(&*document)))
-            .bind(next)
-            .execute(&state.pool)
-            .await?;
+        state.pool.run("UPDATE read_articles SET full_text=COALESCE($2, full_text), images_renew_at=$3 WHERE item_id=$1",
+            &[&*id, &changed.then_some(Json(&*document)), &next]).await?;
     }
     Ok(())
 }
@@ -363,10 +363,10 @@ mod tests {
 
     #[test]
     fn failing_images_back_off_and_are_eventually_given_up() {
-        let mut now = Utc::now();
+        let mut now = SystemTime::now();
         let stored = media::UploadResponse {
             direct_link: "https://media.example.test/figure.png".into(),
-            expires_at: now + TimeDelta::hours(1),
+            expires_at: now + clock::HOUR,
         };
         let mut image = Image {
             origin: "https://example.com/figure.png".into(),
@@ -377,10 +377,10 @@ mod tests {
         for hours in [2, 4, 8] {
             assert!(image.due(now));
             image.record_transfer(None, now);
-            let retry_at = now + TimeDelta::hours(hours);
+            let retry_at = now + clock::HOUR * hours;
             assert_eq!(image.next_retry_at, Some(retry_at));
             assert_eq!(image.stored, Some(stored.clone()));
-            assert!(!image.due(retry_at - TimeDelta::seconds(1)));
+            assert!(!image.due(retry_at - Duration::from_secs(1)));
             assert!(image.due(retry_at));
             let document = Document {
                 original: String::new(),
@@ -394,7 +394,7 @@ mod tests {
         image.record_transfer(None, now);
         assert_eq!(image.failures, MAX_IMAGE_FAILURES);
         assert_eq!(image.next_retry_at, None);
-        assert!(!image.due(now + TimeDelta::days(1)));
+        assert!(!image.due(now + clock::DAY));
         assert_eq!(image.stored, Some(stored));
         let document = Document {
             original: String::new(),
@@ -407,8 +407,8 @@ mod tests {
 
     #[test]
     fn renewing_another_image_does_not_shorten_or_restart_backoff() {
-        let now = Utc::now();
-        let retry_at = now + TimeDelta::hours(8);
+        let now = SystemTime::now();
+        let retry_at = now + clock::HOUR * 8;
         let document = Document {
             original: String::new(),
             zh: None,
@@ -424,7 +424,7 @@ mod tests {
                     origin: "https://example.com/fresh.png".into(),
                     stored: Some(media::UploadResponse {
                         direct_link: "https://media.example.test/fresh.png".into(),
-                        expires_at: now + TimeDelta::hours(7),
+                        expires_at: now + clock::HOUR * 7,
                     }),
                     failures: 0,
                     next_retry_at: None,
@@ -433,26 +433,26 @@ mod tests {
         };
         let mut document: Document =
             serde_json::from_value(serde_json::to_value(document).unwrap()).unwrap();
-        let earlier = now + TimeDelta::hours(1);
+        let earlier = now + clock::HOUR;
         assert_eq!(document.renew_at(), Some(earlier));
         assert!(!document.images[0].due(earlier));
         assert!(document.images[1].due(earlier));
         document.images[1].record_transfer(
             Some(media::UploadResponse {
                 direct_link: "https://media.example.test/renewed.png".into(),
-                expires_at: earlier + TimeDelta::days(7),
+                expires_at: earlier + clock::DAY * 7,
             }),
             earlier,
         );
         assert_eq!(document.renew_at(), Some(retry_at));
         assert_eq!(document.images[0].failures, 3);
-        assert!(!document.images[0].due(retry_at - TimeDelta::seconds(1)));
+        assert!(!document.images[0].due(retry_at - Duration::from_secs(1)));
         assert!(document.images[0].due(retry_at));
     }
 
     #[test]
     fn successful_transfer_clears_backoff() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut image: Image = serde_json::from_value(json!({
             "origin": "https://example.com/figure.png", "stored": null, "failures": 0
         }))
@@ -464,14 +464,14 @@ mod tests {
         let retry_at = image.next_retry_at.unwrap();
         let stored = media::UploadResponse {
             direct_link: "https://media.example.test/renewed.png".into(),
-            expires_at: retry_at + TimeDelta::days(7),
+            expires_at: retry_at + clock::DAY * 7,
         };
         image.record_transfer(Some(stored.clone()), retry_at);
         assert_eq!(image.failures, 0);
         assert_eq!(image.next_retry_at, None);
         assert_eq!(image.stored, Some(stored.clone()));
         let next_renewal = stored.expires_at - media::RENEW_BEFORE;
-        assert!(!image.due(next_renewal - TimeDelta::seconds(1)));
+        assert!(!image.due(next_renewal - Duration::from_secs(1)));
         assert!(image.due(next_renewal));
         let document = Document {
             original: String::new(),

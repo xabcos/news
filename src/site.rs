@@ -2,6 +2,8 @@
 //! the topic tabs, which the news page (`home`) draws from here too.
 use crate::{
     catalog::Section,
+    clock,
+    db::QueryBuilder,
     digest::{Rendered, TopicMeta, conditional},
     error::{AppError, Result},
     reading::Reader,
@@ -14,10 +16,8 @@ use axum::{
     response::Response,
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, TextMergeStream, html};
-use sqlx::{Postgres, QueryBuilder};
-use std::{fmt::Write, sync::LazyLock};
+use std::{fmt::Write, sync::LazyLock, time::SystemTime};
 use uuid::Uuid;
 
 /// Topics with their own server-rendered page instead of the news feed.
@@ -186,22 +186,19 @@ pub(crate) struct Chrome<'a> {
 }
 
 /// Where the next page of a list starts: the last item's `(first_seen_at, id)`. Lists run
-/// newest first, and a cursor travels as `{micros}_{id}`.
-pub(crate) type After = (DateTime<Utc>, Uuid);
+/// newest first, and a cursor travels as `{micros}_{id}`, microseconds since the Unix epoch,
+/// which is as finely as PostgreSQL keeps time.
+pub(crate) type After = (SystemTime, Uuid);
 
 pub(crate) fn parse_after(value: &str) -> Result<After> {
     let invalid = || AppError::BadRequest("分页参数无效".into());
     let (time, id) = value.split_once('_').ok_or_else(invalid)?;
-    let time = time
-        .parse()
-        .ok()
-        .and_then(DateTime::from_timestamp_micros)
-        .ok_or_else(invalid)?;
+    let time = clock::from_unix_micros(time.parse().map_err(|_| invalid())?);
     Ok((time, Uuid::parse_str(id).map_err(|_| invalid())?))
 }
 
 /// Ends an `items` query with the page condition, the order and one row beyond `limit`.
-pub(crate) fn push_page(query: &mut QueryBuilder<Postgres>, after: Option<After>, limit: usize) {
+pub(crate) fn push_page(query: &mut QueryBuilder<'_>, after: Option<After>, limit: usize) {
     if let Some((time, id)) = after {
         query
             .push(" AND (items.first_seen_at, items.id) < (")
@@ -224,7 +221,7 @@ pub(crate) fn next_page<T>(
     (rows.len() > limit).then(|| {
         rows.truncate(limit);
         let (time, id) = key(&rows[limit - 1]);
-        format!("{}_{id}", time.timestamp_micros())
+        format!("{}_{id}", clock::unix_micros(time))
     })
 }
 

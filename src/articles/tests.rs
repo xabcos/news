@@ -1,7 +1,14 @@
 use super::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+use crate::{
+    clock::{self, Day},
+    db::Db,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    time::SystemTime,
 };
 
 /// The edition the official pages on hooks are at, which the handbook's test moves on; the
@@ -318,7 +325,7 @@ async fn tmpfile(picture: Vec<u8>) -> (String, reqwest::Client, Arc<AtomicBool>)
                 } else if path == "/upload" {
                     let link = json!({
                         "direct_link": format!("https://media.example/files/{}.jpg", Uuid::new_v4()),
-                        "expires_at": Utc::now() + chrono::Duration::days(30),
+                        "expires_at": clock::format_rfc3339(SystemTime::now() + clock::DAY * 30),
                     });
                     ("application/json", link.to_string().into_bytes())
                 } else {
@@ -346,23 +353,22 @@ async fn tmpfile(picture: Vec<u8>) -> (String, reqwest::Client, Arc<AtomicBool>)
 async fn account(state: &AppState, role: &str) -> (i64, String) {
     use sha2::{Digest, Sha256};
     let token = Uuid::new_v4().to_string();
-    let id: i64 =
-        sqlx::query_scalar(
+    let id: i64 = state
+        .pool
+        .value(
             "INSERT INTO users (email, role, created_at) VALUES ($1, $2, now() - INTERVAL '8 days') RETURNING id",
+            &[&format!("{token}@articles.example.test"), &role],
         )
-            .bind(format!("{token}@articles.example.test"))
-            .bind(role)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')",
-    )
-    .bind(Sha256::digest(token.as_bytes()).to_vec())
-    .bind(id)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')",
+            &[&Sha256::digest(token.as_bytes()).to_vec(), &id],
+        )
+        .await
+        .unwrap();
     (
         id,
         format!(
@@ -379,6 +385,7 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     use std::sync::Mutex;
     let database_url =
         std::env::var("NEWS_ARTICLES_TEST_DATABASE_URL").expect("disposable database URL");
+    crate::db::assert_disposable(&database_url, "news_articles_test");
     // The AI reviews each submit as `verdict` says and keeps every request it is sent. While
     // `gated`, it says it has one and answers only once `released`. Its first verdict passes but
     // gives a reason, which contradicts itself.
@@ -429,13 +436,9 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     config.tmpfile_api_key = "fixture".into();
     let mut state = AppState::new(config).await.unwrap();
     state.http = client;
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_articles_test"));
-    sqlx::query("TRUNCATE articles, article_images, authors CASCADE")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("TRUNCATE articles, article_images, authors CASCADE", &[])
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -551,9 +554,9 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     );
     // A picture tmpfile didn't keep doesn't count against the day.
     let uploaded = || async {
-        sqlx::query_scalar::<_, i16>("SELECT images FROM authors WHERE user_id = $1")
-            .bind(writer)
-            .fetch_one(&state.pool)
+        state
+            .pool
+            .value::<i16>("SELECT images FROM authors WHERE user_id = $1", &[&writer])
             .await
             .unwrap()
     };
@@ -810,13 +813,11 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     );
     assert_eq!(status(heart(&admin, true, 2).send().await.unwrap()), 200);
     // The workspace finds it again by the day it went out, by words of its title, or by both.
-    let today = Utc::now()
-        .with_timezone(&state.config.timezone)
-        .date_naive();
+    let today = Day::today();
     for (find, found) in [
         (format!("day={today}"), 1),
         ("q=第一".to_owned(), 1),
-        (format!("day={}&q=第一", today.pred_opt().unwrap()), 0),
+        (format!("day={}&q=第一", today.pred()), 0),
         ("q=第一 没有".to_owned(), 0),
     ] {
         let queue: Value = get(&format!("/api/admin/articles?{find}"), &admin)
@@ -902,12 +903,14 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         status(anonymous("/articles?by=0").send().await.unwrap()),
         404
     );
-    let published_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT published_at FROM articles WHERE id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let published_at: SystemTime = state
+        .pool
+        .value(
+            "SELECT published_at FROM articles WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await
+        .unwrap();
 
     // A read counts, the author's own doesn't.
     let views = |cookie: Option<&str>| {
@@ -965,12 +968,14 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     assert!(!listed().await.contains(&format!("/articles/{id}</loc>")));
     assert_eq!(status(views(None).send().await.unwrap()), 404);
     assert_eq!(status(heart(&admin, true, 3).send().await.unwrap()), 200);
-    let again: DateTime<Utc> =
-        sqlx::query_scalar("SELECT published_at FROM articles WHERE id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let again: SystemTime = state
+        .pool
+        .value(
+            "SELECT published_at FROM articles WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await
+        .unwrap();
     assert_eq!(again, published_at);
 
     // An administrator edits anyone's article, XABC's above all, and its status stays: a pending
@@ -1074,14 +1079,15 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     assert_eq!(reviews.lock().unwrap().len(), asked);
     assert_eq!(status(heart(&admin, true, 6).send().await.unwrap()), 200);
     // A picture tmpfile no longer keeps isn't shown to the AI, as readers don't see it either.
-    let expire = |days: i32| {
-        sqlx::query(
-            "UPDATE article_images SET expires_at = now() + make_interval(days => $2)
-             WHERE article_id = $1::uuid",
-        )
-        .bind(&id)
-        .bind(days)
-        .execute(&state.pool)
+    let expire = async |days: i32| {
+        state
+            .pool
+            .run(
+                "UPDATE article_images SET expires_at = now() + make_interval(days => $2)
+                 WHERE article_id = $1::text::uuid",
+                &[&id, &days],
+            )
+            .await
     };
     expire(-1).await.unwrap();
     *verdict.lock().unwrap() = json!({ "pass": true, "reason": "" });
@@ -1117,13 +1123,14 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         (Some("published"), Some(8))
     );
     let standing = || async {
-        sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT status, held FROM articles WHERE id = $1::uuid",
-        )
-        .bind(&id)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap()
+        state
+            .pool
+            .one::<(String, Option<String>)>(
+                "SELECT status, held FROM articles WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .unwrap()
     };
     // Nor does a refusal from before a ❤️ hold the revision its author saved since, though that
     // waits, as a save leaves it, for its own review to start; the overtaken update hears of the
@@ -1131,9 +1138,12 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     let overtaken = tokio::spawn(save(&author, 8, &body).send());
     arrived.notified().await;
     assert_eq!(status(heart(&admin, true, 9).send().await.unwrap()), 200);
-    sqlx::query("UPDATE articles SET status = 'pending', revision = 10 WHERE id = $1::uuid")
-        .bind(&id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'pending', revision = 10 WHERE id = $1::text::uuid",
+            &[&id],
+        )
         .await
         .unwrap();
     released.notify_one();
@@ -1169,10 +1179,12 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     assert_eq!(status(heart(&admin, true, 12).send().await.unwrap()), 200);
     // Once its author's reviews for the day are used up, an update waits for an administrator
     // without asking the AI.
-    sqlx::query("UPDATE authors SET reviews = $2 WHERE user_id = $1")
-        .bind(writer)
-        .bind(DAILY_REVIEWS)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE authors SET reviews = $2 WHERE user_id = $1",
+            &[&writer, &DAILY_REVIEWS],
+        )
         .await
         .unwrap();
     let asked = reviews.lock().unwrap().len();
@@ -1196,9 +1208,9 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     assert_eq!(status(heart(&admin, true, 13).send().await.unwrap()), 200);
 
     // A disabled account's articles leave every public page.
-    sqlx::query("UPDATE users SET status = false WHERE id = $1")
-        .bind(writer)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE users SET status = false WHERE id = $1", &[&writer])
         .await
         .unwrap();
     assert_eq!(
@@ -1220,9 +1232,9 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         .await
         .unwrap();
     assert_eq!(status(response), 403);
-    sqlx::query("UPDATE users SET status = true WHERE id = $1")
-        .bind(writer)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE users SET status = true WHERE id = $1", &[&writer])
         .await
         .unwrap();
 
@@ -1233,18 +1245,16 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         let state = state.clone();
         let request = send(reqwest::Method::POST, "/api/articles", &author).json(&first);
         async move {
-            sqlx::query(
-                "WITH plan AS (UPDATE users SET pro_until = CASE WHEN $3 THEN now() + INTERVAL '1 day' END,
-                     created_at = now() - make_interval(days => $4) WHERE id = $1)
-                 UPDATE authors SET articles = $2 WHERE user_id = $1",
-            )
-            .bind(writer)
-            .bind(count)
-            .bind(pro)
-            .bind(age)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+            state
+                .pool
+                .run(
+                    "WITH plan AS (UPDATE users SET pro_until = CASE WHEN $3 THEN now() + INTERVAL '1 day' END,
+                         created_at = now() - make_interval(days => $4) WHERE id = $1)
+                     UPDATE authors SET articles = $2 WHERE user_id = $1",
+                    &[&writer, &count, &pro, &age],
+                )
+                .await
+                .unwrap();
             status(request.send().await.unwrap())
         }
     };
@@ -1253,10 +1263,12 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     assert_eq!(started(FREE_DAILY_ARTICLES, true, SETTLED_DAYS).await, 201);
     assert_eq!(started(DAILY_ARTICLES, true, SETTLED_DAYS).await, 429);
     assert_eq!(started(FREE_DAILY_ARTICLES, false, SETTLED_DAYS).await, 429);
-    sqlx::query("UPDATE authors SET images = $2 WHERE user_id = $1")
-        .bind(writer)
-        .bind(DAILY_IMAGES)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE authors SET images = $2 WHERE user_id = $1",
+            &[&writer, &DAILY_IMAGES],
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1276,12 +1288,14 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         ),
         204
     );
-    let left: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM article_images WHERE article_id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let left: i64 = state
+        .pool
+        .value(
+            "SELECT COUNT(*) FROM article_images WHERE article_id = $1::text::uuid",
+            &[&id],
+        )
+        .await
+        .unwrap();
     assert_eq!(left, 0);
     let response = send(reqwest::Method::POST, "/api/articles", &author)
         .json(&first)
@@ -1292,20 +1306,24 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
 
     // The day only moves forward: a request that read the date before midnight counts toward
     // the new day, and the next day starts again.
-    let today = state.digest.today();
-    let (yesterday, tomorrow) = (today.pred_opt().unwrap(), today.succ_opt().unwrap());
+    let today = Day::today();
+    let (yesterday, tomorrow) = (today.pred(), today.succ());
     let counts = || async {
-        sqlx::query_as::<_, (NaiveDate, i16, i16)>(
-            "SELECT day, articles, images FROM authors WHERE user_id = $1",
-        )
-        .bind(writer)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap()
+        state
+            .pool
+            .one::<(Day, i16, i16)>(
+                "SELECT day, articles, images FROM authors WHERE user_id = $1",
+                &[&writer],
+            )
+            .await
+            .unwrap()
     };
-    sqlx::query("UPDATE authors SET articles = 3, images = 5 WHERE user_id = $1")
-        .bind(writer)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE authors SET articles = 3, images = 5 WHERE user_id = $1",
+            &[&writer],
+        )
         .await
         .unwrap();
     take(
@@ -1409,10 +1427,12 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
         assert_eq!(status(read(path).send().await.unwrap()), 200, "{path}");
     }
     let draft = format!("/api/articles/{}", Uuid::new_v4());
-    sqlx::query("INSERT INTO articles (id, author_id, title, body, excerpt) VALUES ($1::uuid, $2, '草稿', '', '')")
-        .bind(&draft["/api/articles/".len()..])
-        .bind(writer)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "INSERT INTO articles (id, author_id, title, body, excerpt) VALUES ($1::text::uuid, $2, '草稿', '', '')",
+            &[&&draft["/api/articles/".len()..], &writer],
+        )
         .await
         .unwrap();
     assert_eq!(status(get(&draft, &boss).send().await.unwrap()), 200);
@@ -1432,13 +1452,14 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     }
     // A reader's key deletes no one else's article, and an administrator's deletes anyone's,
     // public or not.
-    sqlx::query(
-        "UPDATE articles SET status = 'published', published_at = now() WHERE id = $1::uuid",
-    )
-    .bind(&draft["/api/articles/".len()..])
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published', published_at = now() WHERE id = $1::text::uuid",
+            &[&&draft["/api/articles/".len()..]],
+        )
+        .await
+        .unwrap();
     let response = http
         .delete(format!("{base}{draft}"))
         .bearer_auth(theirs["key"].as_str().unwrap());
@@ -1449,16 +1470,15 @@ async fn postgres_articles_are_written_reviewed_published_and_counted() {
     // What it writes the AI reviews, though an administrator's own submit goes straight out; it
     // starts articles by the administrator's allowance, not a Free author's, however new the
     // account.
-    sqlx::query(
-        "WITH fresh AS (UPDATE users SET created_at = now() WHERE id = $1)
-         UPDATE authors SET articles = $2, day = $3 WHERE user_id = $1",
-    )
-    .bind(chief)
-    .bind(FREE_DAILY_ARTICLES)
-    .bind(state.digest.today())
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "WITH fresh AS (UPDATE users SET created_at = now() WHERE id = $1)
+             UPDATE authors SET articles = $2, day = $3 WHERE user_id = $1",
+            &[&chief, &FREE_DAILY_ARTICLES, &Day::today()],
+        )
+        .await
+        .unwrap();
     let asked = reviews.lock().unwrap().len();
     let written = json!({ "author": chief, "title": "来自 agent", "body": "正文" });
     let created: Value = agent(reqwest::Method::POST, "/api/articles")
@@ -1530,6 +1550,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     };
     let database_url =
         std::env::var("NEWS_XABC_TEST_DATABASE_URL").expect("disposable database URL");
+    crate::db::assert_disposable(&database_url, "news_xabc_test");
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     let drawings: Arc<Mutex<Vec<Value>>> = Arc::default();
     // 0: both searches answer; 1: grok's fails; 2: both fail.
@@ -1544,7 +1565,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let saving = Arc::new(AtomicBool::new(false));
     // Holds research on questions about writing side by side until the test lets it go.
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let admin = sqlx::PgPool::connect_lazy(&database_url).unwrap();
+    let admin = crate::db::connect(&database_url, 1).await.unwrap();
     let mut seed = 0x9e37_79b9_u32;
     let noise = image::RgbImage::from_fn(640, 400, |_, _| {
         seed ^= seed << 13;
@@ -1855,8 +1876,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
                         let tracker = instructions.contains("「追踪」");
                         if request["text"]["format"]["name"] == "finds" && tracker {
                             if saving.load(Ordering::SeqCst) {
-                                sqlx::query("UPDATE articles SET updated_at = now() WHERE kind = 'event' AND subject = 'binance-hack-2026-10'")
-                                    .execute(&admin)
+                                admin.run("UPDATE articles SET updated_at = now() WHERE kind = 'event' AND subject = 'binance-hack-2026-10'", &[])
                                     .await
                                     .unwrap();
                             }
@@ -2015,31 +2035,26 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // Wikipedia and the pages pictures come from are read through the same local server.
     state.origin_http = client.clone();
     state.http = client;
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_xabc_test"));
-    sqlx::query("TRUNCATE articles, article_images CASCADE")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("TRUNCATE articles, article_images CASCADE", &[])
         .await
         .unwrap();
     // The migration made XABC's account, which takes the pen name before any reader can.
     let author = xabc::author(&state, xabc::Line::Share).await.unwrap();
-    let since = Utc::now() - chrono::Duration::minutes(1);
+    let since = SystemTime::now() - clock::MINUTE;
     let id = xabc::write(&state, xabc::Line::Share, since)
         .await
         .unwrap()
         .unwrap();
 
-    let (title, body, cover, status, name): (String, String, Option<Uuid>, String, String) =
-        sqlx::query_as(
+    let (title, body, cover, status, name): (String, String, Option<Uuid>, String, String) = state
+        .pool
+        .one(
             "SELECT a.title, a.body, a.cover, a.status, w.name FROM articles a
              JOIN authors w ON w.user_id = a.author_id WHERE a.id = $1 AND a.author_id = $2",
+            &[&id, &author],
         )
-        .bind(id)
-        .bind(author)
-        .fetch_one(&state.pool)
         .await
         .unwrap();
     assert_eq!(
@@ -2051,12 +2066,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     assert!(body.contains(
         "试试[这个工具](https://www.known.example/tool/)，看看别处和[引用](https://cited.example/writer)。\n"
     ));
-    let pictures: Vec<(Uuid, String, i32)> =
-        sqlx::query_as("SELECT id, content_type, width FROM article_images WHERE article_id = $1")
-            .bind(id)
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
+    let pictures: Vec<(Uuid, String, i32)> = state
+        .pool
+        .all(
+            "SELECT id, content_type, width FROM article_images WHERE article_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
     // The drawn picture and the cover, both kept as JPEG at their size; the picture that never
     // came is gone.
     assert_eq!(pictures.len(), 2);
@@ -2126,7 +2143,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         Err(AppError::Internal(message)) if message.contains("最近写过")
     ));
     // Two writers finishing together publish once.
-    let later = Utc::now();
+    let later = SystemTime::now();
     let body = "字".repeat(500);
     let article = |title: &str| xabc::Finished {
         title: title.into(),
@@ -2147,8 +2164,9 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         1
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM articles")
-            .fetch_one(&state.pool)
+        state
+            .pool
+            .value::<i64>("SELECT COUNT(*) FROM articles", &[])
             .await
             .unwrap(),
         2
@@ -2156,14 +2174,20 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
 
     // 热读 ranks reads fading with age; articles nobody read stay out, and it has one page.
     let race = if first.is_ok() { "甲" } else { "乙" };
-    sqlx::query("UPDATE articles SET views = CASE WHEN id = $1 THEN 3 ELSE 9 END")
-        .bind(id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET views = CASE WHEN id = $1 THEN 3 ELSE 9 END",
+            &[&id],
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE articles SET published_at = NOW() - INTERVAL '10 days' WHERE title = $1")
-        .bind(race)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET published_at = NOW() - INTERVAL '10 days' WHERE title = $1",
+            &[&race],
+        )
         .await
         .unwrap();
 
@@ -2251,53 +2275,58 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
 
     // 文娱 · 解说: a work 影视 has reviews of comes first, with what 影视's guide checked.
-    sqlx::query("TRUNCATE catalog_entries, catalog_items")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("TRUNCATE catalog_entries, catalog_items", &[])
         .await
         .unwrap();
     let entry = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls, guide)
-         VALUES ($1, 'movie', 'test-film', '测试片', 'Test Film', '导演甲', 'movie', 'movie:testfilm', '[]',
-                 '{\"intro\": \"一部讲时间的片子。\", \"facts\": [{\"label\": \"片长\", \"text\": \"112 分钟\"}]}')",
-    )
-    .bind(entry)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls, guide)
+             VALUES ($1, 'movie', 'test-film', '测试片', 'Test Film', '导演甲', 'movie', 'movie:testfilm', '[]',
+                     '{\"intro\": \"一部讲时间的片子。\", \"facts\": [{\"label\": \"片长\", \"text\": \"112 分钟\"}]}')",
+            &[&entry],
+        )
+        .await
+        .unwrap();
     let story = |entry: Uuid, role: &'static str, age: &'static str| {
         let state = state.clone();
         async move {
             let item = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, first_seen_at)
-                 VALUES ($1, 'movie', CURRENT_DATE, sha256(convert_to($1::text, 'UTF8')), '一篇影评', '说结局', $2,
-                         now() - $3::interval)",
-            )
-            .bind(item)
-            .bind(format!("https://film.example/story/{item}"))
-            .bind(age)
-            .execute(&state.pool)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)")
-                .bind(item)
-                .bind(entry)
-                .bind(role)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, first_seen_at)
+                     VALUES ($1::uuid, 'movie', CURRENT_DATE, sha256(convert_to($1::text, 'UTF8')), '一篇影评', '说结局', $2,
+                             now() - $3::text::interval)",
+                    &[&item, &format!("https://film.example/story/{item}"), &age],
+                )
+                .await
+                .unwrap();
+            state
+                .pool
+                .run(
+                    "INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)",
+                    &[&item, &entry, &role],
+                )
                 .await
                 .unwrap();
         }
     };
     story(entry, "review", "2 days").await;
-    let explained = xabc::write(&state, xabc::Line::Film, Utc::now())
+    let explained = xabc::write(&state, xabc::Line::Film, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
     let (film, title, body, cover, revision): (Option<String>, String, String, Option<Uuid>, i32) =
-        sqlx::query_as("SELECT subject, title, body, cover, revision FROM articles WHERE id = $1")
-            .bind(explained)
-            .fetch_one(&state.pool)
+        state
+            .pool
+            .one(
+                "SELECT subject, title, body, cover, revision FROM articles WHERE id = $1",
+                &[&explained],
+            )
             .await
             .unwrap();
     assert_eq!(
@@ -2336,16 +2365,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         let state = state.clone();
         async move {
             let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls)
-                 VALUES ($1, 'movie', $2, $3, $3, '导演乙', 'movie', 'movie:' || $2, '[]')",
-            )
-            .bind(id)
-            .bind(key)
-            .bind(name)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+            state
+                .pool
+                .run(
+                    "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls)
+                     VALUES ($1, 'movie', $2, $3, $3, '导演乙', 'movie', 'movie:' || $2, '[]')",
+                    &[&id, &key, &name],
+                )
+                .await
+                .unwrap();
             id
         }
     };
@@ -2353,37 +2381,42 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let other = work("otherfilm", "Other Film").await;
     story(other, "review", "1 day").await;
     covers_fail.store(true, Ordering::SeqCst);
-    let second = xabc::write(&state, xabc::Line::Film, Utc::now())
+    let second = xabc::write(&state, xabc::Line::Film, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
     covers_fail.store(false, Ordering::SeqCst);
-    let (film, body, standing): (Option<String>, String, Option<Uuid>) =
-        sqlx::query_as("SELECT subject, body, cover FROM articles WHERE id = $1")
-            .bind(second)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (film, body, standing): (Option<String>, String, Option<Uuid>) = state
+        .pool
+        .one(
+            "SELECT subject, body, cover FROM articles WHERE id = $1",
+            &[&second],
+        )
+        .await
+        .unwrap();
     assert_eq!(film.as_deref(), Some("movie:otherfilm"));
     let standing = standing.expect("the body's picture as the cover");
     assert!(body.contains(&format!("](image:{standing})")), "{body}");
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Film, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Film, SystemTime::now()).await,
         Ok(None)
     ));
 
     // Three days after its article, four new stories about the work (the review from before it
     // counts) are not enough; a fifth makes the article due.
-    sqlx::query("UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1")
-        .bind(explained)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1",
+            &[&explained],
+        )
         .await
         .unwrap();
     for _ in 0..3 {
         story(entry, "news", "1 day").await;
     }
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Film, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Film, SystemTime::now()).await,
         Ok(None)
     ));
     story(entry, "news", "1 day").await;
@@ -2401,31 +2434,33 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         story(quieter, "review", "1 day").await;
     }
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Film, Utc::now() - chrono::Duration::hours(4)).await,
+        xabc::write(&state, xabc::Line::Film, SystemTime::now() - clock::HOUR * 4).await,
         Err(AppError::Conflict(message)) if message == "这条线刚发过一篇文章"
     ));
-    let loudest = xabc::write(&state, xabc::Line::Film, Utc::now())
+    let loudest = xabc::write(&state, xabc::Line::Film, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
-    let film: Option<String> = sqlx::query_scalar("SELECT subject FROM articles WHERE id = $1")
-        .bind(loudest)
-        .fetch_one(&state.pool)
+    let film: Option<String> = state
+        .pool
+        .value("SELECT subject FROM articles WHERE id = $1", &[&loudest])
         .await
         .unwrap();
     assert_eq!(film.as_deref(), Some("movie:louderfilm"));
 
     // While 影视 collects nothing, 解说 writes nothing, however due the article is.
-    sqlx::query("UPDATE topics SET enabled = false WHERE id = 'movie'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled = false WHERE id = 'movie'", &[])
         .await
         .unwrap();
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Film, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Film, SystemTime::now()).await,
         Ok(None)
     ));
-    sqlx::query("UPDATE topics SET enabled = true WHERE id = 'movie'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled = true WHERE id = 'movie'", &[])
         .await
         .unwrap();
 
@@ -2434,7 +2469,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let last = xabc::last(&state, xabc::Line::Film).await.unwrap().unwrap();
     let drawn_before = drawings_log.lock().unwrap().len();
     assert_eq!(
-        xabc::write(&state, xabc::Line::Film, Utc::now())
+        xabc::write(&state, xabc::Line::Film, SystemTime::now())
             .await
             .unwrap(),
         Some(explained)
@@ -2445,12 +2480,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     assert!(material.contains(
         "影视栏目在上次修订之后收到的内容：\n- 一篇影评：说结局（https://film.example/story/"
     ));
-    let (title, revised, kept_cover, revised_at): (String, String, Option<Uuid>, i32) =
-        sqlx::query_as("SELECT title, body, cover, revision FROM articles WHERE id = $1")
-            .bind(explained)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (title, revised, kept_cover, revised_at): (String, String, Option<Uuid>, i32) = state
+        .pool
+        .one(
+            "SELECT title, body, cover, revision FROM articles WHERE id = $1",
+            &[&explained],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), kept_cover, revised_at),
         ("修订后的解说", cover, revision + 1)
@@ -2503,23 +2540,26 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
 
     // 精选 opens with the two newest 分享, XABC's as well as a reader's, however well a 解说 is
     // read; the rest rank together as 热读 does, unread ones following newest first.
-    sqlx::query("UPDATE articles SET views = 100 WHERE id = $1")
-        .bind(explained)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET views = 100 WHERE id = $1",
+            &[&explained],
+        )
         .await
         .unwrap();
     let (reader, _) = account(&state, "user").await;
     let readers = Uuid::new_v4();
-    sqlx::query(
-        "WITH pen AS (INSERT INTO authors (user_id, name) VALUES ($2, '读者'))
-         INSERT INTO articles (id, author_id, title, body, status, published_at)
-         VALUES ($1, $2, '读者写的', '', 'published', now() - INTERVAL '1 day')",
-    )
-    .bind(readers)
-    .bind(reader)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "WITH pen AS (INSERT INTO authors (user_id, name) VALUES ($2, '读者'))
+             INSERT INTO articles (id, author_id, title, body, status, published_at)
+             VALUES ($1, $2, '读者写的', '', 'published', now() - INTERVAL '1 day')",
+            &[&readers, &reader],
+        )
+        .await
+        .unwrap();
     let worth: Value =
         serde_json::from_str(&page(format!("{base}/articles/worth.json")).await).unwrap();
     let ranked: Vec<(String, bool)> = worth["articles"]
@@ -2560,9 +2600,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let movie_shown = |visible: bool| {
         let state = state.clone();
         async move {
-            sqlx::query("UPDATE topics SET visible = $1 WHERE id = 'movie'")
-                .bind(visible)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "UPDATE topics SET visible = $1 WHERE id = 'movie'",
+                    &[&visible],
+                )
                 .await
                 .unwrap();
             state.digest.reload_topics(&state).await.unwrap();
@@ -2578,16 +2621,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // 时代's round goes by the hour it starts, an hour after `since`: at midnight it looks for
     // people talked about now, at one for leaders, at five for a company. The rounds start in
     // two days, so nothing published in the test is within an interval of them.
-    let round = |hour: u32| {
-        let zone = state.config.timezone;
-        let start = (Utc::now().with_timezone(&zone).date_naive() + chrono::Days::new(2))
-            .and_hms_opt(hour, 0, 0)
-            .unwrap()
-            .and_local_timezone(zone)
-            .earliest()
-            .unwrap();
-        start.to_utc() - chrono::Duration::hours(1)
-    };
+    let round = |hour: u32| (Day::today() + 2).at(hour * 60) - clock::HOUR;
     let (hot, leaders, company) = (round(0), round(1), round(5));
     let photo_asked = || {
         asked_log
@@ -2610,13 +2644,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         .unwrap()
         .unwrap();
     type Profile = (Option<String>, String, String, Option<Uuid>, Option<i32>);
-    let profiled = |id: Uuid| {
-        sqlx::query_as::<_, Profile>(
-            "SELECT a.subject, a.title, a.body, a.cover, i.width FROM articles a
-             LEFT JOIN article_images i ON i.id = a.cover WHERE a.id = $1",
-        )
-        .bind(id)
-        .fetch_one(&state.pool)
+    let profiled = async |id: Uuid| {
+        state
+            .pool
+            .one::<Profile>(
+                "SELECT a.subject, a.title, a.body, a.cover, i.width FROM articles a
+                 LEFT JOIN article_images i ON i.id = a.cover WHERE a.id = $1",
+                &[&id],
+            )
+            .await
     };
     let (person, title, body, cover, width) = profiled(profile).await.unwrap();
     assert_eq!(
@@ -2674,14 +2710,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         .unwrap()
         .unwrap();
     assert_eq!(photos(), photos_before);
-    let (person, body, portrait): (Option<String>, String, Option<i32>) = sqlx::query_as(
-        "SELECT a.subject, a.body, i.width FROM articles a
-         LEFT JOIN article_images i ON i.id = a.cover WHERE a.id = $1",
-    )
-    .bind(other)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let (person, body, portrait): (Option<String>, String, Option<i32>) = state
+        .pool
+        .one(
+            "SELECT a.subject, a.body, i.width FROM articles a
+             LEFT JOIN article_images i ON i.id = a.cover WHERE a.id = $1",
+            &[&other],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (person.as_deref(), portrait),
         (Some("jensen-huang"), Some(400))
@@ -2711,35 +2748,37 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // the cover follows the picture the profile opens with now.
     let (photo, old) = (Uuid::new_v4(), Uuid::new_v4());
     for (image, name) in [(photo, "lisa"), (old, "old")] {
-        sqlx::query(
-            "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
-             VALUES ($1, $2, 'https://media.example/files/' || $3 || '.jpg', 'image/jpeg', 800, 600,
-                     now() + INTERVAL '1 day')",
+        state
+            .pool
+            .run(
+                "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
+                 VALUES ($1, $2, 'https://media.example/files/' || $3 || '.jpg', 'image/jpeg', 800, 600,
+                         now() + INTERVAL '1 day')",
+                &[&image, &profile, &name],
+            )
+            .await
+            .unwrap();
+    }
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days',
+               body = CASE WHEN id = $1 THEN $3 ELSE body END,
+               cover = CASE WHEN id = $1 THEN $4 ELSE cover END,
+               status = CASE WHEN id = $2 THEN 'pending' ELSE status END
+             WHERE id IN ($1, $2)",
+            &[
+                &profile,
+                &other,
+                &format!(
+                    "{}\n\n![人像](image:{photo})\n*人像（例）*",
+                    "一个人的经历，".repeat(80)
+                ),
+                &old,
+            ],
         )
-        .bind(image)
-        .bind(profile)
-        .bind(name)
-        .execute(&state.pool)
         .await
         .unwrap();
-    }
-    sqlx::query(
-        "UPDATE articles SET updated_at = now() - INTERVAL '4 days',
-           body = CASE WHEN id = $1 THEN $3 ELSE body END,
-           cover = CASE WHEN id = $1 THEN $4 ELSE cover END,
-           status = CASE WHEN id = $2 THEN 'pending' ELSE status END
-         WHERE id IN ($1, $2)",
-    )
-    .bind(profile)
-    .bind(other)
-    .bind(format!(
-        "{}\n\n![人像](image:{photo})\n*人像（例）*",
-        "一个人的经历，".repeat(80)
-    ))
-    .bind(old)
-    .execute(&state.pool)
-    .await
-    .unwrap();
     sighting.store(false, Ordering::SeqCst);
     let drawn_before = drawings_log.lock().unwrap().len();
     assert_eq!(
@@ -2748,12 +2787,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
     sighting.store(true, Ordering::SeqCst);
     assert_eq!(drawings_log.lock().unwrap().len(), drawn_before + 1);
-    let (title, revision, body, cover): (String, i32, String, Option<Uuid>) =
-        sqlx::query_as("SELECT title, revision, body, cover FROM articles WHERE id = $1")
-            .bind(profile)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (title, revision, body, cover): (String, i32, String, Option<Uuid>) = state
+        .pool
+        .one(
+            "SELECT title, revision, body, cover FROM articles WHERE id = $1",
+            &[&profile],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), revision, cover),
         ("Lisa Su 的人物介绍（更新）", 2, Some(photo))
@@ -2784,9 +2825,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // 时代 lists its profiles under a tab of its own, the one brought up to date last first and
     // without an author; a profile leads back there and opens with its words, its photograph
     // standing for it only on the lists.
-    sqlx::query("UPDATE articles SET status = 'published' WHERE id = $1")
-        .bind(other)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published' WHERE id = $1",
+            &[&other],
+        )
         .await
         .unwrap();
     let people = page(format!("{base}/people")).await;
@@ -2802,9 +2846,9 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
             .contains("「Jensen」找到 1 篇")
     );
     // Read or not, profiles stay off 分享's list, 热读 and XABC's page.
-    sqlx::query("UPDATE articles SET views = 50 WHERE id = $1")
-        .bind(profile)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE articles SET views = 50 WHERE id = $1", &[&profile])
         .await
         .unwrap();
     for list in [
@@ -2820,15 +2864,23 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let article = page(format!("{base}/articles/{profile}")).await;
     assert!(article.contains("<a href=\"/people\">← 时代</a>"));
     // It shows when it was brought up to date, and its data still tells when it first went out.
-    let (published, updated): (DateTime<Utc>, DateTime<Utc>) =
-        sqlx::query_as("SELECT published_at, updated_at FROM articles WHERE id = $1")
-            .bind(profile)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (published, updated): (SystemTime, SystemTime) = state
+        .pool
+        .one(
+            "SELECT published_at, updated_at FROM articles WHERE id = $1",
+            &[&profile],
+        )
+        .await
+        .unwrap();
     assert!(published < updated);
-    assert!(article.contains(&format!("<time datetime=\"{}\">", updated.to_rfc3339())));
-    assert!(article.contains(&format!("\"datePublished\":\"{}\"", published.to_rfc3339())));
+    assert!(article.contains(&format!(
+        "<time datetime=\"{}\">",
+        clock::format_rfc3339(updated)
+    )));
+    assert!(article.contains(&format!(
+        "\"datePublished\":\"{}\"",
+        clock::format_rfc3339(published)
+    )));
     assert!(article.contains("<a class=tab href=\"/people\" aria-current=\"true\">时代</a>"));
     assert!(!article.contains("class=article-cover"));
     // 精选 shows the profile.
@@ -2845,25 +2897,28 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // Brought up to date, a profile asks Wikipedia for its portrait again. It shows a photograph
     // and two drawings: the writer keeps the photograph and draws one picture more.
     let talk = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
-         VALUES ($1, $2, 'https://media.example/files/talk.jpg', 'image/jpeg', 800, 600,
-                 now() + INTERVAL '1 day')",
-    )
-    .bind(talk)
-    .bind(other)
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    let (before, shown): (Option<Uuid>, String) = sqlx::query_as(
-        "UPDATE articles SET updated_at = now() - INTERVAL '4 days', body = $2 || body
-         WHERE id = $1 RETURNING cover, body",
-    )
-    .bind(other)
-    .bind(format!("![展览现场](image:{talk})\n*展览现场（例）*\n\n"))
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
+             VALUES ($1, $2, 'https://media.example/files/talk.jpg', 'image/jpeg', 800, 600,
+                     now() + INTERVAL '1 day')",
+            &[&talk, &other],
+        )
+        .await
+        .unwrap();
+    let (before, shown): (Option<Uuid>, String) = state
+        .pool
+        .one(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days', body = $2 || body
+             WHERE id = $1 RETURNING cover, body",
+            &[
+                &other,
+                &format!("![展览现场](image:{talk})\n*展览现场（例）*\n\n"),
+            ],
+        )
+        .await
+        .unwrap();
     let drawn_before = drawings_log.lock().unwrap().len();
     assert_eq!(
         xabc::write(&state, xabc::Line::People, hot).await.unwrap(),
@@ -2893,8 +2948,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // A round of leaders passes over every person profiled, however long ago; a round of
     // companies writes up a company under a key of its own, shown by a photograph
     // grok looked at, and only once.
-    sqlx::query("UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE kind = 'person'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE kind = 'person'",
+            &[],
+        )
         .await
         .unwrap();
     let leader = xabc::write(&state, xabc::Line::People, leaders)
@@ -2943,9 +3002,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
             .unwrap()
             .contains("企业长文找一张封面照片")
     );
-    sqlx::query("UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1")
-        .bind(firm)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1",
+            &[&firm],
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -3000,10 +3062,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // The scouts tell Huawei is a company, so the company written once is brought up to date all
     // the same, shown by a photograph grok looked at. It shows no picture now, so the one the
     // writer draws is its first.
-    sqlx::query("UPDATE articles SET body = $2 WHERE id = $1")
-        .bind(firm)
-        .bind("一家企业的经历，".repeat(80))
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET body = $2 WHERE id = $1",
+            &[&firm, &"一家企业的经历，".repeat(80)],
+        )
         .await
         .unwrap();
     let drawn_before = drawings_log.lock().unwrap().len();
@@ -3045,12 +3109,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let photos_before = photos();
     next().await;
     next().await;
-    let satya: Uuid = sqlx::query_scalar(
-        "SELECT id FROM articles WHERE kind = 'person' AND subject = 'satya-nadella'",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let satya: Uuid = state
+        .pool
+        .value(
+            "SELECT id FROM articles WHERE kind = 'person' AND subject = 'satya-nadella'",
+            &[],
+        )
+        .await
+        .unwrap();
     let (_, title, body, _, width) = profiled(satya).await.unwrap();
     assert_eq!(
         (title.as_str(), width, photos()),
@@ -3065,9 +3131,9 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let drawn_before = drawings_log.lock().unwrap().len();
     assert_eq!(ahead("Huawei").await, 0);
     next().await;
-    let revision: i32 = sqlx::query_scalar("SELECT revision FROM articles WHERE id = $1")
-        .bind(firm)
-        .fetch_one(&state.pool)
+    let revision: i32 = state
+        .pool
+        .value("SELECT revision FROM articles WHERE id = $1", &[&firm])
         .await
         .unwrap();
     assert_eq!(revision, 3);
@@ -3106,19 +3172,22 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         let state = &state;
         async move {
             let (id, cookie) = account(state, "user").await;
-            sqlx::query("INSERT INTO authors (user_id, name) VALUES ($1, $2)")
-                .bind(id)
-                .bind(name)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "INSERT INTO authors (user_id, name) VALUES ($1, $2)",
+                    &[&id, &name],
+                )
                 .await
                 .unwrap();
             (id, cookie)
         }
     };
-    let counted = |id: i64| {
-        sqlx::query_scalar::<_, i16>("SELECT research FROM authors WHERE user_id = $1")
-            .bind(id)
-            .fetch_one(&state.pool)
+    let counted = async |id: i64| {
+        state
+            .pool
+            .value::<i16>("SELECT research FROM authors WHERE user_id = $1", &[&id])
+            .await
     };
     // Until XABC writes no research.
     let idle = || {
@@ -3158,14 +3227,20 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let (free, free_cookie) = reader("小林").await;
     let (other, other_cookie) = reader("阿青").await;
     let (pro, pro_cookie) = reader("老王").await;
-    sqlx::query("UPDATE users SET pro_until = now() + INTERVAL '1 day' WHERE id = $1")
-        .bind(pro)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE users SET pro_until = now() + INTERVAL '1 day' WHERE id = $1",
+            &[&pro],
+        )
         .await
         .unwrap();
-    sqlx::query("INSERT INTO authors (user_id, name) VALUES ($1, '站长')")
-        .bind(administrator_id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "INSERT INTO authors (user_id, name) VALUES ($1, '站长')",
+            &[&administrator_id],
+        )
         .await
         .unwrap();
     assert_eq!(ask(" ", true, &free_cookie).await.unwrap().status(), 400);
@@ -3200,15 +3275,16 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let (_, by_admin) = asked("站长的问题", true, administrator.clone()).await;
     assert_eq!(by_admin["ahead"], 1);
     // The day the allowance counted a question on stays with it; an administrator's has none.
-    let charged = |id: &Value| {
-        sqlx::query_scalar::<_, Option<chrono::NaiveDate>>("SELECT day FROM research WHERE id = $1")
-            .bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
-            .fetch_one(&state.pool)
+    let charged = async |id: &Value| {
+        state
+            .pool
+            .value::<Option<Day>>(
+                "SELECT day FROM research WHERE id = $1",
+                &[&Uuid::parse_str(id.as_str().unwrap()).unwrap()],
+            )
+            .await
     };
-    assert_eq!(
-        charged(&first["id"]).await.unwrap(),
-        Some(state.digest.today())
-    );
+    assert_eq!(charged(&first["id"]).await.unwrap(), Some(Day::today()));
     assert_eq!(charged(&by_admin["id"]).await.unwrap(), None);
     let (_, mine) = listed(free_cookie.clone()).await;
     assert_eq!(
@@ -3261,19 +3337,21 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         (&Value::Null, &json!(true))
     );
     // A day allowing none allows none, even the first of a new day.
-    sqlx::query("UPDATE authors SET day = NULL WHERE user_id = $1")
-        .bind(pro)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE authors SET day = NULL WHERE user_id = $1", &[&pro])
         .await
         .unwrap();
     assert!(matches!(
-        take(&state.pool, pro, state.digest.today(), Quota::Research(0)).await,
+        take(&state.pool, pro, Day::today(), Quota::Research(0)).await,
         Err(AppError::TooManyRequests(_))
     ));
-    sqlx::query("UPDATE authors SET day = $2, research = 1 WHERE user_id = $1")
-        .bind(pro)
-        .bind(state.digest.today())
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE authors SET day = $2, research = 1 WHERE user_id = $1",
+            &[&pro, &Day::today()],
+        )
         .await
         .unwrap();
     // With Free set to none, 调研 is Pro's.
@@ -3364,12 +3442,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
             .unwrap()
             .contains("这一篇回答一位读者的问题")
     );
-    let article = |id: &Value| {
-        sqlx::query_as::<_, (i64, String, Option<String>, Option<Uuid>, String)>(
-            "SELECT author_id, status, subject, cover, body FROM articles WHERE id = $1",
-        )
-        .bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
-        .fetch_one(&state.pool)
+    let article = async |id: &Value| {
+        state
+            .pool
+            .one::<(i64, String, Option<String>, Option<Uuid>, String)>(
+                "SELECT author_id, status, subject, cover, body FROM articles WHERE id = $1",
+                &[&Uuid::parse_str(id.as_str().unwrap()).unwrap()],
+            )
+            .await
     };
     let (author_id, status, question, cover, body) = article(&kept["id"]).await.unwrap();
     assert_eq!(
@@ -3430,16 +3510,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     assert_eq!(saved.status(), 404);
     // A question the AI couldn't look at is reviewed with its article, shown on the page with it.
     let unchecked = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO research (id, author_id, question, pro, public, day)
-         VALUES ($1, $2, '澳门赌场的问题', false, true, $3)",
-    )
-    .bind(unchecked)
-    .bind(other)
-    .bind(state.digest.today())
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO research (id, author_id, question, pro, public, day)
+             VALUES ($1, $2, '澳门赌场的问题', false, true, $3)",
+            &[&unchecked, &other, &Day::today()],
+        )
+        .await
+        .unwrap();
     // A question XABC can't write is marked, not paid for twice, and its allowance given back;
     // its reader clears it.
     let asked_before = asked_log.lock().unwrap().len();
@@ -3467,12 +3546,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
     assert_eq!(counted(free).await.unwrap(), 1);
     researched().await;
-    let (status, held): (String, Option<String>) =
-        sqlx::query_as("SELECT status, held FROM articles WHERE id = $1")
-            .bind(unchecked)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (status, held): (String, Option<String>) = state
+        .pool
+        .one(
+            "SELECT status, held FROM articles WHERE id = $1",
+            &[&unchecked],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (status.as_str(), held.as_deref()),
         ("pending", Some("涉及赌博"))
@@ -3497,9 +3578,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
     assert_eq!(publicize(&kept["id"], false, &pro_cookie).await.0, 409);
     // Each switch is a revision of its own, so a review of an earlier one publishes nothing.
-    let revision: i32 = sqlx::query_scalar("SELECT revision FROM articles WHERE id = $1")
-        .bind(Uuid::parse_str(kept["id"].as_str().unwrap()).unwrap())
-        .fetch_one(&state.pool)
+    let revision: i32 = state
+        .pool
+        .value(
+            "SELECT revision FROM articles WHERE id = $1",
+            &[&Uuid::parse_str(kept["id"].as_str().unwrap()).unwrap()],
+        )
         .await
         .unwrap();
     assert_eq!(revision, 3);
@@ -3543,9 +3627,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
     // A question cut off by a restart is written first again, ahead of Pro.
     let (_, cut) = asked("重启前的问题", true, other_cookie.clone()).await;
-    sqlx::query("UPDATE research SET started_at = now() WHERE id = $1")
-        .bind(Uuid::parse_str(cut["id"].as_str().unwrap()).unwrap())
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE research SET started_at = now() WHERE id = $1",
+            &[&Uuid::parse_str(cut["id"].as_str().unwrap()).unwrap()],
+        )
         .await
         .unwrap();
     let (_, everyone) = listed(administrator.clone()).await;
@@ -3701,9 +3788,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let (_, busy) = ask_wide("正在写的问题", administrator.clone()).await;
     let (_, after) = ask_wide("接着写的问题", administrator.clone()).await;
     let busy_id = Uuid::parse_str(busy["id"].as_str().unwrap()).unwrap();
-    sqlx::query("UPDATE research SET started_at = now() WHERE id = $1")
-        .bind(busy_id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE research SET started_at = now() WHERE id = $1",
+            &[&busy_id],
+        )
         .await
         .unwrap();
     let mark = format!("__research__{busy_id}");
@@ -3725,17 +3815,18 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // 追踪: the event both scouts name goes first, under the key its slug makes, in an article that
     // shows no drawn picture. Showing none at all, it takes for the lists the picture the finds'
     // page shares.
-    let tracker =
-        |state: AppState| async move { xabc::write(&state, xabc::Line::Tracker, Utc::now()).await };
+    let tracker = |state: AppState| async move {
+        xabc::write(&state, xabc::Line::Tracker, SystemTime::now()).await
+    };
     let drawn_before = drawings_log.lock().unwrap().len();
     let followed = tracker(state.clone()).await.unwrap().unwrap();
-    let (event, title, body, cover): (Option<String>, String, String, Option<String>) =
-        sqlx::query_as(
+    let (event, title, body, cover): (Option<String>, String, String, Option<String>) = state
+        .pool
+        .one(
             "SELECT a.subject, a.title, a.body, i.url FROM articles a
              LEFT JOIN article_images i ON i.id = a.cover WHERE a.id = $1",
+            &[&followed],
         )
-        .bind(followed)
-        .fetch_one(&state.pool)
         .await
         .unwrap();
     assert_eq!(
@@ -3754,9 +3845,9 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // Then the other one grok named, while the first waits; then neither may be written about,
     // which is no failure. The scouts hear of the events followed by their keys.
     let selloff = tracker(state.clone()).await.unwrap().unwrap();
-    let event: Option<String> = sqlx::query_scalar("SELECT subject FROM articles WHERE id = $1")
-        .bind(selloff)
-        .fetch_one(&state.pool)
+    let event: Option<String> = state
+        .pool
+        .value("SELECT subject FROM articles WHERE id = $1", &[&selloff])
         .await
         .unwrap();
     assert_eq!(event.as_deref(), Some("ai-capex-selloff-2026-10"));
@@ -3775,9 +3866,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
 
     // Saved by an administrator while the scouts search, an article waits like one just brought
     // up to date.
-    sqlx::query("UPDATE articles SET updated_at = now() - INTERVAL '7 hours' WHERE id = $1")
-        .bind(followed)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '7 hours' WHERE id = $1",
+            &[&followed],
+        )
         .await
         .unwrap();
     saving.store(true, Ordering::SeqCst);
@@ -3787,33 +3881,35 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // Hours later the first is brought up to date: its figure stays, and its cover is the
     // picture it opens with now.
     let scene = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
-         VALUES ($1, $2, 'https://media.example/files/scene.jpg', 'image/jpeg', 800, 600,
-                 now() + INTERVAL '1 day')",
-    )
-    .bind(scene)
-    .bind(followed)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
+             VALUES ($1, $2, 'https://media.example/files/scene.jpg', 'image/jpeg', 800, 600,
+                     now() + INTERVAL '1 day')",
+            &[&scene, &followed],
+        )
+        .await
+        .unwrap();
     let figure = format!("![现场](image:{scene})\n*现场（例）*");
-    sqlx::query(
-        "UPDATE articles SET updated_at = now() - INTERVAL '7 hours', body = $2 || body
-         WHERE id = $1",
-    )
-    .bind(followed)
-    .bind(format!("{figure}\n\n"))
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '7 hours', body = $2 || body
+             WHERE id = $1",
+            &[&followed, &format!("{figure}\n\n")],
+        )
+        .await
+        .unwrap();
     assert_eq!(tracker(state.clone()).await.unwrap(), Some(followed));
-    let (title, body, revision, cover): (String, String, i32, Option<Uuid>) =
-        sqlx::query_as("SELECT title, body, revision, cover FROM articles WHERE id = $1")
-            .bind(followed)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (title, body, revision, cover): (String, String, i32, Option<Uuid>) = state
+        .pool
+        .one(
+            "SELECT title, body, revision, cover FROM articles WHERE id = $1",
+            &[&followed],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), revision, cover),
         ("binance-hack-2026-10 的追踪（更新）", 2, Some(scene))
@@ -3830,15 +3926,16 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
 
     // An event whose article was taken back stays out, though both scouts name it; they hear it
     // is no longer followed.
-    sqlx::query(
-        "UPDATE articles SET updated_at = now() - INTERVAL '7 hours',
-           status = CASE WHEN id = $1 THEN 'pending' ELSE status END
-         WHERE kind = 'event'",
-    )
-    .bind(followed)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '7 hours',
+               status = CASE WHEN id = $1 THEN 'pending' ELSE status END
+             WHERE kind = 'event'",
+            &[&followed],
+        )
+        .await
+        .unwrap();
     assert_eq!(tracker(state.clone()).await.unwrap(), Some(selloff));
     assert!(searched().contains(
         "不再追踪的事件（标识｜标题）：\n- binance-hack-2026-10｜binance-hack-2026-10 的追踪（更新）\n"
@@ -3846,23 +3943,26 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
 
     // Back again, it has nothing new to take: the article stays as it was, and the event waits
     // as if brought up to date, so the other one goes next.
-    sqlx::query(
-        "UPDATE articles SET status = 'published', updated_at = now() - INTERVAL '7 hours'
-         WHERE kind = 'event'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published', updated_at = now() - INTERVAL '7 hours'
+             WHERE kind = 'event'",
+            &[],
+        )
+        .await
+        .unwrap();
     let standing = || {
         let state = state.clone();
         async move {
-            sqlx::query_as::<_, (i32, DateTime<Utc>)>(
-                "SELECT revision, updated_at FROM articles WHERE id = $1",
-            )
-            .bind(followed)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap()
+            state
+                .pool
+                .one::<(i32, SystemTime)>(
+                    "SELECT revision, updated_at FROM articles WHERE id = $1",
+                    &[&followed],
+                )
+                .await
+                .unwrap()
         }
     };
     let before = standing().await;
@@ -3883,18 +3983,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         .find("ai-capex-selloff-2026-10 的追踪（更新）")
         .unwrap();
     assert!(latest < events.find("binance-hack-2026-10 的追踪（更新）").unwrap());
-    let updated: DateTime<Utc> =
-        sqlx::query_scalar("SELECT updated_at FROM articles WHERE id = $1")
-            .bind(selloff)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let updated: SystemTime = state
+        .pool
+        .value("SELECT updated_at FROM articles WHERE id = $1", &[&selloff])
+        .await
+        .unwrap();
     assert!(events.contains(&format!(
         "<time datetime=\"{}\">{}</time>",
-        updated.to_rfc3339(),
-        updated
-            .with_timezone(&state.config.timezone)
-            .format("%Y-%m-%d %H:%M")
+        clock::format_rfc3339(updated),
+        clock::format_beijing(updated, "%Y-%m-%d %H:%M")
     )));
     assert!(
         page(format!("{base}/tracker?q=selloff"))
@@ -3914,10 +4011,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // 精选 opens with the two newest 分享, XABC's among them, and the two newest 调研, and closes
     // with the two articles that head 追踪's list, then the two that head 时代's: however well
     // read, they show there and not among the hottest, where an older 调研 read more ranks.
-    sqlx::query("UPDATE articles SET views = 80 WHERE id = $1 OR id = $2")
-        .bind(selloff)
-        .bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap())
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET views = 80 WHERE id = $1 OR id = $2",
+            &[
+                &selloff,
+                &Uuid::parse_str(first["id"].as_str().unwrap()).unwrap(),
+            ],
+        )
         .await
         .unwrap();
     let worth: Value =
@@ -3977,13 +4079,14 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let standing_of = |id: Uuid| {
         let state = state.clone();
         async move {
-            sqlx::query_as::<_, (i32, DateTime<Utc>, String)>(
-                "SELECT revision, updated_at, status FROM articles WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap()
+            state
+                .pool
+                .one::<(i32, SystemTime, String)>(
+                    "SELECT revision, updated_at, status FROM articles WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
         }
     };
     assert_eq!(name_event(" ").await.unwrap().status(), 400);
@@ -4028,8 +4131,9 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let events = || {
         let state = state.clone();
         async move {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM articles WHERE kind = 'event'")
-                .fetch_one(&state.pool)
+            state
+                .pool
+                .value::<i64>("SELECT count(*) FROM articles WHERE kind = 'event'", &[])
                 .await
                 .unwrap()
         }
@@ -4038,20 +4142,25 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     next_event().await;
     assert_eq!(events().await, before);
     next_event().await;
-    let (title, status): (String, String) = sqlx::query_as(
-        "SELECT title, status FROM articles WHERE kind = 'event' AND subject = 'chip-export-probe-2026-11'",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let (title, status): (String, String) = state
+        .pool
+        .one(
+            "SELECT title, status FROM articles WHERE kind = 'event' AND subject = 'chip-export-probe-2026-11'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), status.as_str()),
         ("chip-export-probe-2026-11 的追踪", "published")
     );
     // An event whose article an administrator took back stays as it is, though named.
-    sqlx::query("UPDATE articles SET status = 'pending' WHERE id = $1")
-        .bind(followed)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'pending' WHERE id = $1",
+            &[&followed],
+        )
         .await
         .unwrap();
     let before = standing_of(followed).await;
@@ -4060,14 +4169,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     assert!(searched().ends_with("点名：binance-hack-2026-10"));
     // Followed again but last brought up to date months ago, it is named in other words and
     // lands in its article all the same: the scouts hear of every event ever followed.
-    sqlx::query(
-        "UPDATE articles SET status = 'published', updated_at = now() - INTERVAL '40 days'
-         WHERE id = $1",
-    )
-    .bind(followed)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published', updated_at = now() - INTERVAL '40 days'
+             WHERE id = $1",
+            &[&followed],
+        )
+        .await
+        .unwrap();
     let (revision, ..) = standing_of(followed).await;
     let before = events().await;
     name_event("币安被盗").await.unwrap();
@@ -4085,7 +4195,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         pictures: Vec::new(),
         cover: None,
     };
-    let shared = Utc::now();
+    let shared = SystemTime::now();
     xabc::publish(&state, author, shared, None, &finished("丙"))
         .await
         .unwrap();
@@ -4098,11 +4208,11 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         .await
         .unwrap();
     // 分享 times itself by its own articles alone.
-    let shared: DateTime<Utc> =
-        sqlx::query_scalar("SELECT published_at FROM articles WHERE title = '丙'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let shared: SystemTime = state
+        .pool
+        .value("SELECT published_at FROM articles WHERE title = '丙'", &[])
+        .await
+        .unwrap();
     assert_eq!(
         xabc::last(&state, xabc::Line::Share).await.unwrap(),
         Some(shared)
@@ -4112,37 +4222,42 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // photograph, which 数码 keeps, goes into the review where the writer places it, read but not
     // copied, and stands for it on the lists.
     let product = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls, guide, images)
-         VALUES ($1, 'digital', 'iphone-duo', 'iPhone Duo', 'iPhone Duo', 'Apple', 'phone', 'apple:iphoneduo', '[]',
-                 '{\"intro\": \"首款可折叠 iPhone。\", \"facts\": [{\"label\": \"芯片\", \"text\": \"A20 Pro\"}]}',
-                 jsonb_build_array(jsonb_build_object(
-                     'url', 'https://media.example/files/scene.jpg', 'source_url', 'https://media.example/news/duo',
-                     'caption', 'iPhone Duo', 'caption_en', 'iPhone Duo', 'credit', 'Apple',
-                     'expires_at', now() + INTERVAL '30 days')))",
-    )
-    .bind(product)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls, guide, images)
+             VALUES ($1, 'digital', 'iphone-duo', 'iPhone Duo', 'iPhone Duo', 'Apple', 'phone', 'apple:iphoneduo', '[]',
+                     '{\"intro\": \"首款可折叠 iPhone。\", \"facts\": [{\"label\": \"芯片\", \"text\": \"A20 Pro\"}]}',
+                     jsonb_build_array(jsonb_build_object(
+                         'url', 'https://media.example/files/scene.jpg', 'source_url', 'https://media.example/news/duo',
+                         'caption', 'iPhone Duo', 'caption_en', 'iPhone Duo', 'credit', 'Apple',
+                         'expires_at', now() + INTERVAL '30 days')))",
+            &[&product],
+        )
+        .await
+        .unwrap();
     let gadget = |role: &'static str| {
         let state = state.clone();
         async move {
             let item = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
-                 VALUES ($1, 'digital', CURRENT_DATE, sha256(convert_to($1::text, 'UTF8')), '一位用户的实拍', '折痕几乎看不见', $2)",
-            )
-            .bind(item)
-            .bind(format!("https://x.com/owner/status/{}", item.as_u128() % 1_000_000_000))
-            .execute(&state.pool)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)")
-                .bind(item)
-                .bind(product)
-                .bind(role)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
+                     VALUES ($1::uuid, 'digital', CURRENT_DATE, sha256(convert_to($1::text, 'UTF8')), '一位用户的实拍', '折痕几乎看不见', $2)",
+                    &[
+                        &item,
+                        &format!("https://x.com/owner/status/{}", item.as_u128() % 1_000_000_000),
+                    ],
+                )
+                .await
+                .unwrap();
+            state
+                .pool
+                .run(
+                    "INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)",
+                    &[&item, &product, &role],
+                )
                 .await
                 .unwrap();
         }
@@ -4151,76 +4266,87 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // AI 硬件 files the same product too, without a guide, and collected the same post: one
     // owner's post, counted once, is not enough yet.
     let twin = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls)
-         VALUES ($1, 'ai-hardware', 'iphone-duo', 'iPhone Duo', 'iPhone Duo', 'Apple', 'computer', 'apple:iphoneduo', '[]')",
-    )
-    .bind(twin)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO catalog_entries (id, topic_id, slug, name, name_en, creator, kind, key, source_urls)
+             VALUES ($1, 'ai-hardware', 'iphone-duo', 'iPhone Duo', 'iPhone Duo', 'Apple', 'computer', 'apple:iphoneduo', '[]')",
+            &[&twin],
+        )
+        .await
+        .unwrap();
     let copied = |role: &'static str, fingerprint: Option<Vec<u8>>| {
         let state = state.clone();
         async move {
             let item = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
-                 VALUES ($1, 'ai-hardware', CURRENT_DATE, COALESCE($2, sha256(convert_to($1::text, 'UTF8'))),
-                         '另一栏收的内容', '同一款手机', 'https://reviews.example/' || $1::text)",
-            )
-            .bind(item)
-            .bind(fingerprint)
-            .execute(&state.pool)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)")
-                .bind(item)
-                .bind(twin)
-                .bind(role)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
+                     VALUES ($1::uuid, 'ai-hardware', CURRENT_DATE, COALESCE($2, sha256(convert_to($1::text, 'UTF8'))),
+                             '另一栏收的内容', '同一款手机', 'https://reviews.example/' || $1::text)",
+                    &[&item, &fingerprint],
+                )
+                .await
+                .unwrap();
+            state
+                .pool
+                .run(
+                    "INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1, $2, $3)",
+                    &[&item, &twin, &role],
+                )
                 .await
                 .unwrap();
         }
     };
-    let post: Vec<u8> =
-        sqlx::query_scalar("SELECT fingerprint FROM items WHERE topic_id = 'digital'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let post: Vec<u8> = state
+        .pool
+        .value(
+            "SELECT fingerprint FROM items WHERE topic_id = 'digital'",
+            &[],
+        )
+        .await
+        .unwrap();
     copied("share", Some(post)).await;
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Review, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Review, SystemTime::now()).await,
         Ok(None)
     ));
     // A review AI 硬件 collected makes two. Only AI 硬件's stories are recent now, and the guide
     // is still found in 数码's entry.
-    sqlx::query(
-        "UPDATE items SET first_seen_at = now() - INTERVAL '20 days' WHERE topic_id = 'digital'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE items SET first_seen_at = now() - INTERVAL '20 days' WHERE topic_id = 'digital'",
+            &[],
+        )
+        .await
+        .unwrap();
     copied("review", None).await;
-    let reviewed = xabc::write(&state, xabc::Line::Review, Utc::now())
+    let reviewed = xabc::write(&state, xabc::Line::Review, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
-    let (key, title, body, cover): (Option<String>, String, String, Option<Uuid>) =
-        sqlx::query_as("SELECT subject, title, body, cover FROM articles WHERE id = $1")
-            .bind(reviewed)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (key, title, body, cover): (Option<String>, String, String, Option<Uuid>) = state
+        .pool
+        .one(
+            "SELECT subject, title, body, cover FROM articles WHERE id = $1",
+            &[&reviewed],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (key.as_deref(), title.as_str()),
         (Some("apple:iphoneduo"), "iPhone Duo 综合评测")
     );
-    let official: (Uuid, String, i32) =
-        sqlx::query_as("SELECT id, url, width FROM article_images WHERE article_id = $1")
-            .bind(reviewed)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let official: (Uuid, String, i32) = state
+        .pool
+        .one(
+            "SELECT id, url, width FROM article_images WHERE article_id = $1",
+            &[&reviewed],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (official.1.as_str(), official.2, cover),
         (
@@ -4240,42 +4366,49 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     assert_eq!(material.matches("【用户分享】").count(), 1);
     // Reviewed once, it waits for more news.
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Review, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Review, SystemTime::now()).await,
         Ok(None)
     ));
     // Days later, four new reviews and posts are not enough and the fifth brings it up to date,
     // its photograph kept; what came before the last update doesn't count.
-    sqlx::query(
-        "UPDATE items SET first_seen_at = now() - INTERVAL '5 days' WHERE topic_id IN ('digital', 'ai-hardware')",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1")
-        .bind(reviewed)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET first_seen_at = now() - INTERVAL '5 days' WHERE topic_id IN ('digital', 'ai-hardware')",
+            &[],
+        )
+        .await
+        .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE articles SET updated_at = now() - INTERVAL '4 days' WHERE id = $1",
+            &[&reviewed],
+        )
         .await
         .unwrap();
     for role in ["review", "share", "review", "share"] {
         gadget(role).await;
     }
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Review, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Review, SystemTime::now()).await,
         Ok(None)
     ));
     gadget("review").await;
     assert_eq!(
-        xabc::write(&state, xabc::Line::Review, Utc::now())
+        xabc::write(&state, xabc::Line::Review, SystemTime::now())
             .await
             .unwrap(),
         Some(reviewed)
     );
-    let (title, body, revision): (String, String, i32) =
-        sqlx::query_as("SELECT title, body, revision FROM articles WHERE id = $1")
-            .bind(reviewed)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (title, body, revision): (String, String, i32) = state
+        .pool
+        .one(
+            "SELECT title, body, revision FROM articles WHERE id = $1",
+            &[&reviewed],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), revision),
         ("iPhone Duo 综合评测（更新）", 2)
@@ -4305,19 +4438,20 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let talked = xabc::write(
         &state,
         xabc::Line::Trending,
-        shared - chrono::Duration::seconds(1),
+        shared - std::time::Duration::from_secs(1),
     )
     .await
     .unwrap()
     .unwrap();
-    let (title, name): (String, String) = sqlx::query_as(
-        "SELECT a.title, w.name FROM articles a JOIN authors w ON w.user_id = a.author_id
-         WHERE a.id = $1 AND a.status = 'published'",
-    )
-    .bind(talked)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let (title, name): (String, String) = state
+        .pool
+        .one(
+            "SELECT a.title, w.name FROM articles a JOIN authors w ON w.user_id = a.author_id
+             WHERE a.id = $1 AND a.status = 'published'",
+            &[&talked],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (title.as_str(), name.as_str()),
         ("大家都在聊的一件事", "XAI")
@@ -4357,7 +4491,7 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // XABC hears what XAI shared, too.
     let asked_before = asked_log.lock().unwrap().len();
     assert!(matches!(
-        xabc::write(&state, xabc::Line::Share, Utc::now()).await,
+        xabc::write(&state, xabc::Line::Share, SystemTime::now()).await,
         Err(AppError::Internal(message)) if message.contains("最近写过")
     ));
     let searches = asked_log.lock().unwrap()[asked_before..].to_vec();
@@ -4380,31 +4514,36 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
                 .json(&json!({ "question": request, "public": true, "article": article })),
         )
     };
-    let shown = |id: Uuid| {
-        sqlx::query_as::<_, (String, String, i32, Option<Uuid>)>(
-            "SELECT title, body, revision, cover FROM articles WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&state.pool)
+    let shown = async |id: Uuid| {
+        state
+            .pool
+            .one::<(String, String, i32, Option<Uuid>)>(
+                "SELECT title, body, revision, cover FROM articles WHERE id = $1",
+                &[&id],
+            )
+            .await
     };
     // A 解说, and a 分享 of XABC's with a cover of its own, drawn for it.
-    let film: Uuid = sqlx::query_scalar(
-        "SELECT id FROM articles WHERE kind = 'film' AND status = 'published'
-         ORDER BY published_at, id LIMIT 1",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
-    let share: Uuid = sqlx::query_scalar(
-        "SELECT a.id FROM articles a JOIN users u ON u.id = a.author_id
-         WHERE a.kind = 'share' AND a.status = 'published' AND u.email = $1
-           AND position(a.cover::text IN a.body) = 0
-         ORDER BY a.published_at, a.id LIMIT 1",
-    )
-    .bind(xabc::EMAIL)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let film: Uuid = state
+        .pool
+        .value(
+            "SELECT id FROM articles WHERE kind = 'film' AND status = 'published'
+             ORDER BY published_at, id LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let share: Uuid = state
+        .pool
+        .value(
+            "SELECT a.id FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE a.kind = 'share' AND a.status = 'published' AND u.email = $1
+               AND position(a.cover::text IN a.body) = 0
+             ORDER BY a.published_at, a.id LIMIT 1",
+            &[&xabc::EMAIL],
+        )
+        .await
+        .unwrap();
     let (_, reviewed) = answer(
         http.get(format!("{base}/api/admin/articles"))
             .header("cookie", administrator.clone()),
@@ -4461,8 +4600,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     );
     let material = writing(&requests);
     assert!(material.contains("新的线索：\n1.【"), "{material}");
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM research WHERE article IS NOT NULL")
-        .fetch_one(&state.pool)
+    let left: i64 = state
+        .pool
+        .value(
+            "SELECT count(*) FROM research WHERE article IS NOT NULL",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(left, 0);
@@ -4496,16 +4639,22 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     let (_, _, revised, kept) = shown(share).await.unwrap();
     assert_eq!((revised, kept), (revision + 1, cover));
     let (_, again) = update(share, "再补一点", administrator.clone()).await;
-    sqlx::query("UPDATE articles SET status = 'pending' WHERE id = $1")
-        .bind(share)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'pending' WHERE id = $1",
+            &[&share],
+        )
         .await
         .unwrap();
     researched().await;
     assert_eq!(shown(share).await.unwrap().2, revised);
-    let failed: bool = sqlx::query_scalar("SELECT failed FROM research WHERE id = $1::uuid")
-        .bind(again["id"].as_str().unwrap())
-        .fetch_one(&state.pool)
+    let failed: bool = state
+        .pool
+        .value(
+            "SELECT failed FROM research WHERE id = $1::text::uuid",
+            &[&again["id"].as_str().unwrap()],
+        )
         .await
         .unwrap();
     assert!(failed);
@@ -4521,9 +4670,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         .send()
     };
     assert_eq!(taken(again).await.unwrap().status(), 204);
-    sqlx::query("UPDATE articles SET status = 'published' WHERE id = $1")
-        .bind(share)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published' WHERE id = $1",
+            &[&share],
+        )
         .await
         .unwrap();
     let (_, held) = update(share, "等一等再写", administrator.clone()).await;
@@ -4557,10 +4709,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         picture[..36].parse().unwrap()
     };
     let old = first(&body);
-    sqlx::query("UPDATE articles SET cover = $2 WHERE id = $1")
-        .bind(research)
-        .bind(old)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET cover = $2 WHERE id = $1",
+            &[&research, &old],
+        )
         .await
         .unwrap();
     assert_eq!(update(research, "换图", administrator.clone()).await.0, 200);
@@ -4571,16 +4725,15 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
     // What a person wrote, without a picture, is brought up to date the same way, and takes the
     // first picture it gains for a cover.
     let own = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO articles (id, author_id, title, body, status, published_at)
-         VALUES ($1, $2, '站长自己写的', $3, 'published', now())",
-    )
-    .bind(own)
-    .bind(administrator_id)
-    .bind("自己写的正文，".repeat(80))
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO articles (id, author_id, title, body, status, published_at)
+             VALUES ($1, $2, '站长自己写的', $3, 'published', now())",
+            &[&own, &administrator_id, &"自己写的正文，".repeat(80)],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         update(own, "补上最近的事", administrator.clone()).await.0,
         200
@@ -4655,6 +4808,7 @@ async fn postgres_handbook_writes_checks_and_serves() {
     use std::sync::Mutex;
     let database_url =
         std::env::var("NEWS_HANDBOOK_TEST_DATABASE_URL").expect("disposable database URL");
+    crate::db::assert_disposable(&database_url, "news_handbook_test");
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     // Whether the writer, bringing a chapter up to date, finds anything to change.
     let changes = Arc::new(AtomicBool::new(true));
@@ -4662,7 +4816,7 @@ async fn postgres_handbook_writes_checks_and_serves() {
     let blank = Arc::new(AtomicBool::new(true));
     // Whether an administrator saves the Hooks chapter while the writer checks it.
     let saving = Arc::new(AtomicBool::new(false));
-    let admin = sqlx::PgPool::connect_lazy(&database_url).unwrap();
+    let admin = crate::db::connect(&database_url, 1).await.unwrap();
     let reply = |text: Value| {
         json!({
             "id": "resp_handbook", "status": "completed",
@@ -4703,12 +4857,13 @@ async fn postgres_handbook_writes_checks_and_serves() {
                     let checking = input.contains("都找不到");
                     let odd = hooks && !revising && !checking;
                     if hooks && revising && saving.load(Ordering::SeqCst) {
-                        sqlx::query(
-                            "UPDATE articles SET revision = revision + 1 WHERE kind = 'chapter' AND subject = 'hooks'",
-                        )
-                        .execute(&admin)
-                        .await
-                        .unwrap();
+                        admin
+                            .run(
+                                "UPDATE articles SET revision = revision + 1 WHERE kind = 'chapter' AND subject = 'hooks'",
+                                &[],
+                            )
+                            .await
+                            .unwrap();
                     }
                     let body = if (revising && !changes.load(Ordering::SeqCst))
                         || (checking && blank.load(Ordering::SeqCst))
@@ -4746,26 +4901,23 @@ async fn postgres_handbook_writes_checks_and_serves() {
     // The official pages are read through the same local server.
     state.origin_http = client.clone();
     state.http = client;
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&state.pool)
+    state
+        .pool
+        .run("TRUNCATE articles, article_images CASCADE", &[])
         .await
         .unwrap();
-    assert!(database.starts_with("news_handbook_test"));
-    sqlx::query("TRUNCATE articles, article_images CASCADE")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "INSERT INTO topics (id, name, name_en, brief) VALUES ($1, 'Codex & Claude', 'Codex & Claude', 'Claude Code 与 Codex')
+             ON CONFLICT (id) DO UPDATE SET enabled = true, visible = true",
+            &[&TOPIC],
+        )
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO topics (id, name, name_en, brief) VALUES ($1, 'Codex & Claude', 'Codex & Claude', 'Claude Code 与 Codex')
-         ON CONFLICT (id) DO UPDATE SET enabled = true, visible = true",
-    )
-    .bind(TOPIC)
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query("DELETE FROM items WHERE topic_id = $1")
-        .bind(TOPIC)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("DELETE FROM items WHERE topic_id = $1", &[&TOPIC])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -4777,11 +4929,12 @@ async fn postgres_handbook_writes_checks_and_serves() {
     // A round writes the chapters in order until the writer, told to check the Hooks chapter's
     // option the official pages lack, comes back empty: that draft doesn't go out.
     assert!(matches!(
-        xabc::write(&state, line, Utc::now()).await,
+        xabc::write(&state, line, SystemTime::now()).await,
         Err(AppError::Internal(message)) if message.contains("核对后的正文是空的")
     ));
-    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM articles WHERE kind = 'chapter'")
-        .fetch_one(&state.pool)
+    let before: i64 = state
+        .pool
+        .value("SELECT count(*) FROM articles WHERE kind = 'chapter'", &[])
         .await
         .unwrap();
     assert_eq!(
@@ -4794,31 +4947,34 @@ async fn postgres_handbook_writes_checks_and_serves() {
     // The next round writes the rest under their own titles, without pictures, each checked
     // against all its official pages; the Hooks chapter is written again without the option.
     blank.store(false, Ordering::SeqCst);
-    let last = xabc::write(&state, line, Utc::now())
+    let last = xabc::write(&state, line, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
-    #[derive(sqlx::FromRow)]
-    struct Chapter {
-        id: Uuid,
-        chapter: String,
-        title: String,
-        body: String,
-        status: String,
-        revision: i32,
-        author_id: i64,
-        sources: Value,
-        checked_at: DateTime<Utc>,
+    crate::db::row! {
+        struct Chapter {
+            id: Uuid,
+            chapter: String,
+            title: String,
+            body: String,
+            status: String,
+            revision: i32,
+            author_id: i64,
+            sources: Value,
+            checked_at: SystemTime,
+        }
     }
     let chapters = || async {
-        sqlx::query_as::<_, Chapter>(
-            "SELECT id, subject AS chapter, title, body, status, revision, author_id, sources,
-                    checked_at
-             FROM articles WHERE kind = 'chapter'",
-        )
-        .fetch_all(&state.pool)
-        .await
-        .unwrap()
+        state
+            .pool
+            .all::<Chapter>(
+                "SELECT id, subject AS chapter, title, body, status, revision, author_id, sources,
+                        checked_at
+                 FROM articles WHERE kind = 'chapter'",
+                &[],
+            )
+            .await
+            .unwrap()
     };
     let written = chapters().await;
     assert_eq!(written.len(), CHAPTERS.len());
@@ -4879,8 +5035,9 @@ async fn postgres_handbook_writes_checks_and_serves() {
             .iter()
             .all(|input| input.contains("官方文档原文（以此为准）"))
     );
-    let pictures: i64 = sqlx::query_scalar("SELECT count(*) FROM article_images")
-        .fetch_one(&state.pool)
+    let pictures: i64 = state
+        .pool
+        .value("SELECT count(*) FROM article_images", &[])
         .await
         .unwrap();
     assert_eq!(pictures, 0);
@@ -4888,12 +5045,18 @@ async fn postgres_handbook_writes_checks_and_serves() {
     assert_eq!(xabc::last(&state, line).await.unwrap(), checked);
 
     // Nothing changed: the next round leaves every chapter as it is.
-    assert_eq!(xabc::write(&state, line, Utc::now()).await.unwrap(), None);
+    assert_eq!(
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
+        None
+    );
     assert!(chapters().await.iter().all(|article| article.revision == 1));
     // Nor when a page is gone and its site answers with HTML called Markdown: it isn't read, and
     // the fingerprint noted stays.
     HOOKS_EDITION.store(9, Ordering::SeqCst);
-    assert_eq!(xabc::write(&state, line, Utc::now()).await.unwrap(), None);
+    assert_eq!(
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
+        None
+    );
     let standing = chapters().await;
     assert!(standing.iter().all(|article| article.revision == 1));
     assert_eq!(
@@ -4907,12 +5070,16 @@ async fn postgres_handbook_writes_checks_and_serves() {
     HOOKS_EDITION.store(0, Ordering::SeqCst);
     // A chapter the book gains, as DeepSeek's was, is written in the next round, and the others
     // stay as they were.
-    sqlx::query("DELETE FROM articles WHERE kind = 'chapter' AND subject = 'deepseek'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "DELETE FROM articles WHERE kind = 'chapter' AND subject = 'deepseek'",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(xabc::last(&state, line).await.unwrap(), None);
-    let gained = xabc::write(&state, line, Utc::now())
+    let gained = xabc::write(&state, line, SystemTime::now())
         .await
         .unwrap()
         .unwrap();
@@ -4947,7 +5114,7 @@ async fn postgres_handbook_writes_checks_and_serves() {
     HOOKS_EDITION.store(1, Ordering::SeqCst);
     let before = asked.lock().unwrap().len();
     assert_eq!(
-        xabc::write(&state, line, Utc::now()).await.unwrap(),
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
         Some(hooks.id)
     );
     let revised = chapters()
@@ -4970,7 +5137,10 @@ async fn postgres_handbook_writes_checks_and_serves() {
     HOOKS_EDITION.store(2, Ordering::SeqCst);
     changes.store(false, Ordering::SeqCst);
     saving.store(true, Ordering::SeqCst);
-    assert_eq!(xabc::write(&state, line, Utc::now()).await.unwrap(), None);
+    assert_eq!(
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
+        None
+    );
     saving.store(false, Ordering::SeqCst);
     let saved = chapters()
         .await
@@ -4981,7 +5151,10 @@ async fn postgres_handbook_writes_checks_and_serves() {
         (saved.revision, saved.checked_at, &saved.sources),
         (3, revised.checked_at, &revised.sources)
     );
-    assert_eq!(xabc::write(&state, line, Utc::now()).await.unwrap(), None);
+    assert_eq!(
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
+        None
+    );
     let kept = chapters()
         .await
         .into_iter()
@@ -4998,29 +5171,35 @@ async fn postgres_handbook_writes_checks_and_serves() {
         .iter()
         .find(|article| article.chapter == "mcp")
         .unwrap();
-    sqlx::query("UPDATE articles SET checked_at = now() - INTERVAL '2 days' WHERE id = $1")
-        .bind(mcp.id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE articles SET checked_at = now() - INTERVAL '2 days' WHERE id = $1",
+            &[&mcp.id],
+        )
         .await
         .unwrap();
     for n in 1..=3 {
         let url = format!("https://x.com/dev/status/{n}");
-        sqlx::query(
-            "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
-             VALUES ($1, $2, CURRENT_DATE, $3, $4, '配置写法', $5)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(TOPIC)
-        .bind(Sha256::digest(url.as_bytes()).to_vec())
-        .bind(format!("Claude Code 的 MCP 服务器配置 {n}"))
-        .bind(&url)
-        .execute(&state.pool)
-        .await
-        .unwrap();
+        state
+            .pool
+            .run(
+                "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
+                 VALUES ($1, $2, CURRENT_DATE, $3, $4, '配置写法', $5)",
+                &[
+                    &Uuid::new_v4(),
+                    &TOPIC,
+                    &Sha256::digest(url.as_bytes()).to_vec(),
+                    &format!("Claude Code 的 MCP 服务器配置 {n}"),
+                    &url,
+                ],
+            )
+            .await
+            .unwrap();
     }
     let before = asked.lock().unwrap().len();
     assert_eq!(
-        xabc::write(&state, line, Utc::now()).await.unwrap(),
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
         Some(mcp.id)
     );
     let input = asked.lock().unwrap()[before]["input"][0]["content"]
@@ -5099,9 +5278,9 @@ async fn postgres_handbook_writes_checks_and_serves() {
     assert!(!worth.contains(&hooks.id.to_string()));
 
     // Hidden, the handbook has no page, chapter, Markdown or place in the sitemap for readers.
-    sqlx::query("UPDATE topics SET visible = false WHERE id = $1")
-        .bind(TOPIC)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET visible = false WHERE id = $1", &[&TOPIC])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -5121,13 +5300,16 @@ async fn postgres_handbook_writes_checks_and_serves() {
     );
 
     // While the topic collects nothing, the handbook waits, whatever changed.
-    sqlx::query("UPDATE topics SET enabled = false WHERE id = $1")
-        .bind(TOPIC)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled = false WHERE id = $1", &[&TOPIC])
         .await
         .unwrap();
     HOOKS_EDITION.store(3, Ordering::SeqCst);
-    assert_eq!(xabc::write(&state, line, Utc::now()).await.unwrap(), None);
+    assert_eq!(
+        xabc::write(&state, line, SystemTime::now()).await.unwrap(),
+        None
+    );
     HOOKS_EDITION.store(0, Ordering::SeqCst);
     // Readers still find nothing, while an administrator reads a chapter and copies its Markdown.
     state.digest.reload_topics(&state).await.unwrap();

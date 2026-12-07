@@ -12,6 +12,8 @@ mod source;
 mod tests;
 
 use crate::{
+    clock,
+    db::{Db, row},
     error::{AppError, Result},
     fetch::{NewsImage, NewsWindow, Usage},
     media,
@@ -35,6 +37,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 /// A navigation entry over its topics, each with its own catalogue pages.
@@ -319,13 +322,12 @@ pub(crate) async fn attach(
     run: Uuid,
     payload: &Value,
 ) -> Result<()> {
-    let published: HashMap<String, (Uuid, Option<Value>)> =
-        sqlx::query_as::<_, (Uuid, String, Option<Value>)>(
+    let published: HashMap<String, (Uuid, Option<Value>)> = state
+        .pool
+        .all::<(Uuid, String, Option<Value>)>(
             "SELECT id, url, image FROM items WHERE first_run_id = $1 AND topic_id = $2",
+            &[&run, &topic.id],
         )
-        .bind(run)
-        .bind(&topic.id)
-        .fetch_all(&state.pool)
         .await?
         .into_iter()
         .filter_map(|(id, url, image)| Some((canonical(&url)?, (id, image))))
@@ -349,11 +351,13 @@ pub(crate) async fn attach(
             seen.insert(url).then_some((story, work, role))
         })
         .collect();
-    let entries: Vec<(String, String, String, String)> =
-        sqlx::query_as("SELECT key, kind, name, name_en FROM catalog_entries WHERE topic_id = $1")
-            .bind(&topic.id)
-            .fetch_all(&state.pool)
-            .await?;
+    let entries: Vec<(String, String, String, String)> = state
+        .pool
+        .all(
+            "SELECT key, kind, name, name_en FROM catalog_entries WHERE topic_id = $1",
+            &[&topic.id],
+        )
+        .await?;
     let mut keys = HashSet::new();
     let mut named = HashMap::new();
     for (key, kind, name, name_en) in entries {
@@ -365,7 +369,8 @@ pub(crate) async fn attach(
     // Stories that name an entry by its key go first and lend it their names, so the run's other
     // stories of it find it by them, in any order.
     stories.sort_by_key(|(.., work, _)| !keys.contains(&work.key(section)));
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
     let mut linked = 0;
     for (story, proposal, role) in stories {
         let id = Uuid::new_v4();
@@ -391,20 +396,19 @@ pub(crate) async fn attach(
             .and_then(|(_, image)| image.clone())
             .filter(|_| section == Section::Culture && role != "share");
         // A page the entry lists already keeps its address, in whatever form the story cites it.
-        let listed = sqlx::query_scalar::<_, sqlx::types::Json<Vec<String>>>(
-            "SELECT source_urls FROM catalog_entries WHERE topic_id = $1 AND key = $2 FOR UPDATE",
-        )
-        .bind(&topic.id)
-        .bind(&key)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map_or_else(Vec::new, |urls| urls.0);
+        let listed = tx
+            .optional_value::<Json<Vec<String>>>(
+                "SELECT source_urls FROM catalog_entries WHERE topic_id = $1 AND key = $2 FOR UPDATE",
+                &[&topic.id, &key],
+            )
+            .await?
+            .map_or_else(Vec::new, |urls| urls.0);
         let sources: Vec<_> = proposal
             .source_urls
             .iter()
             .filter(|url| !listed.iter().any(|page| same_page(page, url)))
             .collect();
-        let entry: Uuid = sqlx::query_scalar("INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls, image)
+        let entry: Uuid = tx.value("INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls, image)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
             ON CONFLICT (topic_id, key) DO UPDATE SET image = COALESCE(catalog_entries.image, EXCLUDED.image),
                 attempts = CASE WHEN catalog_entries.source_urls @> EXCLUDED.source_urls
@@ -412,43 +416,41 @@ pub(crate) async fn attach(
                 source_urls = (SELECT COALESCE(jsonb_agg(url ORDER BY first), '[]') FROM (
                     SELECT url, MIN(n) AS first FROM jsonb_array_elements_text(catalog_entries.source_urls || EXCLUDED.source_urls)
                         WITH ORDINALITY AS sources(url, n) GROUP BY url ORDER BY first LIMIT 4) merged)
-            RETURNING id")
-            .bind(id).bind(&topic.id).bind(&key).bind(slug(&proposal.name_en, id))
-            .bind(&proposal.name).bind(&proposal.name_en).bind(&proposal.creator).bind(&proposal.kind)
-            .bind(json!(sources)).bind(cover).fetch_one(&mut *tx).await?;
+            RETURNING id",
+            &[&id, &topic.id, &key, &slug(&proposal.name_en, id), &proposal.name, &proposal.name_en,
+                &proposal.creator, &proposal.kind, &json!(sources), &cover]).await?;
         keys.insert(key);
         let Some((item, _)) = story else {
             continue;
         };
-        linked += sqlx::query(
-            "INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
-        )
-        .bind(item)
-        .bind(entry)
-        .bind(role)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        linked += tx
+            .run(
+                "INSERT INTO catalog_items (item_id, entry_id, role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                &[&item, &entry, &role],
+            )
+            .await?;
         // A product still without official pages is looked for again when a new story names it,
         // at most once a day.
         if section == Section::Gadgets {
-            sqlx::query(
+            tx.run(
                 "UPDATE catalog_entries SET checked_at = NULL WHERE id = $1
                  AND jsonb_array_length(source_urls) = 0 AND checked_at < NOW() - INTERVAL '1 day'",
+                &[&entry],
             )
-            .bind(entry)
-            .execute(&mut *tx)
             .await?;
         }
     }
     // The run published its stories before linking them; their cards now name a role and a page.
     if linked > 0 {
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-            .bind(&topic.id)
-            .execute(&mut *tx)
-            .await?;
+        tx.run(
+            "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+            &[&topic.id],
+        )
+        .await?;
     }
     tx.commit().await?;
+    // The connection goes back before the cache waits, as it did when sqlx committed.
+    drop(client);
     if linked > 0 {
         state.digest.forget_topic(&topic.id).await;
     }
@@ -460,15 +462,14 @@ pub(crate) async fn attach(
 /// product without official sources), and one of the 24 most covered others, those with a
 /// guide first.
 pub(crate) async fn focus(state: &AppState, topic: &Topic, window: NewsWindow) -> Result<String> {
-    let turn = window
-        .end
-        .timestamp()
-        .div_euclid(i64::from(topic.interval_minutes) * 60);
+    let turn = clock::unix_seconds(window.end).div_euclid(i64::from(topic.interval_minutes) * 60);
     let focus = gadgets::rotation(&topic.id, turn)
         .map(|kind| format!("\n本轮也留意：{kind}"))
         .unwrap_or_default();
-    let entries = sqlx::query_as::<_, (String, String, String)>(
-        "WITH counted AS (
+    let entries = state
+        .pool
+        .all::<(String, String, String)>(
+            "WITH counted AS (
              SELECT e.id, e.name, e.name_en, e.creator, e.guide IS NOT NULL AS guided,
                     (SELECT COUNT(*) FROM catalog_items c JOIN items i ON i.id = c.item_id
                      WHERE c.entry_id = e.id AND NOT i.hidden) AS items
@@ -483,10 +484,9 @@ pub(crate) async fn focus(state: &AppState, topic: &Topic, window: NewsWindow) -
              UNION ALL
              SELECT 2, name, name_en, creator FROM fewest) chosen
          ORDER BY turn",
-    )
-    .bind(&topic.id)
-    .fetch_all(&state.pool)
-    .await?;
+            &[&topic.id],
+        )
+        .await?;
     if entries.is_empty() {
         return Ok(focus);
     }
@@ -511,15 +511,14 @@ pub(crate) async fn focus(state: &AppState, topic: &Topic, window: NewsWindow) -
 /// entry, which a run may be attaching to, waits for the next pass.
 pub(crate) async fn prune(state: &AppState) -> Result<u64> {
     crate::runner::delete_in_batches("catalog_entries", || {
-        sqlx::query(
+        state.pool.run(
             "WITH orphaned AS (
                  SELECT id FROM catalog_entries e
                  WHERE NOT EXISTS (SELECT 1 FROM catalog_items c WHERE c.entry_id = e.id)
                  LIMIT $1 FOR UPDATE SKIP LOCKED)
              DELETE FROM catalog_entries USING orphaned WHERE catalog_entries.id = orphaned.id",
+            &[&crate::runner::CLEANUP_BATCH_SIZE],
         )
-        .bind(crate::runner::CLEANUP_BATCH_SIZE)
-        .execute(&state.pool)
     })
     .await
 }
@@ -627,17 +626,18 @@ pub(crate) fn numbers_cited(text: &str, quote: &str) -> bool {
     numbers(text).iter().all(|n| evidence.contains(n))
 }
 
-#[derive(sqlx::FromRow)]
-struct Pending {
-    id: Uuid,
-    name: String,
-    name_en: String,
-    creator: String,
-    kind: String,
-    source_urls: sqlx::types::Json<Vec<String>>,
-    source_hash: Option<Vec<u8>>,
-    /// The official pictures already copied, kept while their origin stays.
-    images: sqlx::types::Json<Vec<Value>>,
+row! {
+    struct Pending {
+        id: Uuid,
+        name: String,
+        name_en: String,
+        creator: String,
+        kind: String,
+        source_urls: Json<Vec<String>>,
+        source_hash: Option<Vec<u8>>,
+        /// The official pictures already copied, kept while their origin stays.
+        images: Json<Vec<Value>>,
+    }
 }
 
 fn guide_request(topic: &Topic, section: Section, entry: &Pending, sources: &[Source]) -> Value {
@@ -790,7 +790,7 @@ async fn locate(
     let Some(until) = deadline.checked_sub(Duration::from_secs(120)) else {
         return Ok(Vec::new());
     };
-    let products = sqlx::query_as::<_, (Uuid, String, String, String, String)>(
+    let products = state.pool.all::<(Uuid, String, String, String, String)>(
         "SELECT id, name, name_en, creator, kind FROM catalog_entries e
          WHERE topic_id = $1 AND jsonb_array_length(source_urls) = 0
          AND (checked_at IS NULL OR checked_at < NOW() - INTERVAL '7 days')
@@ -799,9 +799,8 @@ async fn locate(
              (SELECT COUNT(*) FROM catalog_items c JOIN items i ON i.id = c.item_id WHERE c.entry_id = e.id AND NOT i.hidden) DESC,
              checked_at, id
          LIMIT 6",
+        &[&topic.id],
     )
-    .bind(&topic.id)
-    .fetch_all(&state.pool)
     .await?;
     if products.is_empty() || Instant::now() + Duration::from_secs(30) >= until {
         return Ok(Vec::new());
@@ -848,13 +847,16 @@ async fn locate(
             }
         }
         if urls.is_empty() {
-            sqlx::query("UPDATE catalog_entries SET checked_at = NOW() WHERE id = $1")
-                .bind(id)
-                .execute(&state.pool)
+            state
+                .pool
+                .run(
+                    "UPDATE catalog_entries SET checked_at = NOW() WHERE id = $1",
+                    &[&id],
+                )
                 .await?;
         } else {
-            sqlx::query("UPDATE catalog_entries SET source_urls = $2, checked_at = NULL, attempts = 0 WHERE id = $1 AND jsonb_array_length(source_urls) = 0")
-                .bind(id).bind(json!(urls)).execute(&state.pool).await?;
+            state.pool.run("UPDATE catalog_entries SET source_urls = $2, checked_at = NULL, attempts = 0 WHERE id = $1 AND jsonb_array_length(source_urls) = 0",
+                &[&id, &json!(urls)]).await?;
         }
         outcomes.push(json!({"entry": id, "official": urls}));
     }
@@ -876,12 +878,12 @@ pub(crate) async fn guides(
     };
     // New entries are tried at each run until their third failure; every entry is checked
     // again weekly, those that failed three times last.
-    let pending = sqlx::query_as::<_, Pending>("SELECT id, name, name_en, creator, kind, source_urls, source_hash, images FROM catalog_entries e
+    let pending = state.pool.all::<Pending>("SELECT id, name, name_en, creator, kind, source_urls, source_hash, images FROM catalog_entries e
         WHERE topic_id = $1 AND jsonb_array_length(source_urls) > 0
         AND ((guide IS NULL AND attempts < 3) OR checked_at < NOW() - INTERVAL '7 days')
         AND EXISTS (SELECT 1 FROM catalog_items c JOIN items i ON i.id = c.item_id WHERE c.entry_id = e.id AND NOT i.hidden)
-        ORDER BY attempts >= 3, guide IS NOT NULL, checked_at NULLS FIRST, id LIMIT 8")
-        .bind(&topic.id).fetch_all(&state.pool).await?;
+        ORDER BY attempts >= 3, guide IS NOT NULL, checked_at NULLS FIRST, id LIMIT 8",
+        &[&topic.id]).await?;
     let mut pending = pending.into_iter();
     let mut jobs = JoinSet::new();
     let mut any_written = false;
@@ -909,31 +911,29 @@ pub(crate) async fn guides(
         *usage += spent;
         match result {
             Ok(Ok(Composed::Written(guide, hash, images))) => {
-                sqlx::query("UPDATE catalog_entries SET guide = $2, source_hash = $3, guide_at = NOW(), checked_at = NOW(), attempts = 0,
+                state.pool.run("UPDATE catalog_entries SET guide = $2, source_hash = $3, guide_at = NOW(), checked_at = NOW(), attempts = 0,
                         images = CASE WHEN jsonb_array_length($4) > 0 THEN $4 ELSE images END,
-                        image = COALESCE($4->0, image) WHERE id = $1")
-                    .bind(id).bind(json!(guide)).bind(hash).bind(json!(images)).execute(&state.pool).await?;
+                        image = COALESCE($4->0, image) WHERE id = $1",
+                    &[&id, &json!(guide), &hash, &json!(images)]).await?;
                 any_written = true;
                 outcomes.push(json!({"entry":id,"written":true}));
             }
             Ok(Ok(Composed::Unchanged(images))) => {
-                sqlx::query(
-                    "UPDATE catalog_entries SET checked_at = NOW(), attempts = 0,
+                state
+                    .pool
+                    .run(
+                        "UPDATE catalog_entries SET checked_at = NOW(), attempts = 0,
                         images = CASE WHEN jsonb_array_length($2) > 0 THEN $2 ELSE images END,
                         image = COALESCE($2->0, image) WHERE id = $1",
-                )
-                .bind(id)
-                .bind(json!(images))
-                .execute(&state.pool)
-                .await?;
+                        &[&id, &json!(images)],
+                    )
+                    .await?;
                 outcomes.push(json!({"entry":id,"unchanged":true}));
             }
             Ok(Ok(Composed::Unavailable)) => {
                 // Unreadable sources count as an attempt; new sources from `attach` reset it.
-                sqlx::query("UPDATE catalog_entries SET checked_at = NOW(), attempts = attempts + 1 WHERE id = $1")
-                    .bind(id)
-                    .execute(&state.pool)
-                    .await?;
+                state.pool.run("UPDATE catalog_entries SET checked_at = NOW(), attempts = attempts + 1 WHERE id = $1",
+                    &[&id]).await?;
                 outcomes.push(json!({"entry":id,"deferred":"资料暂不可读"}));
             }
             Err(_) if Instant::now() >= deadline => {
@@ -944,17 +944,20 @@ pub(crate) async fn guides(
                     Ok(Err(error)) => error.to_string(),
                     _ => "导读生成超时".into(),
                 };
-                sqlx::query("UPDATE catalog_entries SET checked_at = NOW(), attempts = attempts + 1 WHERE id = $1")
-                    .bind(id).execute(&state.pool).await?;
+                state.pool.run("UPDATE catalog_entries SET checked_at = NOW(), attempts = attempts + 1 WHERE id = $1",
+                    &[&id]).await?;
                 outcomes.push(json!({"entry":id,"error":reason}));
             }
         }
     }
     if any_written {
         // Cards name their entry; their days load again when asked for.
-        sqlx::query("UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1")
-            .bind(&topic.id)
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE topics SET feed_revision = feed_revision + 1 WHERE id = $1",
+                &[&topic.id],
+            )
             .await?;
         state.digest.forget_topic(&topic.id).await;
     }

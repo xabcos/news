@@ -1,4 +1,6 @@
 use super::*;
+use crate::clock::Day;
+use std::time::SystemTime;
 
 #[test]
 fn sources_keep_content_and_resolve_only_public_links() {
@@ -287,9 +289,9 @@ fn sources_name_works_whole_and_products_word_by_word() {
         name_en: name_en.into(),
         creator: creator.into(),
         kind: String::new(),
-        source_urls: sqlx::types::Json(Vec::new()),
+        source_urls: Json(Vec::new()),
         source_hash: None,
-        images: sqlx::types::Json(Vec::new()),
+        images: Json(Vec::new()),
     };
     let page = "Meet the all-new Kindle. Available in 2026 in Black and Raspberry.";
     assert!(named(
@@ -400,7 +402,7 @@ async fn origin() -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
                 } else if path.starts_with("/tweet-result?") {
                     ("application/json", json!({"created_at":"2026-10-01T06:00:00Z","user":{"name":"Publisher on X","screen_name":"publisher"},"text":"The Shore cover is here.","mediaDetails":[{"type":"photo","media_url_https":"https://pbs.twimg.com/media/CultureCover.jpg","original_info":{"width":480,"height":640}}]}).to_string().into_bytes())
                 } else if path == "/upload" {
-                    ("application/json",json!({"direct_link":format!("{url}/files/cover.jpg"),"expires_at":chrono::Utc::now()+chrono::Duration::days(3)}).to_string().into_bytes())
+                    ("application/json",json!({"direct_link":format!("{url}/files/cover.jpg"),"expires_at":clock::format_rfc3339(SystemTime::now()+clock::DAY*3)}).to_string().into_bytes())
                 } else if path == "/products/colorsoft" {
                     ("text/html; charset=utf-8", format!("<title>Kindle Colorsoft — Amazon</title><meta property=\"og:image\" content=\"{url}/cover.jpg\"><main><h1>Kindle Colorsoft</h1><p>Kindle Colorsoft is the first color Kindle. It has a 7-inch Colorsoft display with 300 ppi in black and white, a front light that adjusts its warmth, and a battery that lasts up to eight weeks. It is waterproof and ships with 16 GB of storage.</p></main>").into_bytes())
                 } else if path == "/unavailable" {
@@ -429,12 +431,11 @@ async fn origin() -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
 async fn finished(state: &crate::state::AppState, run: Uuid) {
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let (topic, status): (String, String) =
-                sqlx::query_as("SELECT topic_id, status FROM runs WHERE id=$1")
-                    .bind(run)
-                    .fetch_one(&state.pool)
-                    .await
-                    .unwrap();
+            let (topic, status): (String, String) = state
+                .pool
+                .one("SELECT topic_id, status FROM runs WHERE id=$1", &[&run])
+                .await
+                .unwrap();
             if status != "running" && !state.in_flight().contains(&topic) {
                 break;
             }
@@ -453,12 +454,8 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     use std::sync::{Arc, Mutex};
     let database_url =
         std::env::var("NEWS_CULTURE_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_culture_test"));
+    crate::db::assert_disposable(&database_url, "news_culture_test");
+    let pool = crate::db::connect(&database_url, 1).await.unwrap();
     let (base, client, origin_server) = origin().await;
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let seen = calls.clone();
@@ -484,7 +481,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
                     "sections":[],"links":[]})
             } else if request["instructions"].as_str().unwrap_or_default().contains("𝑮𝒂𝒅𝒈𝒆𝒕𝒔") {
                 assert_eq!(request["text"]["format"]["schema"]["properties"]["items"]["items"]["properties"]["role"]["enum"], json!(["review","share","news"]));
-                let now = chrono::Utc::now() - chrono::Duration::hours(1);
+                let now = clock::format_rfc3339(SystemTime::now() - clock::HOUR);
                 let product = json!({"name":"Kindle Colorsoft","name_en":"Amazon Kindle Colorsoft","creator":"Amazon","kind":"reader",
                     "source_urls":[format!("{base}/products/colorsoft"),"https://shop.example/colorsoft"]});
                 let picture = json!({"url":format!("{base}/cover.jpg"),"source_url":format!("{base}/review/colorsoft"),"caption":"Kindle Colorsoft","caption_en":"Kindle Colorsoft","credit":"Reviewer"});
@@ -495,7 +492,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
                     {"title":"传闻：新款 Kindle Scribe 将有彩色版","title_en":"Rumor: a color Kindle Scribe is coming","summary":"爆料者称新款 Scribe 将配备彩色屏幕。","summary_en":"A leaker says the next Scribe gets a color screen.","url":format!("{base}/rumor/scribe"),"source":"Leaker","published_at":now,"importance":2,"tags":["传闻"],"tags_en":["Rumor"],"image":picture,"image_page_url":null,"role":"news","work":null}
                 ],"cover":null})
             } else if request["text"]["format"]["name"]=="catalog_guide" {
-                let published:i64=sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE topic_id='book'").fetch_one(&pool).await.unwrap();
+                let published:i64=pool.value("SELECT COUNT(*) FROM items WHERE topic_id='book'",&[]).await.unwrap();
                 assert_eq!(published,3,"stories with and without pictures are already published while the guide is written");
                 assert!(request.get("tools").is_none());
                 assert!(request["input"].as_str().unwrap().contains("not the full text"));
@@ -508,7 +505,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
                 assert_eq!(request["tools"][1]["type"],"x_search");
                 assert_eq!(request["tools"][1]["enable_image_understanding"],true);
                 assert!(request["text"]["format"]["schema"]["properties"]["items"]["items"]["required"].as_array().unwrap().contains(&json!("image")));
-                let item=json!({"role":"news","title":"《海岸》新书发布","title_en":"The Shore is published","summary":"Ada 的新小说聚焦海岸社区与故乡记忆。","summary_en":"Ada's new novel explores coastal communities and memories of home.","url":format!("{base}/news/shore"),"source":"Publisher","published_at":chrono::Utc::now()-chrono::Duration::hours(1),"importance":3,"tags":["小说"],"tags_en":["Fiction"],
+                let item=json!({"role":"news","title":"《海岸》新书发布","title_en":"The Shore is published","summary":"Ada 的新小说聚焦海岸社区与故乡记忆。","summary_en":"Ada's new novel explores coastal communities and memories of home.","url":format!("{base}/news/shore"),"source":"Publisher","published_at":clock::format_rfc3339(SystemTime::now()-clock::HOUR),"importance":3,"tags":["小说"],"tags_en":["Fiction"],
                     "image":{"url":format!("{base}/blocked.jpg"),"source_url":format!("{base}/news/shore"),"caption":"《海岸》书封","caption_en":"The Shore cover","credit":"Publisher"},"image_page_url":null,
                     "work":{"name":"海岸","name_en":"The Shore","creator":"Ada","kind":"book","source_urls":[format!("{base}/work/shore")]}});
                 let mut unpictured = item.clone();
@@ -546,20 +543,24 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     let mut state = AppState::new(config).await.unwrap();
     state.http = client.clone();
     state.origin_http = client;
-    sqlx::query("TRUNCATE catalog_items, catalog_entries, items, runs CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "TRUNCATE catalog_items, catalog_entries, items, runs CASCADE",
+        &[],
+    )
+    .await
+    .unwrap();
     let everything: Vec<&str> = Section::ALL
         .iter()
         .flat_map(|section| section.topics())
         .copied()
         .collect();
-    sqlx::query("UPDATE topics SET enabled=true,visible=true,last_run_at=NULL,last_status=NULL WHERE id=ANY($1)").bind(&everything).execute(&pool).await.unwrap();
+    pool.run("UPDATE topics SET enabled=true,visible=true,last_run_at=NULL,last_status=NULL WHERE id=ANY($1)", &[&everything]).await.unwrap();
     state.digest.reload_topics(&state).await.unwrap();
-    let topics: Vec<Topic> = sqlx::query_as("SELECT * FROM topics WHERE id=ANY($1)")
-        .bind(Section::Culture.topics())
-        .fetch_all(&pool)
+    let topics: Vec<Topic> = pool
+        .all(
+            "SELECT * FROM topics WHERE id=ANY($1)",
+            &[&Section::Culture.topics()],
+        )
         .await
         .unwrap();
     assert_eq!(topics.len(), 4);
@@ -571,26 +572,29 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     let topic = topics.iter().find(|t| t.id == "book").unwrap();
     let run = crate::runner::start(&state, topic, "manual").await.unwrap();
     finished(&state, run).await;
-    let (new,dup,status):(i32,i32,String)=sqlx::query_as("SELECT new_count,dup_count,status FROM runs WHERE topic_id='book' ORDER BY started_at DESC LIMIT 1").fetch_one(&pool).await.unwrap();
+    let (new,dup,status):(i32,i32,String)=pool.one("SELECT new_count,dup_count,status FROM runs WHERE topic_id='book' ORDER BY started_at DESC LIMIT 1",&[]).await.unwrap();
     assert_eq!((new, dup, status.as_str()), (3, 1, "ok"));
-    let (id, slug, key): (Uuid, String, String) = sqlx::query_as(
-        "SELECT id,slug,key FROM catalog_entries WHERE topic_id='book' AND guide IS NOT NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (id, slug, key): (Uuid, String, String) = pool
+        .one(
+            "SELECT id,slug,key FROM catalog_entries WHERE topic_id='book' AND guide IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(key, "book:theshore");
-    let entries: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM catalog_entries WHERE topic_id='book'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let entries: i64 = pool
+        .value(
+            "SELECT COUNT(*) FROM catalog_entries WHERE topic_id='book'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(entries, 1, "the review joins the work its news named");
     // The next run looks into the work with the fewest items, here the only one; Culture has no
     // kind to look for in turn.
     let window = NewsWindow {
-        start: chrono::Utc::now() - chrono::Duration::hours(24),
-        end: chrono::Utc::now(),
+        start: SystemTime::now() - clock::HOUR * 24,
+        end: SystemTime::now(),
     };
     assert_eq!(
         focus(&state, topic, window).await.unwrap(),
@@ -694,17 +698,21 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     assert!(found_works(
         get(by_story.into()).await.text().await.unwrap()
     ));
-    sqlx::query("UPDATE items SET hidden = NOT hidden WHERE url LIKE '%/news/shore'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE items SET hidden = NOT hidden WHERE url LIKE '%/news/shore'",
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(!found_works(
         get(by_story.into()).await.text().await.unwrap()
     ));
-    sqlx::query("UPDATE items SET hidden = NOT hidden WHERE url LIKE '%/news/shore'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE items SET hidden = NOT hidden WHERE url LIKE '%/news/shore'",
+        &[],
+    )
+    .await
+    .unwrap();
     let literal = get("/culture/search?q=%25".into())
         .await
         .text()
@@ -750,11 +758,11 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .unwrap();
     assert!(unpictured["image"].is_null());
     // X can supply the attachment even when the model has no image URL.
-    let x_candidate = json!({"title":"一张书封","title_en":"A book cover","summary":"","url":"https://x.com/publisher/status/2105624259129127408","published_at":chrono::Utc::now().to_rfc3339()});
+    let x_candidate = json!({"title":"一张书封","title_en":"A book cover","summary":"","url":"https://x.com/publisher/status/2105624259129127408","published_at":clock::format_rfc3339(SystemTime::now())});
     let mut x_items = vec![
         crate::fetch::validate(
             serde_json::from_value(x_candidate).unwrap(),
-            chrono::Utc::now() - chrono::Duration::hours(1),
+            SystemTime::now() - clock::HOUR,
         )
         .unwrap(),
     ];
@@ -790,11 +798,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     assert_eq!(get("/culture/unknown".into()).await.status(), 404);
     // A warm catalogue avoids another model call when the same source has not changed.
     let before = calls.lock().unwrap().len();
-    sqlx::query("UPDATE catalog_entries SET checked_at=NOW()-INTERVAL '8 days' WHERE id=$1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE catalog_entries SET checked_at=NOW()-INTERVAL '8 days' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
     let results = guides(
         &state,
         topic,
@@ -807,8 +816,8 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     assert_eq!(results[0]["unchanged"], true);
     assert_eq!(calls.lock().unwrap().len(), before);
     // An unavailable source keeps the published guide and counts as an attempt.
-    sqlx::query("UPDATE catalog_entries SET source_urls=$2, checked_at=NOW()-INTERVAL '8 days', attempts=1 WHERE id=$1")
-        .bind(id).bind(json!([format!("{base}/unavailable")])).execute(&pool).await.unwrap();
+    pool.run("UPDATE catalog_entries SET source_urls=$2, checked_at=NOW()-INTERVAL '8 days', attempts=1 WHERE id=$1",
+        &[&id, &json!([format!("{base}/unavailable")])]).await.unwrap();
     let results = guides(
         &state,
         topic,
@@ -819,30 +828,31 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     .await
     .unwrap();
     assert_eq!(results[0]["deferred"], "资料暂不可读");
-    let (checked, attempts, published): (bool, i16, bool) = sqlx::query_as(
+    let (checked, attempts, published): (bool, i16, bool) = pool.one(
         "SELECT checked_at > NOW()-INTERVAL '1 minute', attempts, guide IS NOT NULL FROM catalog_entries WHERE id=$1",
-    ).bind(id).fetch_one(&pool).await.unwrap();
+        &[&id],
+    ).await.unwrap();
     assert_eq!((checked, attempts, published), (true, 2, true));
     assert_eq!(calls.lock().unwrap().len(), before);
     // The briefing has no work to collect when only Culture is enabled.
-    sqlx::query("UPDATE topics SET enabled=(id=ANY($1))")
-        .bind(Section::Culture.topics())
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE topics SET enabled=(id=ANY($1))",
+        &[&Section::Culture.topics()],
+    )
+    .await
+    .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
     crate::runner::collect_briefing(
         &state,
         NewsWindow {
-            start: chrono::Utc::now() - chrono::Duration::hours(24),
-            end: chrono::Utc::now(),
+            start: SystemTime::now() - clock::HOUR * 24,
+            end: SystemTime::now(),
         },
     )
     .await
     .unwrap();
     assert_eq!(calls.lock().unwrap().len(), before);
-    sqlx::query("UPDATE topics SET visible=false WHERE id='book'")
-        .execute(&pool)
+    pool.run("UPDATE topics SET visible=false WHERE id='book'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -877,11 +887,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
             .all(|body| !body.contains(crate::reading::PREFIX))
     );
     // A section readers can't see at all has no search either, so an administrator is sent on.
-    sqlx::query("UPDATE topics SET visible=false WHERE id=ANY($1)")
-        .bind(Section::Culture.topics())
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE topics SET visible=false WHERE id=ANY($1)",
+        &[&Section::Culture.topics()],
+    )
+    .await
+    .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
     assert_eq!(get("/culture/search?q=book".into()).await.status(), 404);
     let admin = crate::reading::tests::session(&state, "admin").await;
@@ -897,34 +908,33 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         response.headers()["location"],
         format!("{}/culture/search?q=book", crate::reading::PREFIX)
     );
-    sqlx::query("UPDATE topics SET visible=(id<>'book') WHERE id=ANY($1)")
-        .bind(Section::Culture.topics())
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE topics SET visible=(id<>'book') WHERE id=ANY($1)",
+        &[&Section::Culture.topics()],
+    )
+    .await
+    .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
     // An entry leads on to more by its creator, then more of its kind.
-    sqlx::query("UPDATE topics SET visible=true WHERE id='book'")
-        .execute(&pool)
+    pool.run("UPDATE topics SET visible=true WHERE id='book'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
-    sqlx::query(
+    pool.run(
         "INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls, image, guide, guide_at)
          SELECT gen_random_uuid(), topic_id, 'book:tidewater', 'tidewater-00000000', '潮水', 'Tidewater', creator, kind,
              source_urls, image, guide, guide_at FROM catalog_entries WHERE id = $1",
+        &[&id],
     )
-    .bind(id)
-    .execute(&pool)
     .await
     .unwrap();
     // With two works, a run looks into both: the one with fewer items second.
-    sqlx::query(
+    pool.run(
         "INSERT INTO catalog_items (item_id, entry_id, role)
          SELECT i.id, e.id, 'news' FROM items i, catalog_entries e
          WHERE i.url LIKE '%/unavailable' AND e.slug = 'tidewater-00000000'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     assert_eq!(
@@ -933,12 +943,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     );
     // The shelf leads with the work whose latest story was published last, even when another
     // work's older story was collected later.
-    sqlx::query(
+    pool.run(
         "UPDATE items SET published_at = NOW() - INTERVAL '20 minutes',
              first_seen_at = NOW() - INTERVAL '10 minutes'
          WHERE url LIKE '%/unavailable'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     let page = get("/culture/book".into()).await.text().await.unwrap();
@@ -965,10 +975,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .unwrap();
     assert!(english.contains("<h2>More from Ada</h2>") && english.contains("<h2>Reviews</h2>"));
     // Drafts with items are looked into too when no work has a guide yet.
-    sqlx::query("UPDATE catalog_entries SET guide = NULL, guide_at = NULL WHERE topic_id = 'book'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE catalog_entries SET guide = NULL, guide_at = NULL WHERE topic_id = 'book'",
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         focus(&state, topic, window).await.unwrap(),
         "\n本轮深挖：海岸（The Shore，Ada）；潮水（Tidewater，Ada）"
@@ -994,49 +1006,48 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
             .contains(&format!("href=\"/culture/book/{slug}\""))
     );
     // Culture's reviews leave with the news, and so do entries without items.
-    crate::runner::cleanup_items(&state, state.digest.today() + chrono::Duration::days(1))
+    crate::runner::cleanup_items(&state, Day::today() + 1)
         .await
         .unwrap();
     assert_eq!(prune(&state).await.unwrap(), 2);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM catalog_entries WHERE topic_id='book'")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
+        pool.value::<i64>(
+            "SELECT COUNT(*) FROM catalog_entries WHERE topic_id='book'",
+            &[]
+        )
+        .await
+        .unwrap(),
         0
     );
     // 𝑮𝒂𝒅𝒈𝒆𝒕𝒔: a review and a reader's post join an official product, a rumor stays news.
-    sqlx::query("UPDATE topics SET enabled=true, visible=true, brief = brief || ' culture.example' WHERE id=ANY($1)")
-        .bind(Section::Gadgets.topics()).execute(&pool).await.unwrap();
+    pool.run("UPDATE topics SET enabled=true, visible=true, brief = brief || ' culture.example' WHERE id=ANY($1)",
+        &[&Section::Gadgets.topics()]).await.unwrap();
     state.digest.reload_topics(&state).await.unwrap();
-    let eink: Topic = sqlx::query_as("SELECT * FROM topics WHERE id='eink'")
-        .fetch_one(&pool)
+    let eink: Topic = pool
+        .one("SELECT * FROM topics WHERE id='eink'", &[])
         .await
         .unwrap();
     assert_eq!((eink.interval_minutes, eink.max_items), (360, 12));
     let revision = || async {
-        sqlx::query_scalar::<_, i64>("SELECT feed_revision FROM topics WHERE id='eink'")
-            .fetch_one(&pool)
+        pool.value::<i64>("SELECT feed_revision FROM topics WHERE id='eink'", &[])
             .await
             .unwrap()
     };
     let before = revision().await;
     let run = crate::runner::start(&state, &eink, "manual").await.unwrap();
     finished(&state, run).await;
-    let (new, status): (i32, String) =
-        sqlx::query_as("SELECT new_count, status FROM runs WHERE id=$1")
-            .bind(run)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (new, status): (i32, String) = pool
+        .one("SELECT new_count, status FROM runs WHERE id=$1", &[&run])
+        .await
+        .unwrap();
     assert_eq!((new, status.as_str()), (3, "ok"));
     // The feed changes three times: the stories, their links to the product, and its guide; the
     // links alone tell readers' pages to reload, whether or not a guide follows.
     assert_eq!(revision().await, before + 3);
-    let (key, sources, pictured, guide, slug): (String, Value, bool, Value, String) = sqlx::query_as(
+    let (key, sources, pictured, guide, slug): (String, Value, bool, Value, String) = pool.one(
         "SELECT key, source_urls, image->>'url' LIKE '%/files/cover.jpg', guide, slug FROM catalog_entries WHERE topic_id='eink'",
+        &[],
     )
-    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(key, "amazon:kindlecolorsoft");
@@ -1050,10 +1061,10 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         1,
         "a specification its quote does not support is dropped"
     );
-    let roles: Vec<(String, String)> = sqlx::query_as(
+    let roles: Vec<(String, String)> = pool.all(
         "SELECT i.title, c.role FROM catalog_items c JOIN items i ON i.id = c.item_id WHERE i.topic_id='eink' ORDER BY c.role",
+        &[],
     )
-    .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
@@ -1078,23 +1089,24 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
                picture: bool| {
         let pool = pool.clone();
         async move {
-            sqlx::query(
+            pool.run(
                 "WITH item AS (
                      INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, published_at, hidden, image)
                      VALUES (gen_random_uuid(), 'eink', CURRENT_DATE, sha256(convert_to($1, 'UTF8')),
-                         $1, $1, 'https://reviews.example/' || $1, NOW() - $3::interval, $4,
+                         $1, $1, 'https://reviews.example/' || $1, NOW() - $3::text::interval, $4,
                          CASE WHEN $5 THEN jsonb_build_object('url', 'https://media.example/' || $1 || '.jpg') END)
                      RETURNING id)
                  INSERT INTO catalog_items (item_id, entry_id, role)
                  SELECT item.id, e.id, $2 FROM item, catalog_entries e WHERE e.slug = 'talked-' || $6",
+                &[
+                    &format!("talked-{name}-{n}"),
+                    &role,
+                    &age,
+                    &hidden,
+                    &picture,
+                    &name,
+                ],
             )
-            .bind(format!("talked-{name}-{n}"))
-            .bind(role)
-            .bind(age)
-            .bind(hidden)
-            .bind(picture)
-            .bind(name)
-            .execute(&pool)
             .await
             .unwrap();
         }
@@ -1106,13 +1118,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     };
     assert!(talked().await.is_none());
     for name in ["one", "two", "three"] {
-        sqlx::query(
+        pool.run(
             "INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls)
              VALUES (gen_random_uuid(), 'eink', 'amazon:talked' || $1, 'talked-' || $1,
                  'Talked ' || $1, 'Talked ' || $1, 'Amazon', 'reader', '[]')",
+            &[&name],
         )
-        .bind(name)
-        .execute(&pool)
         .await
         .unwrap();
     }
@@ -1173,7 +1184,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         "DELETE FROM items WHERE url LIKE 'https://reviews.example/%'",
         "DELETE FROM catalog_entries WHERE slug LIKE 'talked-%'",
     ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        pool.run(statement, &[]).await.unwrap();
     }
     assert!(
         page.contains("catalog-shelf")
@@ -1206,11 +1217,11 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     // The weekly check brings the official pictures back when their words have not changed,
     // without asking the model; a product whose sources failed three times waits a week.
     let pictured = || async {
-        sqlx::query_scalar::<_, bool>(
+        pool.value::<bool>(
             "SELECT image->>'url' LIKE '%/files/%' AND jsonb_array_length(images) > 0
              FROM catalog_entries WHERE topic_id = 'eink'",
+            &[],
         )
-        .fetch_one(&pool)
         .await
         .unwrap()
     };
@@ -1225,11 +1236,11 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .await
         .unwrap()
     };
-    sqlx::query(
+    pool.run(
         "UPDATE catalog_entries SET image = NULL, images = '[]', checked_at = NOW() - INTERVAL '8 days'
          WHERE topic_id = 'eink'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     let before = calls.lock().unwrap().len();
@@ -1240,35 +1251,35 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     // A picture whose origin the page still shows keeps its stored copy: an upload would bring
     // a new expiry.
     let copy = || async {
-        sqlx::query_scalar::<_, String>(
+        pool.value::<String>(
             "SELECT image->>'expires_at' FROM catalog_entries WHERE topic_id = 'eink'",
+            &[],
         )
-        .fetch_one(&pool)
         .await
         .unwrap()
     };
     let kept = copy().await;
-    sqlx::query(
+    pool.run(
         "UPDATE catalog_entries SET checked_at = NOW() - INTERVAL '8 days' WHERE topic_id = 'eink'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     assert_eq!(check().await[0]["unchanged"], true);
     assert_eq!(copy().await, kept);
     // A new product whose sources failed three times waits a week, then is written.
-    sqlx::query(
+    pool.run(
         "UPDATE catalog_entries SET guide = NULL, guide_at = NULL, source_hash = NULL, attempts = 3,
              checked_at = NOW() - INTERVAL '1 day' WHERE topic_id = 'eink'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     assert!(check().await.is_empty());
-    sqlx::query(
+    pool.run(
         "UPDATE catalog_entries SET checked_at = NOW() - INTERVAL '8 days' WHERE topic_id = 'eink'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     assert_eq!(check().await[0]["written"], true);
@@ -1286,14 +1297,16 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .unwrap();
     assert!(rumor.get("catalog").is_none());
     // Reviews and shares stay with their product after the news retention passes.
-    crate::runner::cleanup_items(&state, state.digest.today() + chrono::Duration::days(1))
+    crate::runner::cleanup_items(&state, Day::today() + 1)
         .await
         .unwrap();
-    let kept: Vec<String> =
-        sqlx::query_scalar("SELECT title FROM items WHERE topic_id='eink' ORDER BY title")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let kept: Vec<String> = pool
+        .values(
+            "SELECT title FROM items WHERE topic_id='eink' ORDER BY title",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(kept, ["Kindle Colorsoft 一个月实测", "彩色 Kindle 到手"]);
     assert_eq!(
         prune(&state).await.unwrap(),
@@ -1302,42 +1315,42 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     );
     // Once due, what the catalogue keeps is renewed whatever its day: the product's pictures
     // and an old review's photograph.
-    sqlx::query(
+    pool.run(
         "UPDATE catalog_entries SET image = jsonb_set(image, '{expires_at}', to_jsonb(NOW() + INTERVAL '1 hour')),
              images = jsonb_build_array(jsonb_set(images->0, '{expires_at}', to_jsonb(NOW() + INTERVAL '1 hour')))
          WHERE topic_id = 'eink'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(
+    pool.run(
         "UPDATE items SET day = day - 30, image = jsonb_set(image, '{expires_at}', to_jsonb(NOW() + INTERVAL '1 hour'))
          WHERE url LIKE '%/review/colorsoft'",
+        &[],
     )
-    .execute(&pool)
     .await
     .unwrap();
     crate::media::startup_sync(&state).await.unwrap();
-    let renewed: Vec<bool> = sqlx::query_scalar(
-        "SELECT (picture->>'expires_at')::timestamptz > NOW() + INTERVAL '2 days' FROM (
+    let renewed: Vec<bool> = pool
+        .values(
+            "SELECT (picture->>'expires_at')::timestamptz > NOW() + INTERVAL '2 days' FROM (
              SELECT image AS picture FROM catalog_entries WHERE topic_id = 'eink'
              UNION ALL SELECT images->0 FROM catalog_entries WHERE topic_id = 'eink'
              UNION ALL SELECT image FROM items WHERE url LIKE '%/review/colorsoft') pictures",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(renewed, [true, true, true]);
     // A product without official pages gets a search for them, the most talked-about first;
     // only the brand's or the brief's sites are kept, and one with none found waits a week.
     for name in ["one", "two", "three"] {
-        sqlx::query(
+        pool.run(
             "INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls)
              VALUES (gen_random_uuid(), 'eink', 'amazon:talked' || $1, 'talked-' || $1,
                  'Talked ' || $1, 'Talked ' || $1, 'Amazon', 'reader', '[]')",
+            &[&name],
         )
-        .bind(name)
-        .execute(&pool)
         .await
         .unwrap();
         add(name, 0, "review", "1 day", false, false).await;
@@ -1361,11 +1374,10 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     let sources = |slug: &'static str| {
         let pool = pool.clone();
         async move {
-            sqlx::query_as::<_, (Value, bool)>(
+            pool.one::<(Value, bool)>(
                 "SELECT source_urls, checked_at IS NOT NULL FROM catalog_entries WHERE slug = $1",
+                &[&slug],
             )
-            .bind(slug)
-            .fetch_one(&pool)
             .await
             .unwrap()
         }
@@ -1393,8 +1405,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     // A story the run did not publish again still lends its product the official pages it cites,
     // and is not linked twice.
     let links = || async {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM catalog_items")
-            .fetch_one(&pool)
+        pool.value::<i64>("SELECT COUNT(*) FROM catalog_items", &[])
             .await
             .unwrap()
     };
@@ -1417,10 +1428,12 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     assert_eq!(links().await, linked);
     // The same page cited with `www.` or a trailing slash is not a new source, and gives the
     // guide no tries back; a page it lacks joins at the address cited and does.
-    sqlx::query("UPDATE catalog_entries SET attempts = 2 WHERE slug = 'talked-three'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE catalog_entries SET attempts = 2 WHERE slug = 'talked-three'",
+        &[],
+    )
+    .await
+    .unwrap();
     let lend = |urls: Vec<String>| {
         let (state, eink) = (state.clone(), eink.clone());
         async move {
@@ -1429,12 +1442,14 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
                     "work": {"name": "Talked three", "name_en": "Talked three", "creator": "Amazon", "kind": "reader", "source_urls": urls}}]}))
                 .await
                 .unwrap();
-            sqlx::query_as::<_, (Value, i16)>(
-                "SELECT source_urls, attempts FROM catalog_entries WHERE slug = 'talked-three'",
-            )
-            .fetch_one(&state.pool)
-            .await
-            .unwrap()
+            state
+                .pool
+                .one::<(Value, i16)>(
+                    "SELECT source_urls, attempts FROM catalog_entries WHERE slug = 'talked-three'",
+                    &[],
+                )
+                .await
+                .unwrap()
         }
     };
     let www = base.replace("https://", "https://www.");
@@ -1459,13 +1474,13 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         async move {
             let run = Uuid::new_v4();
             let url = format!("https://reviews.example/talked-two-again-{n}");
-            sqlx::query("INSERT INTO runs (id, topic_id, triggered_by, status, model) VALUES ($1, 'eink', 'manual', 'ok', 'fixture')")
-                .bind(run).execute(&state.pool).await.unwrap();
-            sqlx::query(
+            state.pool.run("INSERT INTO runs (id, topic_id, triggered_by, status, model) VALUES ($1, 'eink', 'manual', 'ok', 'fixture')",
+                &[&run]).await.unwrap();
+            state.pool.run(
                 "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, published_at, first_run_id)
                  VALUES (gen_random_uuid(), 'eink', CURRENT_DATE, sha256(convert_to($1, 'UTF8')), $1, $1, $1, NOW(), $2)",
-            )
-            .bind(&url).bind(run).execute(&state.pool).await.unwrap();
+                &[&url, &run],
+            ).await.unwrap();
             attach(&state, &eink, Section::Gadgets, run, &json!({"items": [{"url": url, "role": "review",
                 "work": {"name": "Talked two", "name_en": "Talked two", "creator": "Amazon", "kind": "reader", "source_urls": []}}]}))
                 .await.unwrap();
@@ -1473,27 +1488,30 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         }
     };
     assert!(story(0).await, "looked for today, so not again");
-    sqlx::query("UPDATE catalog_entries SET checked_at = NOW() - INTERVAL '2 days' WHERE slug = 'talked-two'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE catalog_entries SET checked_at = NOW() - INTERVAL '2 days' WHERE slug = 'talked-two'",
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(
         !story(1).await,
         "a day later, a new story has it looked for again"
     );
     // The briefing collects nothing from 𝑮𝒂𝒅𝒈𝒆𝒕𝒔 either.
     let before = calls.lock().unwrap().len();
-    sqlx::query("UPDATE topics SET enabled=(id=ANY($1))")
-        .bind(Section::Gadgets.topics())
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE topics SET enabled=(id=ANY($1))",
+        &[&Section::Gadgets.topics()],
+    )
+    .await
+    .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
     crate::runner::collect_briefing(
         &state,
         NewsWindow {
-            start: chrono::Utc::now() - chrono::Duration::hours(24),
-            end: chrono::Utc::now(),
+            start: SystemTime::now() - clock::HOUR * 24,
+            end: SystemTime::now(),
         },
     )
     .await
@@ -1501,23 +1519,23 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     assert_eq!(calls.lock().unwrap().len(), before);
     // A story collected within the week stays a repeat however many newer ones push it off the
     // list shown to the model, and even when its page is dated anew; an older one may return.
-    sqlx::query("UPDATE topics SET enabled = true WHERE id = 'movie'")
-        .execute(&pool)
+    pool.run("UPDATE topics SET enabled = true WHERE id = 'movie'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
-    let movie: Topic = sqlx::query_as("SELECT * FROM topics WHERE id = 'movie'")
-        .fetch_one(&pool)
+    let movie: Topic = pool
+        .one("SELECT * FROM topics WHERE id = 'movie'", &[])
         .await
         .unwrap();
     let runs = |run: Uuid| {
         let pool = pool.clone();
         async move {
-            sqlx::query_as::<_, (i32, i32)>("SELECT new_count, dup_count FROM runs WHERE id = $1")
-                .bind(run)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
+            pool.one::<(i32, i32)>(
+                "SELECT new_count, dup_count FROM runs WHERE id = $1",
+                &[&run],
+            )
+            .await
+            .unwrap()
         }
     };
     let run = crate::runner::start(&state, &movie, "manual")
@@ -1525,23 +1543,25 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .unwrap();
     finished(&state, run).await;
     assert_eq!(runs(run).await, (3, 1));
-    let today = state.digest.today();
-    sqlx::query("UPDATE items SET day = $1 WHERE topic_id = 'movie'")
-        .bind(today - chrono::Duration::days(5))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE topics SET last_run_at = NULL WHERE id = 'movie'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    let today = Day::today();
+    pool.run(
+        "UPDATE items SET day = $1 WHERE topic_id = 'movie'",
+        &[&(today - 5)],
+    )
+    .await
+    .unwrap();
+    pool.run(
+        "UPDATE topics SET last_run_at = NULL WHERE id = 'movie'",
+        &[],
+    )
+    .await
+    .unwrap();
+    pool.run(
         "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url)
          SELECT gen_random_uuid(), 'movie', $1, sha256(n::text::bytea), 'Filler ' || n, '', 'https://filler.example/' || n
          FROM generate_series(1, 80) n",
+        &[&today],
     )
-    .bind(today)
-    .execute(&pool)
     .await
     .unwrap();
     let run = crate::runner::start(&state, &movie, "manual")
@@ -1549,17 +1569,18 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
         .unwrap();
     finished(&state, run).await;
     assert_eq!(runs(run).await, (0, 4));
-    sqlx::query(
+    pool.run(
         "UPDATE items SET day = $1 WHERE topic_id = 'movie' AND url NOT LIKE 'https://filler.example/%'",
+        &[&(today - 8)],
     )
-    .bind(today - chrono::Duration::days(8))
-    .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE topics SET last_run_at = NULL WHERE id = 'movie'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.run(
+        "UPDATE topics SET last_run_at = NULL WHERE id = 'movie'",
+        &[],
+    )
+    .await
+    .unwrap();
     let run = crate::runner::start(&state, &movie, "manual")
         .await
         .unwrap();

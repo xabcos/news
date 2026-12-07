@@ -1,5 +1,7 @@
 use crate::{
     auth::{self, User},
+    clock::{self, Day},
+    db::{Db, QueryBuilder, row},
     error::{ApiQuery, AppError, Result},
     reading::{self, Reader},
     site::escape,
@@ -15,12 +17,9 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, NaiveDate, Utc};
-use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::FromRow;
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -28,6 +27,7 @@ use std::{
         Arc, Mutex as StdMutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
@@ -46,14 +46,16 @@ const MAX_CURSOR_LEN: usize = 256;
 const PUBLIC_CACHE_CONTROL: HeaderValue =
     HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300");
 
-#[derive(Debug, Clone, FromRow)]
-pub struct TopicMeta {
-    pub id: String,
-    pub name: String,
-    pub name_en: String,
-    pub description: String,
-    pub visible: bool,
-    pub sort_weight: i32,
+row! {
+    #[derive(Debug, Clone)]
+    pub struct TopicMeta {
+        pub id: String,
+        pub name: String,
+        pub name_en: String,
+        pub description: String,
+        pub visible: bool,
+        pub sort_weight: i32,
+    }
 }
 
 #[derive(Default)]
@@ -62,41 +64,42 @@ struct Catalogue {
     all: Arc<Vec<TopicMeta>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct PublicItem {
-    pub id: Uuid,
-    pub title: String,
-    pub summary: String,
-    pub title_en: String,
-    pub summary_en: String,
-    pub url: String,
-    pub source: String,
-    pub published_at: Option<DateTime<Utc>>,
-    pub first_seen_at: DateTime<Utc>,
-    pub tags: Vec<String>,
-    pub tags_en: Vec<String>,
-    pub importance: i16,
-    pub pinned: bool,
-    pub image: Option<serde_json::Value>,
-    /// A travel moment's photographs and destination.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[sqlx(default)]
-    pub travel: Option<serde_json::Value>,
-    /// A catalogue item's role and, once written up, its entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[sqlx(default)]
-    pub catalog: Option<serde_json::Value>,
-    /// Set only in an administrator's preview of 𝑾, on photographs readers don't see.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[sqlx(default)]
-    pub hidden: bool,
+row! {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PublicItem {
+        pub id: Uuid,
+        pub title: String,
+        pub summary: String,
+        pub title_en: String,
+        pub summary_en: String,
+        pub url: String,
+        pub source: String,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        pub published_at: Option<SystemTime>,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub first_seen_at: SystemTime,
+        pub tags: Vec<String>,
+        pub tags_en: Vec<String>,
+        pub importance: i16,
+        pub pinned: bool,
+        pub image: Option<serde_json::Value>,
+        /// A travel moment's photographs and destination.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub travel: Option<serde_json::Value>,
+        /// A catalogue item's role and, once written up, its entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub catalog: Option<serde_json::Value>,
+        /// Set only in an administrator's preview of 𝑾, on photographs readers don't see.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub hidden: bool,
+    }
 }
 
 /// One topic on one day: the visible items in display order (`Cursor`). Today and yesterday
 /// stay in memory.
 #[derive(Debug, Default)]
 pub struct Snapshot {
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<SystemTime>,
     /// Changes whenever the topic's visible feed changes.
     pub revision: i64,
     pub items: Vec<PublicItem>,
@@ -107,7 +110,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// The items `reader` sees, and when the newest of them was collected.
-    fn view(&self, reader: Reader) -> (&[PublicItem], Option<DateTime<Utc>>) {
+    fn view(&self, reader: Reader) -> (&[PublicItem], Option<SystemTime>) {
         if reader.is_admin() && !self.preview.is_empty() {
             (&self.preview, newest(&self.preview))
         } else {
@@ -116,7 +119,7 @@ impl Snapshot {
     }
 }
 
-fn newest(items: &[PublicItem]) -> Option<DateTime<Utc>> {
+fn newest(items: &[PublicItem]) -> Option<SystemTime> {
     items.iter().map(|item| item.first_seen_at).max()
 }
 
@@ -140,10 +143,10 @@ const BY_ARRIVAL: [&str; 3] = [
 pub struct Cursor {
     #[serde(rename = "p")]
     pinned: bool,
-    #[serde(rename = "t")]
-    published_at: Option<DateTime<Utc>>,
-    #[serde(rename = "s")]
-    first_seen_at: DateTime<Utc>,
+    #[serde(rename = "t", default, with = "crate::clock::rfc3339::option")]
+    published_at: Option<SystemTime>,
+    #[serde(rename = "s", with = "crate::clock::rfc3339")]
+    first_seen_at: SystemTime,
     #[serde(rename = "i")]
     id: Uuid,
 }
@@ -214,12 +217,11 @@ impl Rendered {
 pub struct DigestCache(Arc<Inner>);
 
 struct Inner {
-    tz: Tz,
     topics: RwLock<Catalogue>,
-    days: RwLock<HashMap<(String, NaiveDate), Arc<Snapshot>>>,
+    days: RwLock<HashMap<(String, Day), Arc<Snapshot>>>,
     /// PostgreSQL's answer for topics with nothing in the last two days, until the next write;
     /// the flag marks an administrator's answer for 𝑾, which counts hidden photographs too.
-    latest: RwLock<HashMap<(String, bool), Option<NaiveDate>>>,
+    latest: RwLock<HashMap<(String, bool), Option<Day>>>,
     /// The first page of the all-topics `/digest`, pre-rendered per `limit` until the next
     /// write. The public page and the API default ask for different limits.
     hot: RwLock<HashMap<usize, Arc<Rendered>>>,
@@ -246,9 +248,8 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 impl DigestCache {
-    pub fn new(tz: Tz) -> Self {
+    pub fn new() -> Self {
         Self(Arc::new(Inner {
-            tz,
             topics: RwLock::default(),
             days: RwLock::default(),
             latest: RwLock::default(),
@@ -272,16 +273,8 @@ impl DigestCache {
             .clone()
     }
 
-    pub fn today(&self) -> NaiveDate {
-        Utc::now().with_timezone(&self.0.tz).date_naive()
-    }
-
-    fn yesterday(&self) -> NaiveDate {
-        self.today().pred_opt().expect("date in range")
-    }
-
-    fn is_recent(&self, day: NaiveDate) -> bool {
-        day == self.today() || day == self.yesterday()
+    fn is_recent(&self, day: Day) -> bool {
+        day == Day::today() || day == Day::today().pred()
     }
 
     pub fn topics(&self) -> Arc<Vec<TopicMeta>> {
@@ -299,10 +292,10 @@ impl DigestCache {
 
     pub async fn reload_topics(&self, state: &AppState) -> Result<()> {
         let _cache_guard = self.0.cache_write.lock().await;
-        let topics = sqlx::query_as::<_, TopicMeta>(
+        let topics = state.pool.all::<TopicMeta>(
             "SELECT id, name, name_en, description, visible, sort_weight FROM topics WHERE enabled AND owner_user_id IS NULL ORDER BY sort_weight, created_at",
+            &[],
         )
-        .fetch_all(&state.pool)
         .await?;
         // Invalidate in-memory snapshots together with the topic catalogue.  This
         // matters when an administrator disables and later re-enables a topic:
@@ -332,7 +325,7 @@ impl DigestCache {
     /// Fills memory for every enabled topic so the first request already hits it.
     pub async fn warm(&self, state: &AppState) -> Result<()> {
         for topic in self.topics().iter() {
-            for day in [self.today(), self.yesterday()] {
+            for day in [Day::today(), Day::today().pred()] {
                 self.snapshot(state, &topic.id, day).await?;
             }
         }
@@ -340,12 +333,7 @@ impl DigestCache {
     }
 
     /// Shared topic content. Reading routes select an authorized topic before calling this.
-    pub async fn snapshot(
-        &self,
-        state: &AppState,
-        topic: &str,
-        day: NaiveDate,
-    ) -> Result<Arc<Snapshot>> {
+    pub async fn snapshot(&self, state: &AppState, topic: &str, day: Day) -> Result<Arc<Snapshot>> {
         let key = (topic.to_owned(), day);
         if let Some(hit) = read(&self.0.days).get(&key).cloned() {
             return Ok(hit);
@@ -370,15 +358,16 @@ impl DigestCache {
     }
 
     /// Reloads one topic-day from PostgreSQL after a write.
-    pub async fn refresh(&self, state: &AppState, topic: &str, day: NaiveDate) -> Result<()> {
+    pub async fn refresh(&self, state: &AppState, topic: &str, day: Day) -> Result<()> {
         let topic_guard = self.topic_write(topic);
         let _cache_guard = topic_guard.lock().await;
-        let enabled = sqlx::query_scalar::<_, bool>(
-            "SELECT enabled FROM topics WHERE id = $1 AND owner_user_id IS NULL",
-        )
-        .bind(topic)
-        .fetch_optional(&state.pool)
-        .await?;
+        let enabled = state
+            .pool
+            .optional_value::<bool>(
+                "SELECT enabled FROM topics WHERE id = $1 AND owner_user_id IS NULL",
+                &[&topic],
+            )
+            .await?;
         if !enabled.unwrap_or(false) {
             // Disabled/deleted topics must not leave an empty snapshot behind
             // that would hide fresh items when the topic is enabled again.
@@ -428,7 +417,7 @@ impl DigestCache {
     /// Runs once the local date changes: the day before yesterday leaves memory.
     pub fn rollover(&self) {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
-        let keep_from = self.yesterday();
+        let keep_from = Day::today().pred();
         write(&self.0.days).retain(|(_, day), _| *day >= keep_from);
         write(&self.0.latest).clear();
         self.0.generation.fetch_add(1, Ordering::AcqRel);
@@ -441,8 +430,8 @@ impl DigestCache {
         state: &AppState,
         topic: &str,
         reader: Reader,
-    ) -> Result<Option<NaiveDate>> {
-        for day in [self.today(), self.yesterday()] {
+    ) -> Result<Option<Day>> {
+        for day in [Day::today(), Day::today().pred()] {
             if !self
                 .snapshot(state, topic, day)
                 .await?
@@ -459,12 +448,10 @@ impl DigestCache {
             return Ok(cached);
         }
         let generation = self.0.generation.load(Ordering::Acquire);
-        let day = sqlx::query_scalar::<_, Option<NaiveDate>>(
+        let day = state.pool.value::<Option<Day>>(
             "SELECT MAX(items.day) FROM items JOIN topics ON topics.id = items.topic_id WHERE items.topic_id = $1 AND topics.enabled AND topics.owner_user_id IS NULL AND (NOT items.hidden OR $2)",
+            &[&topic, &include_hidden],
         )
-        .bind(topic)
-        .bind(include_hidden)
-        .fetch_one(&state.pool)
         .await?;
         // Checked under the lock: a write bumps the generation before it clears this map.
         let mut latest = write(&self.0.latest);
@@ -499,18 +486,14 @@ impl DigestCache {
             topic.is_none_or(|id| self.topics_for(reader).iter().any(|topic| topic.id == id));
         let generation = self.0.generation.load(Ordering::Acquire);
         // An administrator's counts include 𝑾's hidden photographs.
-        let counts = sqlx::query_as::<_, DayCount>(
+        let counts = state.pool.all::<DayCount>(
             "SELECT items.day, COUNT(*) AS count FROM items \
              JOIN topics ON topics.id = items.topic_id \
              WHERE ($1::text IS NULL OR items.topic_id = $1) AND topics.enabled AND (topics.visible OR $3) AND topics.owner_user_id IS NULL \
              AND (NOT items.hidden OR ($3 AND items.topic_id = $4)) \
              GROUP BY items.day ORDER BY items.day DESC LIMIT $2",
+            &[&topic, &limit, &reader.is_admin(), &crate::gallery::TOPIC_ID],
         )
-        .bind(topic)
-        .bind(limit)
-        .bind(reader.is_admin())
-        .bind(crate::gallery::TOPIC_ID)
-        .fetch_all(&state.pool)
         .await?;
         let rendered = Rendered::new(json!({ "topic": topic, "days": counts }).to_string());
         let days = Arc::new(Days { counts, rendered });
@@ -561,7 +544,7 @@ impl DigestCache {
         &self,
         state: &AppState,
         topic: Option<&str>,
-        day: Option<NaiveDate>,
+        day: Option<Day>,
         limit: usize,
         after: Option<Cursor>,
         reader: Reader,
@@ -586,7 +569,7 @@ impl DigestCache {
         }
         let body = DigestBody {
             day,
-            timezone: self.0.tz.name(),
+            timezone: clock::ZONE,
             topics: selected
                 .iter()
                 .zip(&latest)
@@ -627,7 +610,7 @@ impl DigestCache {
 
 #[derive(Serialize)]
 struct DigestBody<'a> {
-    day: Option<NaiveDate>,
+    day: Option<Day>,
     timezone: &'a str,
     topics: Vec<TopicDigest<'a>>,
 }
@@ -638,23 +621,24 @@ struct TopicDigest<'a> {
     name: &'a str,
     name_en: &'a str,
     description: &'a str,
-    latest_day: Option<NaiveDate>,
-    updated_at: Option<DateTime<Utc>>,
+    latest_day: Option<Day>,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    updated_at: Option<SystemTime>,
     revision: i64,
     total: usize,
     next: Option<String>,
     items: &'a [PublicItem],
 }
 
-async fn load(state: &AppState, topic: &str, day: NaiveDate) -> Result<Snapshot> {
+async fn load(state: &AppState, topic: &str, day: Day) -> Result<Snapshot> {
     // The revision is read first. Items committed in between only make the snapshot newer
     // than its revision, so a client that trusts the revision loads it again, instead of
     // keeping stale items under a revision that already covers the new ones.
-    let revision = sqlx::query_scalar::<_, i64>("SELECT feed_revision FROM topics WHERE id = $1")
-        .bind(topic)
-        .fetch_one(&state.pool)
+    let revision = state
+        .pool
+        .value::<i64>("SELECT feed_revision FROM topics WHERE id = $1", &[&topic])
         .await?;
-    let mut query = sqlx::QueryBuilder::new(
+    let mut query = QueryBuilder::new(
         "SELECT items.id, items.title, items.summary, items.title_en, items.summary_en, items.url, items.source, items.published_at, items.first_seen_at, items.tags, items.tags_en, items.importance, items.pinned, items.hidden, items.image, ",
     );
     let section = crate::catalog::Section::of(topic);
@@ -677,9 +661,9 @@ async fn load(state: &AppState, topic: &str, day: NaiveDate) -> Result<Snapshot>
     if topic != crate::gallery::TOPIC_ID {
         query.push(" AND NOT items.hidden");
     }
-    let mut items = query
-        .build_query_as::<PublicItem>()
-        .fetch_all(&state.pool)
+    let mut items = state
+        .pool
+        .all::<PublicItem>(query.sql(), &query.params())
         .await?;
     items.sort_unstable_by_key(|item| std::cmp::Reverse(Cursor::of(topic, item)));
     for item in &mut items {
@@ -739,7 +723,7 @@ pub(crate) async fn public_cors(request: Request, next: Next) -> Response {
 #[derive(Debug, Deserialize)]
 struct DigestQuery {
     topic: Option<String>,
-    day: Option<NaiveDate>,
+    day: Option<Day>,
     limit: Option<usize>,
     after: Option<String>,
 }
@@ -766,10 +750,12 @@ struct DaysQuery {
     limit: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, FromRow)]
-struct DayCount {
-    day: NaiveDate,
-    count: i64,
+row! {
+    #[derive(Clone, Debug, Serialize)]
+    struct DayCount {
+        day: Day,
+        count: i64,
+    }
 }
 
 /// A `/days` answer: the counts, and the body the endpoint serves for them.
@@ -778,33 +764,40 @@ struct Days {
     rendered: Rendered,
 }
 
-/// The small catalogue used by the authenticated home page. It intentionally contains
-/// only display data and aggregate counts; ownership is enforced by the query, and only `own`
-/// tells the reader which topics are theirs: the page has tabs for the site's and adds theirs.
-#[derive(Debug, Serialize, FromRow)]
-struct PersonalTopicCard {
-    id: String,
-    name: String,
-    name_en: String,
-    description: String,
-    latest_day: Option<NaiveDate>,
-    today_count: i64,
-    updated_at: Option<DateTime<Utc>>,
-    revision: i64,
-    own: bool,
+row! {
+    /// The small catalogue used by the authenticated home page. It intentionally contains
+    /// only display data and aggregate counts; ownership is enforced by the query, and only `own`
+    /// tells the reader which topics are theirs: the page has tabs for the site's and adds theirs.
+    #[derive(Debug, Serialize)]
+    struct PersonalTopicCard {
+        id: String,
+        name: String,
+        name_en: String,
+        description: String,
+        latest_day: Option<Day>,
+        today_count: i64,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        updated_at: Option<SystemTime>,
+        revision: i64,
+        own: bool,
+    }
 }
 
-#[derive(Debug, FromRow)]
-struct PersonalDayStats {
-    topic_id: String,
-    total: i64,
-    updated_at: Option<DateTime<Utc>>,
+row! {
+    #[derive(Debug)]
+    struct PersonalDayStats {
+        topic_id: String,
+        total: i64,
+        updated_at: Option<SystemTime>,
+    }
 }
 
-#[derive(Debug, FromRow)]
-struct PersonalItemsRow {
-    topic_id: String,
-    items: serde_json::Value,
+row! {
+    #[derive(Debug)]
+    struct PersonalItemsRow {
+        topic_id: String,
+        items: serde_json::Value,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -816,8 +809,8 @@ struct PersonalFeedResponse {
 
 #[derive(Debug, Serialize)]
 struct PersonalDigest {
-    day: Option<NaiveDate>,
-    timezone: String,
+    day: Option<Day>,
+    timezone: &'static str,
     topics: Vec<PersonalTopicDigest>,
 }
 
@@ -827,8 +820,9 @@ struct PersonalTopicDigest {
     name: String,
     name_en: String,
     description: String,
-    latest_day: Option<NaiveDate>,
-    updated_at: Option<DateTime<Utc>>,
+    latest_day: Option<Day>,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    updated_at: Option<SystemTime>,
     revision: i64,
     total: usize,
     next: Option<String>,
@@ -863,7 +857,7 @@ async fn topics(
     headers: HeaderMap,
 ) -> Result<Response> {
     let cache = &state.digest;
-    let today = cache.today();
+    let today = Day::today();
     let mut list = Vec::new();
     for topic in cache.topics_for(reader).iter() {
         let snapshot = cache.snapshot(&state, &topic.id, today).await?;
@@ -875,7 +869,7 @@ async fn topics(
             "description": topic.description,
             "latest_day": cache.latest_day(&state, &topic.id, reader).await?,
             "today_count": items.len(),
-            "updated_at": updated_at,
+            "updated_at": updated_at.map(clock::format_rfc3339),
         }));
     }
     let rendered = Rendered::new(json!({ "topics": list }).to_string());
@@ -952,7 +946,7 @@ async fn me_feed(
     } else {
         Vec::new()
     };
-    let mut day_counts = HashMap::<NaiveDate, i64>::new();
+    let mut day_counts = HashMap::<Day, i64>::new();
     for entry in public_days.into_iter().chain(private_days) {
         *day_counts.entry(entry.day).or_default() += entry.count;
     }
@@ -1035,7 +1029,7 @@ async fn me_feed(
         days,
         digest: PersonalDigest {
             day: selected_day,
-            timezone: state.config.timezone.name().to_owned(),
+            timezone: clock::ZONE,
             topics: digest_topics,
         },
     };
@@ -1051,7 +1045,7 @@ async fn personal_topic_cards(state: &AppState, user_id: i64) -> Result<Vec<Pers
     for topic in state.digest.topics().iter() {
         let snapshot = state
             .digest
-            .snapshot(state, &topic.id, state.digest.today())
+            .snapshot(state, &topic.id, Day::today())
             .await?;
         cards.push(PersonalTopicCard {
             id: topic.id.clone(),
@@ -1068,8 +1062,10 @@ async fn personal_topic_cards(state: &AppState, user_id: i64) -> Result<Vec<Pers
             own: false,
         });
     }
-    let personal = sqlx::query_as::<_, PersonalTopicCard>(
-        r#"
+    let personal = state
+        .pool
+        .all::<PersonalTopicCard>(
+            r#"
         SELECT
             topics.id,
             topics.name,
@@ -1090,11 +1086,9 @@ async fn personal_topic_cards(state: &AppState, user_id: i64) -> Result<Vec<Pers
                  topics.owner_user_id, topics.sort_weight, topics.created_at, topics.feed_revision
         ORDER BY topics.created_at, topics.id
         "#,
-    )
-    .bind(user_id)
-    .bind(state.digest.today())
-    .fetch_all(&state.pool)
-    .await?;
+            &[&user_id, &Day::today()],
+        )
+        .await?;
     cards.extend(personal);
     Ok(cards)
 }
@@ -1104,8 +1098,10 @@ async fn personal_days(
     user_id: i64,
     topic: Option<&str>,
 ) -> Result<Vec<DayCount>> {
-    Ok(sqlx::query_as::<_, DayCount>(
-        r#"
+    state
+        .pool
+        .all::<DayCount>(
+            r#"
         SELECT items.day, COUNT(*) AS count
         FROM items
         JOIN topics ON topics.id = items.topic_id
@@ -1117,22 +1113,21 @@ async fn personal_days(
         ORDER BY items.day DESC
         LIMIT $3
         "#,
-    )
-    .bind(user_id)
-    .bind(topic)
-    .bind(MAX_DAYS)
-    .fetch_all(&state.pool)
-    .await?)
+            &[&user_id, &topic, &MAX_DAYS],
+        )
+        .await
 }
 
 async fn personal_day_stats(
     state: &AppState,
     user_id: i64,
     topic: Option<&str>,
-    day: NaiveDate,
+    day: Day,
 ) -> Result<Vec<PersonalDayStats>> {
-    Ok(sqlx::query_as::<_, PersonalDayStats>(
-        r#"
+    state
+        .pool
+        .all::<PersonalDayStats>(
+            r#"
         SELECT items.topic_id,
                COUNT(*) AS total,
                MAX(items.first_seen_at) AS updated_at
@@ -1145,19 +1140,16 @@ async fn personal_day_stats(
           AND ($3::text IS NULL OR items.topic_id = $3)
         GROUP BY items.topic_id
         "#,
-    )
-    .bind(user_id)
-    .bind(day)
-    .bind(topic)
-    .fetch_all(&state.pool)
-    .await?)
+            &[&user_id, &day, &topic],
+        )
+        .await
 }
 
 async fn personal_items(
     state: &AppState,
     user_id: i64,
     topics: &[String],
-    day: NaiveDate,
+    day: Day,
     limit: usize,
     after: Option<Cursor>,
 ) -> Result<HashMap<String, (Vec<PublicItem>, Option<String>)>> {
@@ -1168,7 +1160,7 @@ async fn personal_items(
     // the SQL form of `Cursor`'s ordering; undated items compare as -infinity, as NULLS LAST
     // does for the ORDER BY.
     let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let rows = sqlx::query_as::<_, PersonalItemsRow>(
+    let rows = state.pool.all::<PersonalItemsRow>(
         r#"
         SELECT selected.topic_id,
                COALESCE(
@@ -1216,16 +1208,17 @@ async fn personal_items(
         ) AS item ON TRUE
         GROUP BY selected.topic_id
         "#,
+        &[
+            &topics,
+            &user_id,
+            &day,
+            &fetch,
+            &after.map(|cursor| cursor.pinned),
+            &after.and_then(|cursor| cursor.published_at),
+            &after.map(|cursor| cursor.first_seen_at),
+            &after.map(|cursor| cursor.id),
+        ],
     )
-    .bind(topics)
-    .bind(user_id)
-    .bind(day)
-    .bind(fetch)
-    .bind(after.map(|cursor| cursor.pinned))
-    .bind(after.and_then(|cursor| cursor.published_at))
-    .bind(after.map(|cursor| cursor.first_seen_at))
-    .bind(after.map(|cursor| cursor.id))
-    .fetch_all(&state.pool)
     .await?;
     let mut result = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -1265,7 +1258,7 @@ async fn feed(
     let (topics, selected) = cache.selected(query.topic.as_deref(), Reader::Public)?;
     let mut snapshots = Vec::with_capacity(selected.len() * 2);
     for &index in &selected {
-        for day in [cache.today(), cache.yesterday()] {
+        for day in [Day::today(), Day::today().pred()] {
             snapshots.push((cache.snapshot(&state, &topics[index].id, day).await?, index));
         }
     }
@@ -1283,13 +1276,13 @@ async fn feed(
     };
     let updated = entries
         .first()
-        .map_or_else(Utc::now, |(item, _)| item.first_seen_at);
+        .map_or_else(SystemTime::now, |(item, _)| item.first_seen_at);
     let mut xml = String::with_capacity(entries.len() * 700 + 400);
     let _ = write!(
         xml,
         r#"<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" xml:lang="zh-CN"><title>{}</title><id>{base}feed.xml</id><link rel="self" href="{base}feed.xml"/><link rel="alternate" href="{base}"/><updated>{}</updated>"#,
         escape(&title),
-        updated.to_rfc3339(),
+        clock::format_rfc3339(updated),
     );
     for (item, index) in &entries {
         let url = if topics[*index].id == "reads" {
@@ -1303,9 +1296,9 @@ async fn feed(
             item.id,
             escape(&item.title),
             escape(&url),
-            item.first_seen_at.to_rfc3339(),
+            clock::format_rfc3339(item.first_seen_at),
             item.published_at
-                .map(|at| format!("<published>{}</published>", at.to_rfc3339()))
+                .map(|at| format!("<published>{}</published>", clock::format_rfc3339(at)))
                 .unwrap_or_default(),
             escape(&item.source),
             escape(&topics[*index].name),
@@ -1382,18 +1375,18 @@ mod tests {
         Cursor, DigestCache, PublicItem, Rendered, Snapshot, conditional, entity_tag, escape, page,
         read, write,
     };
+    use crate::clock::{self, Day};
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use chrono::{Duration, TimeZone, Utc};
     use uuid::Uuid;
 
     const NEWS: &str = "x";
 
     #[test]
     fn rollover_expires_old_snapshots_and_rendered_bodies() {
-        let cache = DigestCache::new(chrono_tz::Asia::Shanghai);
-        let yesterday = cache.yesterday();
-        let old_day = yesterday.pred_opt().unwrap();
+        let cache = DigestCache::new();
+        let yesterday = Day::today().pred();
+        let old_day = yesterday.pred();
         write(&cache.0.days).insert(
             ("topic".into(), old_day),
             std::sync::Arc::new(Snapshot::default()),
@@ -1415,10 +1408,7 @@ mod tests {
     /// Items are told apart by `importance`; `published_at` grows with `n`, so higher `n`
     /// is newer and sorts first among unpinned items.
     fn item(n: u8, pinned: bool) -> PublicItem {
-        let base = Utc
-            .with_ymd_and_hms(2026, 9, 7, 0, 0, 0)
-            .single()
-            .expect("valid");
+        let base = clock::parse_rfc3339("2026-09-07T00:00:00Z").expect("valid");
         PublicItem {
             id: Uuid::from_u128(u128::from(n) + 1),
             title: String::new(),
@@ -1427,7 +1417,7 @@ mod tests {
             summary_en: String::new(),
             url: String::new(),
             source: String::new(),
-            published_at: Some(base + Duration::minutes(i64::from(n))),
+            published_at: Some(base + clock::MINUTE * u32::from(n)),
             first_seen_at: base,
             tags: Vec::new(),
             tags_en: Vec::new(),
@@ -1520,8 +1510,8 @@ mod tests {
         // 1 and 2 came in one run, 1 with the newest post; 0, the oldest post, came in the
         // next run.
         let mut items = (0..3).map(|n| item(n, false)).collect::<Vec<_>>();
-        items[1].published_at = items[1].published_at.map(|at| at + Duration::minutes(10));
-        items[0].first_seen_at += Duration::minutes(32);
+        items[1].published_at = items[1].published_at.map(|at| at + clock::MINUTE * 10);
+        items[0].first_seen_at += clock::MINUTE * 32;
         let order = |topic: &str| {
             let mut items = items.clone();
             items.sort_by_key(|item| std::cmp::Reverse(Cursor::of(topic, item)));

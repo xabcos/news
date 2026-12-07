@@ -4,8 +4,8 @@ use crate::{
     error::{AppError, Result},
     insight::InsightCache,
 };
+use deadpool_postgres::Pool;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashSet,
     future::Future,
@@ -16,7 +16,6 @@ use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 
-const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REDIS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
 const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -26,7 +25,7 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct AppState {
-    pub(crate) pool: PgPool,
+    pub(crate) pool: Pool,
     pub(crate) redis: Option<ConnectionManager>,
     pub(crate) http: reqwest::Client,
     /// Untrusted origins only: news images and Reads sources, see `media::origin_client`.
@@ -47,23 +46,11 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new(config: Config) -> Result<Self> {
-        run_migrations(&config).await?;
-
-        let pool = PgPoolOptions::new()
-            .max_connections(config.database_max_connections)
-            .acquire_timeout(DATABASE_ACQUIRE_TIMEOUT)
-            .after_connect(|connection, _metadata| {
-                Box::pin(async move {
-                    // Runtime queries are bounded at the database. Migrations deliberately
-                    // use a separate pool below and are not subject to this short timeout.
-                    sqlx::query("SET statement_timeout = '10s'")
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&config.database_url)
-            .await?;
+        let pool = crate::db::connect(
+            &config.database_url,
+            config.database_max_connections as usize,
+        )
+        .await?;
 
         let redis = connect_redis(&config).await?;
         let http = reqwest::Client::builder()
@@ -77,7 +64,7 @@ impl AppState {
             redis,
             http,
             origin_http,
-            digest: DigestCache::new(config.timezone),
+            digest: DigestCache::new(),
             insight: InsightCache::default(),
             config: Arc::new(config),
             in_flight: Arc::default(),
@@ -112,21 +99,6 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-async fn run_migrations(config: &Config) -> Result<()> {
-    let migrator = sqlx::migrate::Migrator::new(std::path::Path::new("migrations")).await?;
-    // Schema changes can legitimately exceed the runtime statement timeout. A dedicated
-    // one-connection pool also prevents migrations from consuming application capacity.
-    let migration_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(DATABASE_ACQUIRE_TIMEOUT)
-        .connect(&config.database_url)
-        .await?;
-    let result = migrator.run(&migration_pool).await;
-    migration_pool.close().await;
-    result?;
-    Ok(())
 }
 
 async fn connect_redis(config: &Config) -> Result<Option<ConnectionManager>> {

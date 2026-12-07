@@ -8,12 +8,14 @@ use super::{
     revise,
 };
 use crate::{
+    clock,
+    db::{Db, FromRow, row},
     error::{AppError, Result},
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, time::SystemTime};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 /// An article is revised once 影视 has this many new stories about its work, and these days have
@@ -21,17 +23,18 @@ use uuid::Uuid;
 const FRESH_STORIES: i64 = 5;
 const REVISE_AFTER_DAYS: i32 = 3;
 
-/// A work an article explains.
-#[derive(sqlx::FromRow)]
-struct Work {
-    /// Its key in 影视 (`catalog::work_key`).
-    key: String,
-    kind: String,
-    name: String,
-    name_en: String,
-    creator: String,
-    /// The guide 影视 wrote from the sources it read, when it knows the work.
-    guide: Option<Value>,
+row! {
+    /// A work an article explains.
+    struct Work {
+        /// Its key in 影视 (`catalog::work_key`).
+        key: String,
+        kind: String,
+        name: String,
+        name_en: String,
+        creator: String,
+        /// The guide 影视 wrote from the sources it read, when it knows the work.
+        guide: Option<Value>,
+    }
 }
 
 impl Work {
@@ -75,25 +78,40 @@ impl Work {
 }
 
 /// An article to revise, as it reads now, with its work.
-#[derive(sqlx::FromRow)]
 struct Due {
     id: Uuid,
     title: String,
     body: String,
     revision: i32,
     cover: Option<Uuid>,
-    updated_at: DateTime<Utc>,
+    updated_at: SystemTime,
     entry: Uuid,
-    #[sqlx(flatten)]
     work: Work,
 }
 
-/// What `next` chose: 影视's entry for the work, and its article with the revision read, if any.
-#[derive(sqlx::FromRow)]
-struct Next {
-    entry: Uuid,
-    article: Option<Uuid>,
-    revision: Option<i32>,
+/// The work's columns are in the same row.
+impl FromRow for Due {
+    fn from_row(row: &Row) -> std::result::Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            revision: row.try_get("revision")?,
+            cover: row.try_get("cover")?,
+            updated_at: row.try_get("updated_at")?,
+            entry: row.try_get("entry")?,
+            work: Work::from_row(row)?,
+        })
+    }
+}
+
+row! {
+    /// What `next` chose: 影视's entry for the work, and its article with the revision read, if any.
+    struct Next {
+        entry: Uuid,
+        article: Option<Uuid>,
+        revision: Option<i32>,
+    }
 }
 
 /// Explains the work 影视 discusses most, or revises its explanation; nothing while no work is
@@ -101,7 +119,7 @@ struct Next {
 pub(super) async fn write(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
 ) -> Result<Option<Uuid>> {
     let Some(next) = next(state, author).await? else {
         return Ok(None);
@@ -111,12 +129,13 @@ pub(super) async fn write(
             .await
             .map(Some);
     }
-    let work: Work = sqlx::query_as(
-        "SELECT key, kind, name, name_en, creator, guide FROM catalog_entries WHERE id = $1",
-    )
-    .bind(next.entry)
-    .fetch_one(&state.pool)
-    .await?;
+    let work: Work = state
+        .pool
+        .one(
+            "SELECT key, kind, name, name_en, creator, guide FROM catalog_entries WHERE id = $1",
+            &[&next.entry],
+        )
+        .await?;
     let mut found = look(
         state,
         Line::Film,
@@ -151,8 +170,10 @@ pub(super) async fn write(
 /// revision, `REVISE_AFTER_DAYS` ago at least. The most stories go first, then the most reviews
 /// and posts.
 async fn next(state: &AppState, author: i64) -> Result<Option<Next>> {
-    Ok(sqlx::query_as(
-        "SELECT e.id AS entry, a.id AS article, a.revision FROM catalog_entries e
+    state
+        .pool
+        .optional(
+            "SELECT e.id AS entry, a.id AS article, a.revision FROM catalog_entries e
          JOIN topics t ON t.id = e.topic_id AND t.enabled
          JOIN catalog_items c ON c.entry_id = e.id
          JOIN items i ON i.id = c.item_id AND NOT i.hidden
@@ -168,45 +189,39 @@ async fn next(state: &AppState, author: i64) -> Result<Option<Next>> {
          ORDER BY count(*) DESC, count(*) FILTER (WHERE c.role <> 'news') DESC,
                   max(i.first_seen_at) DESC
          LIMIT 1",
-    )
-    .bind(author)
-    .bind(REVISE_AFTER_DAYS)
-    .bind(FRESH_STORIES)
-    .fetch_optional(&state.pool)
-    .await?)
+            &[&author, &REVISE_AFTER_DAYS, &FRESH_STORIES],
+        )
+        .await
 }
 
 /// The article `next` chose, unless it was saved since.
 async fn due(state: &AppState, id: Uuid, revision: i32) -> Result<Due> {
-    sqlx::query_as(
-        "SELECT a.id, a.title, a.body, a.revision, a.cover, a.updated_at, e.id AS entry,
-                e.key, e.kind, e.name, e.name_en, e.creator, e.guide
-         FROM articles a JOIN catalog_entries e ON e.topic_id = 'movie' AND e.key = a.subject
-         WHERE a.id = $1 AND a.revision = $2",
-    )
-    .bind(id)
-    .bind(revision)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Conflict("解说刚被改过".into()))
+    state
+        .pool
+        .optional(
+            "SELECT a.id, a.title, a.body, a.revision, a.cover, a.updated_at, e.id AS entry,
+                    e.key, e.kind, e.name, e.name_en, e.creator, e.guide
+             FROM articles a JOIN catalog_entries e ON e.topic_id = 'movie' AND e.key = a.subject
+             WHERE a.id = $1 AND a.revision = $2",
+            &[&id, &revision],
+        )
+        .await?
+        .ok_or_else(|| AppError::Conflict("解说刚被改过".into()))
 }
 
 /// The article revised with what came out since: 影视's new stories about the work, and both
 /// searches. Its figures and its cover stay.
 async fn revised(state: &AppState, due: Due) -> Result<Uuid> {
-    let stories: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT i.title, i.summary, i.url FROM items i JOIN catalog_items c ON c.item_id = i.id
-         WHERE c.entry_id = $1 AND NOT i.hidden AND i.first_seen_at > $2
-         ORDER BY i.first_seen_at DESC LIMIT 24",
-    )
-    .bind(due.entry)
-    .bind(due.updated_at)
-    .fetch_all(&state.pool)
-    .await?;
-    let last = due
-        .updated_at
-        .with_timezone(&state.config.timezone)
-        .format("%Y-%m-%d");
+    let stories: Vec<(String, String, String)> = state
+        .pool
+        .all(
+            "SELECT i.title, i.summary, i.url FROM items i JOIN catalog_items c ON c.item_id = i.id
+             WHERE c.entry_id = $1 AND NOT i.hidden AND i.first_seen_at > $2
+             ORDER BY i.first_seen_at DESC LIMIT 24",
+            &[&due.entry, &due.updated_at],
+        )
+        .await?;
+    let last = clock::format_beijing(due.updated_at, "%Y-%m-%d");
     let input = format!(
         "{}\n这篇解说上次修订于 {last}，重点找那之后的新资料，以及当时还缺的完整剧情和结局。",
         due.work.describe()

@@ -6,7 +6,7 @@ use crate::{
 };
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use url::Url;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -19,7 +19,7 @@ pub(super) struct Source {
     pub language: String,
     pub body: String,
     pub images: Vec<super::full_text::Image>,
-    pub published_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub published_at: Option<SystemTime>,
 }
 
 pub(super) async fn fetch(state: &AppState, value: &str) -> Result<Source> {
@@ -655,8 +655,8 @@ mod tests {
             assert!(source.body.contains("original observation"));
             assert!(!source.body.contains("recommendation"));
             assert_eq!(
-                source.published_at.unwrap().to_rfc3339(),
-                "2026-09-22T10:00:00+00:00"
+                crate::clock::format_rfc3339(source.published_at.unwrap()),
+                "2026-09-22T10:00:00Z"
             );
         }
     }

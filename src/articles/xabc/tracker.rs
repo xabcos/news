@@ -11,21 +11,23 @@ use super::{
     listed, log, look, photographed, pick, publish, revise, uploaded,
 };
 use crate::{
+    clock::{HOUR, ZONE, format_beijing},
+    db::{Db, row},
     error::{AppError, Result},
     media,
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write,
     sync::{Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 use uuid::Uuid;
 
 /// An event written about waits this long before it is again, so the biggest has four turns a
 /// day at most and the others get theirs.
-const WAIT_HOURS: i64 = 6;
+const WAIT_HOURS: u32 = 6;
 /// The scouts hear of the events followed in these last days, so that a development lands in
 /// the article its event has, and of every event taken back, so that it stays out.
 const TRACKED_DAYS: i32 = 30;
@@ -36,27 +38,29 @@ const COVER_PAGES: usize = 8;
 
 /// Events whose article had nothing new to take, and when it was asked: they wait as if brought
 /// up to date then. Kept in the process; after a restart they are looked at again.
-static CHECKED: Mutex<BTreeMap<String, DateTime<Utc>>> = Mutex::new(BTreeMap::new());
+static CHECKED: Mutex<BTreeMap<String, SystemTime>> = Mutex::new(BTreeMap::new());
 
-/// An event XABC follows, or followed until an administrator took its article back.
-#[derive(sqlx::FromRow)]
-struct Tracked {
-    event: String,
-    title: String,
-    published: bool,
-    updated_at: DateTime<Utc>,
+row! {
+    /// An event XABC follows, or followed until an administrator took its article back.
+    struct Tracked {
+        event: String,
+        title: String,
+        published: bool,
+        updated_at: SystemTime,
+    }
 }
 
-/// An article to bring up to date, as it reads now.
-#[derive(sqlx::FromRow)]
-struct Due {
-    id: Uuid,
-    title: String,
-    body: String,
-    revision: i32,
-    cover: Option<Uuid>,
-    published: bool,
-    updated_at: DateTime<Utc>,
+row! {
+    /// An article to bring up to date, as it reads now.
+    struct Due {
+        id: Uuid,
+        title: String,
+        body: String,
+        revision: i32,
+        cover: Option<Uuid>,
+        published: bool,
+        updated_at: SystemTime,
+    }
 }
 
 /// Follows the hottest event with something new, in a new article or in the one it has; none
@@ -64,25 +68,21 @@ struct Due {
 pub(super) async fn write(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
 ) -> Result<Option<Uuid>> {
     let tracked = tracked(state, Some(TRACKED_DAYS)).await?;
-    let now = Utc::now();
-    let input = format!(
-        "{}{HOT}{}",
-        clock(state),
-        scouting(&tracked, |time| at(state, time))
-    );
+    let now = SystemTime::now();
+    let input = format!("{}{HOT}{}", clock(), scouting(&tracked, at));
     let mut found = look(state, Line::Tracker, SEARCHING, &input, &HashSet::new()).await;
     if found.answered == 0 {
         return Err(AppError::Internal("两路检索都失败了".into()));
     }
     // An event waits while its article is taken back, after it was written about, and after it
     // had nothing new to take.
-    let wait = chrono::Duration::hours(WAIT_HOURS);
+    let wait = HOUR * WAIT_HOURS;
     let mut passed: HashSet<String> = tracked
         .iter()
-        .filter(|tracked| !tracked.published || now - tracked.updated_at < wait)
+        .filter(|tracked| !tracked.published || tracked.updated_at + wait > now)
         .map(|tracked| tracked.event.clone())
         .collect();
     passed.extend(checked(now - wait));
@@ -98,13 +98,9 @@ pub(super) async fn write(
 /// to take. The scouts hear of every event followed, however long ago, so that one named months
 /// later lands in its article.
 pub(super) async fn named(state: &AppState, author: i64, name: &str) -> Result<Option<Uuid>> {
-    let since = Utc::now();
+    let since = SystemTime::now();
     let tracked = tracked(state, None).await?;
-    let input = format!(
-        "{}{}{NAMED}{name}",
-        clock(state),
-        scouting(&tracked, |time| at(state, time))
-    );
+    let input = format!("{}{}{NAMED}{name}", clock(), scouting(&tracked, at));
     let mut found = look(state, Line::Tracker, SEARCHING, &input, &HashSet::new()).await;
     let event;
     (event, found.finds) = pick(
@@ -119,28 +115,27 @@ pub(super) async fn named(state: &AppState, author: i64, name: &str) -> Result<O
 /// The events followed in the last `days` days, or ever, and every event taken back, the one
 /// brought up to date last first.
 async fn tracked(state: &AppState, days: Option<i32>) -> Result<Vec<Tracked>> {
-    Ok(sqlx::query_as(
-        "SELECT subject AS event, title, status = 'published' AS published, updated_at FROM articles
-         WHERE kind = 'event'
-           AND (status <> 'published' OR $1::int IS NULL
-                OR updated_at > now() - make_interval(days => $1))
-         ORDER BY updated_at DESC",
-    )
-    .bind(days)
-    .fetch_all(&state.pool)
-    .await?)
+    state
+        .pool
+        .all(
+            "SELECT subject AS event, title, status = 'published' AS published, updated_at FROM articles
+             WHERE kind = 'event'
+               AND (status <> 'published' OR $1::int IS NULL
+                    OR updated_at > now() - make_interval(days => $1))
+             ORDER BY updated_at DESC",
+            &[&days],
+        )
+        .await
 }
 
 /// A time as the scouts and the writer read it, in the site's time zone.
-fn at(state: &AppState, time: DateTime<Utc>) -> impl std::fmt::Display + use<> {
-    time.with_timezone(&state.config.timezone)
-        .format("%Y-%m-%d %H:%M")
+fn at(time: SystemTime) -> String {
+    format_beijing(time, "%Y-%m-%d %H:%M")
 }
 
 /// Now, as the scouts and the writer hear it.
-fn clock(state: &AppState) -> String {
-    let zone = state.config.timezone;
-    format!("现在是 {}（{}）。\n", at(state, Utc::now()), zone.name())
+fn clock() -> String {
+    format!("现在是 {}（{ZONE}）。\n", at(SystemTime::now()))
 }
 
 /// Writes about the event from the finds about it, or brings the article it has up to date:
@@ -149,19 +144,20 @@ fn clock(state: &AppState) -> String {
 async fn follow(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
     event: String,
     mut found: Found,
-    wait: Option<chrono::Duration>,
+    wait: Option<Duration>,
 ) -> Result<Option<Uuid>> {
-    let material = format!("{}事件：{event}\n", clock(state));
-    let due: Option<Due> = sqlx::query_as(
-        "SELECT id, title, body, revision, cover, status = 'published' AS published, updated_at
-         FROM articles WHERE kind = 'event' AND subject = $1",
-    )
-    .bind(&event)
-    .fetch_optional(&state.pool)
-    .await?;
+    let material = format!("{}事件：{event}\n", clock());
+    let due: Option<Due> = state
+        .pool
+        .optional(
+            "SELECT id, title, body, revision, cover, status = 'published' AS published, updated_at
+             FROM articles WHERE kind = 'event' AND subject = $1",
+            &[&event],
+        )
+        .await?;
     let Some(due) = due else {
         let material = format!("{material}线索：\n{}", listed(&found.finds));
         let drafted = photographed(draft(state, WRITING, &material, &[]).await?);
@@ -176,7 +172,7 @@ async fn follow(
         return Ok(Some(id));
     };
     // An administrator may have saved or taken back the article while the scouts searched.
-    if !due.published || wait.is_some_and(|wait| Utc::now() - due.updated_at < wait) {
+    if !due.published || wait.is_some_and(|wait| due.updated_at + wait > SystemTime::now()) {
         return Ok(None);
     }
     // The article's links were checked when it went out.
@@ -184,7 +180,7 @@ async fn follow(
     let (body, kept) = figures(&due.body);
     let material = format!(
         "{material}这篇追踪上次更新于 {}，现有全文：\n标题：{}\n\n{body}\n\n最新的线索：\n{}",
-        at(state, due.updated_at),
+        at(due.updated_at),
         due.title,
         listed(&found.finds)
     );
@@ -209,7 +205,7 @@ async fn follow(
         CHECKED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(event, Utc::now());
+            .insert(event, SystemTime::now());
         return Ok(None);
     }
     found.known.extend(drafted.cited);
@@ -237,7 +233,7 @@ async fn follow(
 
 /// What the scouts hear of the events XABC follows, by their keys with when each was last
 /// brought up to date, and of the events taken back.
-fn scouting<T: std::fmt::Display>(tracked: &[Tracked], at: impl Fn(DateTime<Utc>) -> T) -> String {
+fn scouting<T: std::fmt::Display>(tracked: &[Tracked], at: impl Fn(SystemTime) -> T) -> String {
     let mut input = String::new();
     let (followed, dropped): (Vec<&Tracked>, Vec<&Tracked>) =
         tracked.iter().partition(|tracked| tracked.published);
@@ -297,7 +293,7 @@ async fn cover_from(state: &AppState, finds: &[(Scout, Find)]) -> Option<Picture
 }
 
 /// The events found with nothing new to take since `after`; older marks go.
-fn checked(after: DateTime<Utc>) -> Vec<String> {
+fn checked(after: SystemTime) -> Vec<String> {
     let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
     checked.retain(|_, at| *at > after);
     checked.keys().cloned().collect()
@@ -340,6 +336,7 @@ const REVISING: &str = "- 这次是更新：输入里有这篇追踪的现有全
 mod tests {
     use super::super::{Find, Scout, key};
     use super::*;
+    use crate::clock::{format_utc, parse_rfc3339};
 
     fn find(scout: Scout, event: &str, points: &str) -> (Scout, Find) {
         (
@@ -416,12 +413,8 @@ mod tests {
 
     #[test]
     fn the_scouts_hear_the_events_followed_and_those_taken_back() {
-        let at = |time: DateTime<Utc>| time.format("%m-%d %H:%M");
-        let time = |hour: u32| {
-            DateTime::parse_from_rfc3339(&format!("2026-10-31T{hour:02}:00:00Z"))
-                .unwrap()
-                .to_utc()
-        };
+        let at = |time: SystemTime| format_utc(time, "%m-%d %H:%M");
+        let time = |hour: u32| parse_rfc3339(&format!("2026-10-31T{hour:02}:00:00Z")).unwrap();
         let tracked = [
             Tracked {
                 event: "binance-hack-2026-10".into(),
@@ -449,13 +442,13 @@ mod tests {
 
     #[test]
     fn an_event_with_nothing_new_waits_and_then_is_looked_at_again() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         CHECKED
             .lock()
             .unwrap()
-            .extend([("old".to_owned(), now - chrono::Duration::hours(7))]);
+            .extend([("old".to_owned(), now - HOUR * 7)]);
         CHECKED.lock().unwrap().insert("fresh".into(), now);
-        let waiting = checked(now - chrono::Duration::hours(WAIT_HOURS));
+        let waiting = checked(now - HOUR * WAIT_HOURS);
         assert!(waiting.contains(&"fresh".to_owned()) && !waiting.contains(&"old".to_owned()));
         assert!(!CHECKED.lock().unwrap().contains_key("old"));
     }

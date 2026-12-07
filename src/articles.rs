@@ -18,6 +18,8 @@ mod tests;
 
 use crate::{
     auth::{self, User},
+    clock::{self, Day},
+    db::{Db, FromRow, QueryBuilder, row},
     digest::unchanged,
     error::{ApiJson, AppError, Result},
     state::AppState,
@@ -30,12 +32,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use bytes::BytesMut;
+use deadpool_postgres::Pool;
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool};
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error, time::SystemTime};
+use tokio_postgres::{
+    Row,
+    error::SqlState,
+    types::{FromSql, IsNull, ToSql, Type, accepts, to_sql_checked},
+};
 use uuid::Uuid;
 
 /// Articles a Pro author or an administrator may start in a day, by the site's date.
@@ -95,9 +102,8 @@ pub(crate) fn reviews_label(en: bool) -> &'static str {
 
 /// What an article is, as `articles.kind` keeps it: one of 分享, or of a line that gives it a
 /// subject (`articles.subject`), which one article has, though a question may be asked twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-#[sqlx(type_name = "text", rename_all = "lowercase")]
 enum Kind {
     /// 分享, which readers, XABC and XAI write: no subject.
     Share,
@@ -115,6 +121,49 @@ enum Kind {
     Question,
     /// A chapter of the Codex & Claude handbook: its key (`handbook::CHAPTERS`).
     Chapter,
+}
+
+/// `articles.kind` keeps a kind as the word it serializes as.
+impl ToSql for Kind {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn Error + Sync + Send>> {
+        match self {
+            Self::Share => "share",
+            Self::Film => "film",
+            Self::Person => "person",
+            Self::Event => "event",
+            Self::Product => "product",
+            Self::Question => "question",
+            Self::Chapter => "chapter",
+        }
+        .to_sql(ty, out)
+    }
+
+    accepts!(TEXT, VARCHAR);
+    to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for Kind {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> std::result::Result<Self, Box<dyn Error + Sync + Send>> {
+        Ok(match <&str>::from_sql(ty, raw)? {
+            "share" => Self::Share,
+            "film" => Self::Film,
+            "person" => Self::Person,
+            "event" => Self::Event,
+            "product" => Self::Product,
+            "question" => Self::Question,
+            "chapter" => Self::Chapter,
+            other => return Err(format!("unknown article kind: {other}").into()),
+        })
+    }
+
+    accepts!(TEXT, VARCHAR);
 }
 
 /// The section's name, in the page's language.
@@ -165,23 +214,27 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(pages::router())
 }
 
-/// An article in the author's list or the review queue.
-#[derive(FromRow, Serialize)]
-struct Listed {
-    id: Uuid,
-    title: String,
-    author: String,
-    status: String,
-    /// Why it waits for an administrator, when it does.
-    held: Option<String>,
-    revision: i32,
-    views: i64,
-    updated_at: DateTime<Utc>,
-    published_at: Option<DateTime<Utc>>,
-    kind: Kind,
-    /// Whether XABC brings it up to date when an administrator asks (`xabc::updated`): a 时代
-    /// profile, a research or 分享, while it is public.
-    updatable: bool,
+row! {
+    /// An article in the author's list or the review queue.
+    #[derive(Serialize)]
+    struct Listed {
+        id: Uuid,
+        title: String,
+        author: String,
+        status: String,
+        /// Why it waits for an administrator, when it does.
+        held: Option<String>,
+        revision: i32,
+        views: i64,
+        #[serde(with = "crate::clock::rfc3339")]
+        updated_at: SystemTime,
+        #[serde(default, with = "crate::clock::rfc3339::option")]
+        published_at: Option<SystemTime>,
+        kind: Kind,
+        /// Whether XABC brings it up to date when an administrator asks (`xabc::updated`): a 时代
+        /// profile, a research or 分享, while it is public.
+        updatable: bool,
+    }
 }
 
 const LISTED: &str = "SELECT a.id, a.title, w.name AS author, a.status, a.held, a.revision, a.views, a.updated_at, a.published_at, a.kind,
@@ -210,7 +263,7 @@ impl Search {
     }
 
     /// Orders a list newest first by `newest`, after the articles whose titles hold every word.
-    fn order(&self, query: &mut sqlx::QueryBuilder<sqlx::Postgres>, newest: &str) {
+    fn order(&self, query: &mut QueryBuilder<'_>, newest: &str) {
         query.push(" ORDER BY ");
         if !self.is_empty() {
             query
@@ -222,7 +275,7 @@ impl Search {
     }
 
     /// Narrows `query`, already filtering, to the articles holding every word.
-    fn narrow(&self, query: &mut sqlx::QueryBuilder<sqlx::Postgres>) {
+    fn narrow(&self, query: &mut QueryBuilder<'_>) {
         if !self.is_empty() {
             query
                 .push(" AND concat_ws(' ', a.title, a.excerpt) ILIKE ALL(")
@@ -233,7 +286,7 @@ impl Search {
 }
 
 /// An article as its author edits it.
-#[derive(FromRow, Serialize)]
+#[derive(Serialize)]
 struct Draft {
     id: Uuid,
     title: String,
@@ -242,20 +295,40 @@ struct Draft {
     status: String,
     revision: i32,
     views: i64,
-    updated_at: DateTime<Utc>,
-    published_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::rfc3339")]
+    updated_at: SystemTime,
+    #[serde(default, with = "crate::clock::rfc3339::option")]
+    published_at: Option<SystemTime>,
     /// Where each of its pictures is stored, which text copied out of the editor carries; read
     /// only when the editor opens it.
-    #[sqlx(skip)]
     images: HashMap<Uuid, String>,
 }
 
-#[derive(FromRow, Serialize)]
-struct Uploaded {
-    id: Uuid,
-    url: String,
-    width: i32,
-    height: i32,
+impl FromRow for Draft {
+    fn from_row(row: &Row) -> std::result::Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            title: row.try_get("title")?,
+            body: row.try_get("body")?,
+            cover: row.try_get("cover")?,
+            status: row.try_get("status")?,
+            revision: row.try_get("revision")?,
+            views: row.try_get("views")?,
+            updated_at: row.try_get("updated_at")?,
+            published_at: row.try_get("published_at")?,
+            images: HashMap::new(),
+        })
+    }
+}
+
+row! {
+    #[derive(Serialize)]
+    struct Uploaded {
+        id: Uuid,
+        url: String,
+        width: i32,
+        height: i32,
+    }
 }
 
 #[derive(Deserialize)]
@@ -299,19 +372,23 @@ struct Review {
 /// The signed-in reader's pen name, whether they have a key, and their articles, newest edit
 /// first; their research is 调研's.
 async fn mine(State(state): State<AppState>, user: User) -> Result<Json<Value>> {
-    let (name, key): (Option<String>, bool) = sqlx::query_as(
-        "SELECT w.name, u.key_hash IS NOT NULL
-         FROM users u LEFT JOIN authors w ON w.user_id = u.id WHERE u.id = $1",
-    )
-    .bind(user.id)
-    .fetch_one(&state.pool)
-    .await?;
-    let mut articles: Vec<Listed> = sqlx::QueryBuilder::new(LISTED)
-        .push(" WHERE a.kind <> 'question' AND a.author_id = ")
-        .push_bind(user.id)
-        .push(" ORDER BY a.updated_at DESC, a.id DESC")
-        .build_query_as()
-        .fetch_all(&state.pool)
+    let (name, key): (Option<String>, bool) = state
+        .pool
+        .one(
+            "SELECT w.name, u.key_hash IS NOT NULL
+             FROM users u LEFT JOIN authors w ON w.user_id = u.id WHERE u.id = $1",
+            &[&user.id],
+        )
+        .await?;
+    let mut articles: Vec<Listed> = state
+        .pool
+        .all(
+            &format!(
+                "{LISTED} WHERE a.kind <> 'question' AND a.author_id = $1
+                 ORDER BY a.updated_at DESC, a.id DESC"
+            ),
+            &[&user.id],
+        )
         .await?;
     // An author isn't told why an article waits: it would help word around the review.
     for article in &mut articles {
@@ -332,20 +409,21 @@ async fn name(
     ApiJson(request): ApiJson<Name>,
 ) -> Result<Json<Value>> {
     let name = pen_name(&request.name)?;
-    sqlx::query(
-        "INSERT INTO authors (user_id, name) VALUES ($1, $2)
-         ON CONFLICT (user_id) DO UPDATE SET name = EXCLUDED.name",
-    )
-    .bind(user.id)
-    .bind(&name)
-    .execute(&state.pool)
-    .await
-    .map_err(|error| match &error {
-        sqlx::Error::Database(database) if database.is_unique_violation() => {
-            AppError::Conflict("这个笔名已经有人用了".into())
-        }
-        _ => error.into(),
-    })?;
+    state
+        .pool
+        .run(
+            "INSERT INTO authors (user_id, name) VALUES ($1, $2)
+             ON CONFLICT (user_id) DO UPDATE SET name = EXCLUDED.name",
+            &[&user.id, &name],
+        )
+        .await
+        .map_err(|error| {
+            if error.sql_state() == Some(&SqlState::UNIQUE_VIOLATION) {
+                AppError::Conflict("这个笔名已经有人用了".into())
+            } else {
+                error
+            }
+        })?;
     Ok(Json(json!({ "id": user.id, "name": name })))
 }
 
@@ -359,17 +437,17 @@ async fn create(
         return Err(AppError::Conflict("账户已切换，请刷新页面".into()));
     }
     let content = checked(&content.title, &content.body, None)?;
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
     // A key writes as an ordinary author, so what the account may start follows its own role.
-    let (admin, settled): (bool, bool) = sqlx::query_as(
-        "SELECT u.role = 'admin', u.created_at <= now() - make_interval(days => $2)
-         FROM authors w JOIN users u ON u.id = w.user_id WHERE w.user_id = $1",
-    )
-    .bind(user.id)
-    .bind(SETTLED_DAYS)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::Conflict("请先在工作台设置笔名".into()))?;
+    let (admin, settled): (bool, bool) = tx
+        .optional(
+            "SELECT u.role = 'admin', u.created_at <= now() - make_interval(days => $2)
+             FROM authors w JOIN users u ON u.id = w.user_id WHERE w.user_id = $1",
+            &[&user.id, &SETTLED_DAYS],
+        )
+        .await?
+        .ok_or_else(|| AppError::Conflict("请先在工作台设置笔名".into()))?;
     let trusted = admin || user.is_pro();
     if !trusted && !settled {
         return Err(AppError::Forbidden(
@@ -381,24 +459,20 @@ async fn create(
     } else {
         FREE_DAILY_ARTICLES
     };
-    take(
-        &mut *tx,
-        user.id,
-        state.digest.today(),
-        Quota::Articles(limit),
-    )
-    .await?;
-    let article: Draft = sqlx::query_as(
-        "INSERT INTO articles (id, author_id, title, body, excerpt) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, title, body, cover, status, revision, views, updated_at, published_at",
-    )
-    .bind(Uuid::new_v4())
-    .bind(user.id)
-    .bind(&content.title)
-    .bind(&content.body)
-    .bind(&content.excerpt)
-    .fetch_one(&mut *tx)
-    .await?;
+    take(&tx, user.id, Day::today(), Quota::Articles(limit)).await?;
+    let article: Draft = tx
+        .one(
+            "INSERT INTO articles (id, author_id, title, body, excerpt) VALUES ($1, $2, $3, $4, $5)
+             RETURNING id, title, body, cover, status, revision, views, updated_at, published_at",
+            &[
+                &Uuid::new_v4(),
+                &user.id,
+                &content.title,
+                &content.body,
+                &content.excerpt,
+            ],
+        )
+        .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(article)))
 }
@@ -409,14 +483,15 @@ async fn edit(
     Path(id): Path<String>,
 ) -> Result<Json<Draft>> {
     let mut article = owned(&state, &user, &id).await?;
-    article.images = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, url FROM article_images WHERE article_id = $1",
-    )
-    .bind(article.id)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .collect();
+    article.images = state
+        .pool
+        .all::<(Uuid, String)>(
+            "SELECT id, url FROM article_images WHERE article_id = $1",
+            &[&article.id],
+        )
+        .await?
+        .into_iter()
+        .collect();
     Ok(Json(article))
 }
 
@@ -431,30 +506,34 @@ async fn save(
 ) -> Result<Json<Value>> {
     let id = parse(&id)?;
     let content = checked(&request.title, &request.body, request.cover)?;
-    let saved: Option<(String, i32, DateTime<Utc>)> = sqlx::query_as(
-        "UPDATE articles SET title = $4, body = $5, excerpt = $6, cover = $7,
-             revision = revision + 1, updated_at = now(),
-             status = CASE WHEN $8 THEN status WHEN status = 'pending' THEN 'draft'
-                           WHEN status = 'published' THEN 'pending' ELSE status END
-         WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $8) AND revision = $3
-         RETURNING status, revision, updated_at",
-    )
-    .bind(id)
-    .bind(user.id)
-    .bind(request.revision)
-    .bind(&content.title)
-    .bind(&content.body)
-    .bind(&content.excerpt)
-    .bind(content.cover)
-    .bind(user.is_admin())
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| match &error {
-        sqlx::Error::Database(database) if database.is_foreign_key_violation() => {
-            AppError::BadRequest("封面要用这篇文章里上传的图片".into())
-        }
-        _ => error.into(),
-    })?;
+    let saved: Option<(String, i32, SystemTime)> = state
+        .pool
+        .optional(
+            "UPDATE articles SET title = $4, body = $5, excerpt = $6, cover = $7,
+                 revision = revision + 1, updated_at = now(),
+                 status = CASE WHEN $8 THEN status WHEN status = 'pending' THEN 'draft'
+                               WHEN status = 'published' THEN 'pending' ELSE status END
+             WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $8) AND revision = $3
+             RETURNING status, revision, updated_at",
+            &[
+                &id,
+                &user.id,
+                &request.revision,
+                &content.title,
+                &content.body,
+                &content.excerpt,
+                &content.cover,
+                &user.is_admin(),
+            ],
+        )
+        .await
+        .map_err(|error| {
+            if error.sql_state() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+                AppError::BadRequest("封面要用这篇文章里上传的图片".into())
+            } else {
+                error
+            }
+        })?;
     let (mut status, revision, updated_at) = match saved {
         Some(saved) => saved,
         None => return Err(stale(&state, &user, id).await),
@@ -462,9 +541,11 @@ async fn save(
     if status == "pending" && !user.is_admin() {
         status = check::settled(&state, id, revision).await?.0;
     }
-    Ok(Json(
-        json!({ "status": status, "revision": revision, "updated_at": updated_at }),
-    ))
+    Ok(Json(json!({
+        "status": status,
+        "revision": revision,
+        "updated_at": clock::format_rfc3339(updated_at),
+    })))
 }
 
 /// Sends a draft to review, which the AI gives at once; an administrator's own goes straight
@@ -487,26 +568,26 @@ async fn submit(
     } else {
         "pending"
     };
-    let submitted: Option<(String, i32, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "UPDATE articles SET status = $4,
-             published_at = CASE WHEN $4 = 'published' THEN COALESCE(published_at, now()) ELSE published_at END
-         WHERE id = $1 AND author_id = $2 AND revision = $3 AND status = 'draft'
-         RETURNING status, revision, published_at",
-    )
-    .bind(article.id)
-    .bind(user.id)
-    .bind(request.revision)
-    .bind(status)
-    .fetch_optional(&state.pool)
-    .await?;
+    let submitted: Option<(String, i32, Option<SystemTime>)> = state
+        .pool
+        .optional(
+            "UPDATE articles SET status = $4,
+                 published_at = CASE WHEN $4 = 'published' THEN COALESCE(published_at, now()) ELSE published_at END
+             WHERE id = $1 AND author_id = $2 AND revision = $3 AND status = 'draft'
+             RETURNING status, revision, published_at",
+            &[&article.id, &user.id, &request.revision, &status],
+        )
+        .await?;
     let (mut status, revision, mut published_at) =
         submitted.ok_or_else(|| AppError::Conflict("文章已修改或已提交，请刷新后再试".into()))?;
     if status == "pending" {
         (status, published_at) = check::settled(&state, article.id, revision).await?;
     }
-    Ok(Json(
-        json!({ "status": status, "revision": revision, "published_at": published_at }),
-    ))
+    Ok(Json(json!({
+        "status": status,
+        "revision": revision,
+        "published_at": published_at.map(clock::format_rfc3339),
+    })))
 }
 
 async fn remove(
@@ -514,13 +595,14 @@ async fn remove(
     user: User,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let deleted = sqlx::query("DELETE FROM articles WHERE id = $1 AND (author_id = $2 OR $3)")
-        .bind(parse(&id)?)
-        .bind(user.id)
-        .bind(user.is_admin())
-        .execute(&state.pool)
+    let deleted = state
+        .pool
+        .run(
+            "DELETE FROM articles WHERE id = $1 AND (author_id = $2 OR $3)",
+            &[&parse(&id)?, &user.id, &user.is_admin()],
+        )
         .await?;
-    if deleted.rows_affected() == 0 {
+    if deleted == 0 {
         return Err(missing());
     }
     Ok(StatusCode::NO_CONTENT)
@@ -542,21 +624,20 @@ async fn upload(
         }
     })?;
     let (content_type, (width, height)) = image_kind(&bytes)?;
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM articles WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $3))",
-    )
-    .bind(article)
-    .bind(user.id)
-    .bind(user.is_admin())
-    .fetch_one(&state.pool)
-    .await?
+    if !state
+        .pool
+        .value::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM articles WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $3))",
+            &[&article, &user.id, &user.is_admin()],
+        )
+        .await?
     {
         return Err(missing());
     }
     // An administrator's pictures, often for XABC's articles, count against no allowance.
     let day = match user.is_admin() {
         true => None,
-        false => Some(take(&state.pool, user.id, state.digest.today(), Quota::Images).await?),
+        false => Some(take(&state.pool, user.id, Day::today(), Quota::Images).await?),
     };
     let Some(stored) = crate::media::upload_image(&state, bytes.into(), content_type).await else {
         if let Some(day) = day {
@@ -566,19 +647,22 @@ async fn upload(
             "图片暂时存不下，请稍后重试".into(),
         ));
     };
-    let image: Uploaded = sqlx::query_as(
-        "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, url, width, height",
-    )
-    .bind(Uuid::new_v4())
-    .bind(article)
-    .bind(&stored.direct_link)
-    .bind(content_type)
-    .bind(width)
-    .bind(height)
-    .bind(stored.expires_at)
-    .fetch_one(&state.pool)
-    .await?;
+    let image: Uploaded = state
+        .pool
+        .one(
+            "INSERT INTO article_images (id, article_id, url, content_type, width, height, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, url, width, height",
+            &[
+                &Uuid::new_v4(),
+                &article,
+                &stored.direct_link,
+                &content_type,
+                &width,
+                &height,
+                &stored.expires_at,
+            ],
+        )
+        .await?;
     Ok((StatusCode::CREATED, Json(image)))
 }
 
@@ -592,15 +676,16 @@ async fn rendered(
     ApiJson(text): ApiJson<Text>,
 ) -> Result<Json<Value>> {
     let article = owned(&state, &user, &id).await?;
-    let images: HashMap<Uuid, (i32, i32)> = sqlx::query_as::<_, (Uuid, i32, i32)>(
-        "SELECT id, width, height FROM article_images WHERE article_id = $1",
-    )
-    .bind(article.id)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|(image, width, height)| (image, (width, height)))
-    .collect();
+    let images: HashMap<Uuid, (i32, i32)> = state
+        .pool
+        .all::<(Uuid, i32, i32)>(
+            "SELECT id, width, height FROM article_images WHERE article_id = $1",
+            &[&article.id],
+        )
+        .await?
+        .into_iter()
+        .map(|(image, width, height)| (image, (width, height)))
+        .collect();
     let html = crate::site::markdown(crate::site::parsed(&text.body, MARKDOWN), |destination| {
         let image = image_id(destination)?;
         Some(crate::site::Picture {
@@ -627,17 +712,15 @@ async fn picture(
     headers: HeaderMap,
 ) -> Result<Response> {
     let (article, image) = (parse(&id)?, parse(&image)?);
-    let (url, content_type): (String, String) = sqlx::query_as(
-        "SELECT i.url, i.content_type FROM article_images i JOIN articles a ON a.id = i.article_id
-         WHERE i.id = $1 AND i.article_id = $2 AND (a.author_id = $3 OR $4)",
-    )
-    .bind(image)
-    .bind(article)
-    .bind(user.id)
-    .bind(user.is_admin())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("图片不存在".into()))?;
+    let (url, content_type): (String, String) = state
+        .pool
+        .optional(
+            "SELECT i.url, i.content_type FROM article_images i JOIN articles a ON a.id = i.article_id
+             WHERE i.id = $1 AND i.article_id = $2 AND (a.author_id = $3 OR $4)",
+            &[&image, &article, &user.id, &user.is_admin()],
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("图片不存在".into()))?;
     let tag = format!("\"{image}\"");
     let mut response = if unchanged(&headers, &tag) {
         StatusCode::NOT_MODIFIED.into_response()
@@ -675,27 +758,27 @@ async fn view(
 ) -> Result<Json<Value>> {
     let id = parse(&id)?;
     let reader = auth::viewer(&state, &headers).await?.map(|user| user.id);
-    let counted: Option<i64> = sqlx::query_scalar(
-        "UPDATE articles a SET views = a.views + 1 FROM users u
-         WHERE a.id = $1 AND a.status = 'published' AND u.id = a.author_id AND u.status
-           AND a.author_id IS DISTINCT FROM $2
-         RETURNING a.views",
-    )
-    .bind(id)
-    .bind(reader)
-    .fetch_optional(&state.pool)
-    .await?;
+    let counted: Option<i64> = state
+        .pool
+        .optional_value(
+            "UPDATE articles a SET views = a.views + 1 FROM users u
+             WHERE a.id = $1 AND a.status = 'published' AND u.id = a.author_id AND u.status
+               AND a.author_id IS DISTINCT FROM $2
+             RETURNING a.views",
+            &[&id, &reader],
+        )
+        .await?;
     let views = match counted {
         Some(views) => views,
-        None => sqlx::query_scalar(
-            "SELECT a.views FROM articles a JOIN users u ON u.id = a.author_id
-             WHERE a.id = $1 AND a.status = 'published' AND u.status AND a.author_id = $2",
-        )
-        .bind(id)
-        .bind(reader)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(missing)?,
+        None => state
+            .pool
+            .optional_value(
+                "SELECT a.views FROM articles a JOIN users u ON u.id = a.author_id
+                 WHERE a.id = $1 AND a.status = 'published' AND u.status AND a.author_id = $2",
+                &[&id, &reader],
+            )
+            .await?
+            .ok_or_else(missing)?,
     };
     Ok(Json(json!({ "views": views })))
 }
@@ -717,13 +800,14 @@ async fn views(State(state): State<AppState>, Query(request): Query<Ids>) -> Res
         .filter_map(|id| Uuid::parse_str(id.trim()).ok())
         .take(COUNTED)
         .collect();
-    let counts: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT a.id, a.views FROM articles a JOIN users u ON u.id = a.author_id
-         WHERE a.id = ANY($1) AND a.status = 'published' AND u.status",
-    )
-    .bind(&ids)
-    .fetch_all(&state.pool)
-    .await?;
+    let counts: Vec<(Uuid, i64)> = state
+        .pool
+        .all(
+            "SELECT a.id, a.views FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE a.id = ANY($1) AND a.status = 'published' AND u.status",
+            &[&ids],
+        )
+        .await?;
     let views: serde_json::Map<String, Value> = counts
         .into_iter()
         .map(|(id, views)| (id.to_string(), json!(views)))
@@ -733,7 +817,7 @@ async fn views(State(state): State<AppState>, Query(request): Query<Ids>) -> Res
 
 #[derive(Deserialize)]
 struct Find {
-    day: Option<NaiveDate>,
+    day: Option<Day>,
     q: Option<String>,
 }
 
@@ -745,32 +829,34 @@ async fn queue(
     Query(find): Query<Find>,
 ) -> Result<Json<Value>> {
     auth::require_admin(&user)?;
-    let pending: Vec<Listed> = sqlx::QueryBuilder::new(LISTED)
-        .push(" WHERE a.status = 'pending' AND u.status ORDER BY a.updated_at, a.id")
-        .build_query_as()
-        .fetch_all(&state.pool)
+    let pending: Vec<Listed> = state
+        .pool
+        .all(
+            &format!(
+                "{LISTED} WHERE a.status = 'pending' AND u.status ORDER BY a.updated_at, a.id"
+            ),
+            &[],
+        )
         .await?;
     let search = Search::new(find.q.as_deref());
-    let mut query = sqlx::QueryBuilder::new(LISTED);
+    let mut query = QueryBuilder::new(LISTED);
     query.push(" WHERE a.status = 'published' AND u.status");
     if let Some(day) = find.day {
         query
             .push(" AND (a.published_at AT TIME ZONE ")
-            .push_bind(state.config.timezone.name())
+            .push_bind(clock::ZONE)
             .push(")::date = ")
             .push_bind(day);
     }
     search.narrow(&mut query);
-    let published: Vec<Listed> = query
+    query
         .push(" ORDER BY a.published_at DESC, a.id DESC LIMIT ")
         .push_bind(if find.day.is_some() || !search.is_empty() {
-            200
+            200_i64
         } else {
             30
-        })
-        .build_query_as()
-        .fetch_all(&state.pool)
-        .await?;
+        });
+    let published: Vec<Listed> = state.pool.all(query.sql(), &query.params()).await?;
     Ok(Json(json!({ "pending": pending, "published": published })))
 }
 
@@ -792,10 +878,9 @@ async fn review(
         "UPDATE articles SET status = 'pending', held = '管理员下线'
          WHERE id = $1 AND revision = $2 AND status = 'published' RETURNING status, revision"
     };
-    let (status, revision): (String, i32) = sqlx::query_as(sql)
-        .bind(parse(&id)?)
-        .bind(request.revision)
-        .fetch_optional(&state.pool)
+    let (status, revision): (String, i32) = state
+        .pool
+        .optional(sql, &[&parse(&id)?, &request.revision])
         .await?
         .ok_or_else(|| AppError::Conflict("文章刚有修改或状态已变，请刷新后再看".into()))?;
     Ok(Json(json!({ "status": status, "revision": revision })))
@@ -861,42 +946,32 @@ impl Quota {
 /// it was counted on. A new day starts every count again, and the day only moves forward: a
 /// request that read the date just before midnight counts toward the new day instead of starting
 /// the old one again.
-async fn take<'c>(
-    executor: impl sqlx::PgExecutor<'c>,
-    author: i64,
-    today: NaiveDate,
-    quota: Quota,
-) -> Result<NaiveDate> {
+async fn take(db: &impl Db, author: i64, today: Day, quota: Quota) -> Result<Day> {
     let (count, limit, refusal) = quota.allowance();
-    sqlx::query_scalar(
+    db.optional_value(
         "UPDATE authors SET
              articles = CASE WHEN day >= $2 THEN articles ELSE 0 END + ($4 = 'articles')::int,
              images = CASE WHEN day >= $2 THEN images ELSE 0 END + ($4 = 'images')::int,
              reviews = CASE WHEN day >= $2 THEN reviews ELSE 0 END + ($4 = 'reviews')::int,
              research = CASE WHEN day >= $2 THEN research ELSE 0 END + ($4 = 'research')::int,
              day = GREATEST(day, $2)
-         WHERE user_id = $1 AND $3 > 0 AND (day IS NULL OR day < $2 OR CASE $4 WHEN 'articles' THEN articles
+         WHERE user_id = $1 AND $3::smallint > 0 AND (day IS NULL OR day < $2 OR CASE $4 WHEN 'articles' THEN articles
              WHEN 'images' THEN images WHEN 'reviews' THEN reviews ELSE research END < $3)
          RETURNING day",
+        &[&author, &today, &limit, &count],
     )
-    .bind(author)
-    .bind(today)
-    .bind(limit)
-    .bind(count)
-    .fetch_optional(executor)
     .await?
     .ok_or_else(|| AppError::TooManyRequests(refusal.into()))
 }
 
 /// Gives back a picture counted on `day` that tmpfile did not keep.
-async fn give_back(pool: &PgPool, author: i64, day: NaiveDate) {
-    if let Err(error) = sqlx::query(
-        "UPDATE authors SET images = images - 1 WHERE user_id = $1 AND day = $2 AND images > 0",
-    )
-    .bind(author)
-    .bind(day)
-    .execute(pool)
-    .await
+async fn give_back(pool: &Pool, author: i64, day: Day) {
+    if let Err(error) = pool
+        .run(
+            "UPDATE authors SET images = images - 1 WHERE user_id = $1 AND day = $2 AND images > 0",
+            &[&author, &day],
+        )
+        .await
     {
         tracing::warn!(%error, author, "could not give back an unkept picture");
     }
@@ -904,32 +979,30 @@ async fn give_back(pool: &PgPool, author: i64, day: NaiveDate) {
 
 /// The signed-in author's article; an administrator edits anyone's, XABC's above all.
 async fn owned(state: &AppState, user: &User, id: &str) -> Result<Draft> {
-    sqlx::query_as(
-        "SELECT id, title, body, cover, status, revision, views, updated_at, published_at
-         FROM articles WHERE id = $1 AND (author_id = $2 OR $3)",
-    )
-    .bind(parse(id)?)
-    .bind(user.id)
-    .bind(user.is_admin())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(missing)
+    state
+        .pool
+        .optional(
+            "SELECT id, title, body, cover, status, revision, views, updated_at, published_at
+             FROM articles WHERE id = $1 AND (author_id = $2 OR $3)",
+            &[&parse(id)?, &user.id, &user.is_admin()],
+        )
+        .await?
+        .ok_or_else(missing)
 }
 
 /// Why a save matched nothing: someone else's article or research, or a revision saved since.
 async fn stale(state: &AppState, user: &User, id: Uuid) -> AppError {
-    match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM articles WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $3))",
-    )
-    .bind(id)
-    .bind(user.id)
-    .bind(user.is_admin())
-    .fetch_one(&state.pool)
-    .await
+    match state
+        .pool
+        .value::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM articles WHERE id = $1 AND (author_id = $2 AND kind <> 'question' OR $3))",
+            &[&id, &user.id, &user.is_admin()],
+        )
+        .await
     {
         Ok(true) => AppError::Conflict("文章已在别处修改，请刷新后再编辑".into()),
         Ok(false) => missing(),
-        Err(error) => error.into(),
+        Err(error) => error,
     }
 }
 

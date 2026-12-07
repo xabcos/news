@@ -1,14 +1,14 @@
 use crate::{
+    clock,
+    db::row,
     error::{AppError, Result},
     state::AppState,
     topics::Topic,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::FromRow;
+use std::time::SystemTime;
 use url::Url;
 
 const MAX_TITLE: usize = 200;
@@ -29,22 +29,24 @@ pub(crate) const PICTURE_TOPICS: [&str; 3] = ["p", CREATIONS_TOPIC_ID, FUN_TOPIC
 
 #[derive(Debug, Clone, Copy)]
 pub struct NewsWindow {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
 }
 
 impl NewsWindow {
-    pub fn contains(self, time: DateTime<Utc>) -> bool {
+    pub fn contains(self, time: SystemTime) -> bool {
         time >= self.start && time < self.end
     }
 }
 
-/// A recent story already stored for the topic, shown to the model so it does not repeat it;
-/// its title also catches the repeats it makes anyway under another address.
-#[derive(Debug, FromRow)]
-pub struct Known {
-    pub title: String,
-    pub url: String,
+row! {
+    /// A recent story already stored for the topic, shown to the model so it does not repeat it;
+    /// its title also catches the repeats it makes anyway under another address.
+    #[derive(Debug)]
+    pub struct Known {
+        pub title: String,
+        pub url: String,
+    }
 }
 
 /// The Responses API usage block, reduced to what the run history shows.
@@ -147,8 +149,12 @@ pub(crate) struct NewsImage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_url: Option<String>,
     /// tmpfile returns this expiry timestamp; it is internal metadata for refreshes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::clock::rfc3339::option"
+    )]
+    pub expires_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
     /// Pixel size of the source photograph; 𝑾 lays photographs out at their own ratio.
@@ -340,7 +346,7 @@ pub struct NewItem {
     pub summary_en: String,
     pub url: String,
     pub source: String,
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<SystemTime>,
     pub tags: Vec<String>,
     pub tags_en: Vec<String>,
     pub importance: i16,
@@ -362,13 +368,7 @@ pub async fn fetch(
     } else {
         String::new()
     };
-    let body = request_body(
-        topic,
-        Utc::now().with_timezone(&state.config.timezone),
-        known,
-        window,
-        &focus,
-    );
+    let body = request_body(topic, SystemTime::now(), known, window, &focus);
     // A picture topic picks and explains its stories by looking at their pictures, which only
     // grok does, so no fallback answers for it.
     let reply = if PICTURE_TOPICS.contains(&topic.id.as_str()) {
@@ -382,7 +382,7 @@ pub async fn fetch(
 /// `focus` follows the brief: what this run should look at besides the topic's direction.
 pub(crate) fn request_body(
     topic: &Topic,
-    now: DateTime<Tz>,
+    now: SystemTime,
     known: &[Known],
     window: NewsWindow,
     focus: &str,
@@ -436,11 +436,11 @@ pub(crate) fn request_body(
         "input": format!(
             "栏目方向：{}{focus}\n当前时间：{}（{}），UTC {}\n本次采集窗口：[{}, {})，以此明确窗口为准；截止后的新闻留待下期。\n已收录（{} 条）：\n{}",
             topic.brief,
-            now.format("%Y-%m-%d %H:%M"),
-            now.timezone().name(),
-            now.to_utc().format("%Y-%m-%d %H:%M"),
-            window.start.to_rfc3339(),
-            window.end.to_rfc3339(),
+            clock::format_beijing(now, "%Y-%m-%d %H:%M"),
+            clock::ZONE,
+            clock::format_utc(now, "%Y-%m-%d %H:%M"),
+            clock::format_rfc3339(window.start),
+            clock::format_rfc3339(window.end),
             known.len(),
             collected,
         ),
@@ -549,7 +549,7 @@ pub(crate) fn parse_reply(reply: Value) -> Result<Fetched> {
 /// Turns a candidate into a storable item, or `None` when it fails the rules that keep the
 /// digest trustworthy: a real http(s) URL, a title, and a publication time no older than
 /// `cutoff`. The runner also enforces the exclusive upper window boundary.
-pub fn validate(candidate: Candidate, cutoff: DateTime<Utc>) -> Option<NewItem> {
+pub fn validate(candidate: Candidate, cutoff: SystemTime) -> Option<NewItem> {
     let url = Url::parse(candidate.url.trim()).ok().filter(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some()
@@ -595,21 +595,13 @@ pub(crate) fn clean_tags(tags: &[String]) -> Vec<String> {
     tags
 }
 
-pub(crate) fn parse_time(value: &str) -> Option<DateTime<Utc>> {
+/// RFC 3339, or a time without an offset (`YYYY-MM-DDTHH:MM:SS`) or a date (`YYYY-MM-DD`),
+/// both read as UTC.
+pub(crate) fn parse_time(value: &str) -> Option<SystemTime> {
     let value = value.trim();
-    DateTime::parse_from_rfc3339(value)
-        .map(|at| at.to_utc())
-        .ok()
-        .or_else(|| {
-            NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
-                .ok()
-                .map(|at| at.and_utc())
-        })
-        .or_else(|| {
-            NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .ok()
-                .map(|day| day.and_time(NaiveTime::MIN).and_utc())
-        })
+    clock::parse_rfc3339(value)
+        .or_else(|| clock::parse_rfc3339(&format!("{value}Z")))
+        .or_else(|| clock::parse_rfc3339(&format!("{value}T00:00:00Z")))
 }
 
 /// The identity of a story: its clean address without `www.` or the trailing slash, so every
@@ -694,8 +686,8 @@ mod tests {
         CREATIONS_TOPIC_ID, Candidate, FUN_TOPIC_ID, NewsImage, NewsWindow, canonical_url,
         clean_url, normalize_title, parse_reply, parse_time, request_body, similar_title, validate,
     };
-    use crate::topics::Topic;
-    use chrono::{Duration, TimeZone, Utc};
+    use crate::{clock, topics::Topic};
+    use std::time::SystemTime;
     use url::Url;
 
     fn topic(id: &str) -> Topic {
@@ -724,8 +716,8 @@ mod tests {
             last_run_at: None,
             last_status: None,
             consecutive_failures: 0,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: SystemTime::now(),
+            updated_at: SystemTime::now(),
         }
     }
 
@@ -755,39 +747,25 @@ mod tests {
                 _ => true,
             }
         }
-        let now = Utc::now();
+        let now = SystemTime::now();
         let window = NewsWindow {
-            start: now - Duration::hours(24),
+            start: now - clock::HOUR * 24,
             end: now,
         };
         for id in ["x", "digital", "movie", "travel"] {
-            let body = request_body(
-                &topic(id),
-                now.with_timezone(&chrono_tz::Asia::Shanghai),
-                &[],
-                window,
-                "",
-            );
+            let body = request_body(&topic(id), now, &[], window, "");
             assert!(strict(&body["text"]["format"]["schema"]), "{id}");
         }
     }
 
     #[test]
     fn ai_creations_and_fun_pictures_ask_for_a_picture_of_each_work() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let window = NewsWindow {
-            start: now - Duration::hours(48),
+            start: now - clock::HOUR * 48,
             end: now,
         };
-        let asked = |id: &str| {
-            request_body(
-                &topic(id),
-                now.with_timezone(&chrono_tz::Asia::Shanghai),
-                &[],
-                window,
-                "",
-            )
-        };
+        let asked = |id: &str| request_body(&topic(id), now, &[], window, "");
         let creations = asked(CREATIONS_TOPIC_ID);
         let search = &creations["tools"][0];
         assert_eq!(
@@ -873,7 +851,7 @@ mod tests {
 
     #[test]
     fn validates_candidates() {
-        let cutoff = Utc::now() - Duration::hours(36);
+        let cutoff = SystemTime::now() - clock::HOUR * 36;
         let item = validate(
             candidate("https://example.com/story", Some("2099-01-01")),
             cutoff,
@@ -988,18 +966,17 @@ mod tests {
 
     #[test]
     fn parses_common_time_formats() {
+        // In Beijing, 18:41 UTC on the 2nd is 02:41 on the 3rd, and UTC midnight is 08:00.
+        let day = clock::Day::from_ymd(2026, 9, 2).unwrap();
         assert_eq!(
             parse_time("2026-09-02T18:41:00Z"),
-            Some(Utc.with_ymd_and_hms(2026, 9, 2, 18, 41, 0).unwrap())
+            Some(day.succ().at(2 * 60 + 41))
         );
         assert_eq!(
             parse_time("2026-09-02T18:41:00"),
-            Some(Utc.with_ymd_and_hms(2026, 9, 2, 18, 41, 0).unwrap())
+            Some(day.succ().at(2 * 60 + 41))
         );
-        assert_eq!(
-            parse_time("2026-09-02"),
-            Some(Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap())
-        );
+        assert_eq!(parse_time("2026-09-02"), Some(day.at(8 * 60)));
         assert_eq!(parse_time("yesterday"), None);
     }
 

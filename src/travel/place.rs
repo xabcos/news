@@ -6,6 +6,7 @@
 //! city's district, which Wikivoyage writes as "Tokyo/Asakusa", resolves to the city.
 
 use crate::{
+    db::{Db, row},
     error::{AppError, Result},
     state::AppState,
 };
@@ -58,21 +59,23 @@ pub(crate) struct Named {
     pub name_en: String,
 }
 
-/// A destination as `travel_places` keeps it.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct Destination {
-    pub id: String,
-    pub slug: String,
-    pub name: String,
-    pub name_en: String,
-    pub country_id: String,
-    pub country: String,
-    pub country_en: String,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub voyage: String,
-    pub wiki_zh: Option<String>,
-    pub wiki_en: Option<String>,
+row! {
+    /// A destination as `travel_places` keeps it.
+    #[derive(Debug)]
+    pub(crate) struct Destination {
+        pub id: String,
+        pub slug: String,
+        pub name: String,
+        pub name_en: String,
+        pub country_id: String,
+        pub country: String,
+        pub country_en: String,
+        pub latitude: f64,
+        pub longitude: f64,
+        pub voyage: String,
+        pub wiki_zh: Option<String>,
+        pub wiki_en: Option<String>,
+    }
 }
 
 pub(crate) struct Located {
@@ -310,16 +313,17 @@ async fn destination(
     wikidata: &Wikidata,
     spot: &Entity,
 ) -> Result<Option<Destination>> {
-    if let Some(known) = sqlx::query_as::<_, Destination>(
-        "SELECT p.id, p.slug, p.name, p.name_en, p.country_id, p.country, p.country_en, p.latitude,
-                p.longitude, p.voyage, p.wiki_zh, p.wiki_en
-         FROM travel_places p
-         WHERE p.id = $1 OR p.id = (SELECT place_id FROM travel_moments WHERE spot_id = $1 LIMIT 1)
-         ORDER BY p.id = $1 DESC LIMIT 1",
-    )
-    .bind(&spot.id)
-    .fetch_optional(&state.pool)
-    .await?
+    if let Some(known) = state
+        .pool
+        .optional::<Destination>(
+            "SELECT p.id, p.slug, p.name, p.name_en, p.country_id, p.country, p.country_en, p.latitude,
+                    p.longitude, p.voyage, p.wiki_zh, p.wiki_en
+             FROM travel_places p
+             WHERE p.id = $1 OR p.id = (SELECT place_id FROM travel_moments WHERE spot_id = $1 LIMIT 1)
+             ORDER BY p.id = $1 DESC LIMIT 1",
+            &[&spot.id],
+        )
+        .await?
     {
         return Ok(Some(known));
     }
@@ -374,14 +378,15 @@ async fn guided(
 }
 
 async fn stored(state: &AppState, id: &str) -> Result<Option<Destination>> {
-    Ok(sqlx::query_as::<_, Destination>(
-        "SELECT id, slug, name, name_en, country_id, country, country_en, latitude, longitude,
-                voyage, wiki_zh, wiki_en
-         FROM travel_places WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?)
+    state
+        .pool
+        .optional(
+            "SELECT id, slug, name, name_en, country_id, country, country_en, latitude, longitude,
+                    voyage, wiki_zh, wiki_en
+             FROM travel_places WHERE id = $1",
+            &[&id],
+        )
+        .await
 }
 
 async fn describe(
@@ -433,26 +438,29 @@ pub(super) async fn store(state: &AppState, destination: &Destination) -> Result
         destination.slug.clone(),
         destination.id.to_ascii_lowercase(),
     ] {
-        sqlx::query(
-            "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
-                 latitude, longitude, voyage, wiki_zh, wiki_en)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&destination.id)
-        .bind(&slug)
-        .bind(&destination.name)
-        .bind(&destination.name_en)
-        .bind(&destination.country_id)
-        .bind(&destination.country)
-        .bind(&destination.country_en)
-        .bind(destination.latitude)
-        .bind(destination.longitude)
-        .bind(&destination.voyage)
-        .bind(&destination.wiki_zh)
-        .bind(&destination.wiki_en)
-        .execute(&state.pool)
-        .await?;
+        state
+            .pool
+            .run(
+                "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
+                     latitude, longitude, voyage, wiki_zh, wiki_en)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &destination.id,
+                    &slug,
+                    &destination.name,
+                    &destination.name_en,
+                    &destination.country_id,
+                    &destination.country,
+                    &destination.country_en,
+                    &destination.latitude,
+                    &destination.longitude,
+                    &destination.voyage,
+                    &destination.wiki_zh,
+                    &destination.wiki_en,
+                ],
+            )
+            .await?;
         if stored(state, &destination.id).await?.is_some() {
             return Ok(());
         }

@@ -7,11 +7,14 @@ use super::{
     source::{Kind, Page, Source},
     verify::mentions,
 };
-use crate::{error::Result, state::AppState};
-use chrono::{DateTime, Utc};
+use crate::{
+    db::{Db, row},
+    error::Result,
+    state::AppState,
+};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgConnection, types::Json};
-use std::collections::HashSet;
+use std::{collections::HashSet, time::SystemTime};
+use tokio_postgres::types::Json;
 
 /// Where a provider stands. Listed providers are read every day; the weekly pass tries
 /// candidates and providers that left.
@@ -54,16 +57,17 @@ pub(crate) struct Vendor {
     pub(crate) listed: i64,
 }
 
-#[derive(FromRow)]
-struct VendorRow {
-    id: String,
-    name: String,
-    region: String,
-    homepage: String,
-    note: String,
-    domains: Vec<String>,
-    state: String,
-    listed: i64,
+row! {
+    struct VendorRow {
+        id: String,
+        name: String,
+        region: String,
+        homepage: String,
+        note: String,
+        domains: Vec<String>,
+        state: String,
+        listed: i64,
+    }
 }
 
 /// Which providers a pass reads.
@@ -83,7 +87,7 @@ pub(crate) const MAX_URL: usize = 500;
 const VENDORS: &str = "SELECT v.id, v.name, v.region, v.homepage, v.note, v.domains, v.state,
         (SELECT COUNT(*) FROM llm_models m WHERE m.vendor_id = v.id AND m.removed_at IS NULL) AS listed
      FROM llm_vendors v
-     WHERE v.enabled AND CASE $1
+     WHERE v.enabled AND CASE $1::text
         WHEN 'listed' THEN v.state = 'active'
         WHEN 'stale' THEN v.state = 'active'
             AND COALESCE(v.verified_at, v.state_changed_at, v.created_at) < NOW() - INTERVAL '14 days'
@@ -92,35 +96,40 @@ const VENDORS: &str = "SELECT v.id, v.name, v.region, v.homepage, v.note, v.doma
      END
      ORDER BY v.sort_weight, v.id";
 
-#[derive(FromRow)]
-struct SourceRow {
-    id: i64,
-    vendor_id: String,
-    kind: String,
-    url: String,
-    currency: Option<String>,
-    content_hash: Option<Vec<u8>>,
+row! {
+    struct SourceRow {
+        id: i64,
+        vendor_id: String,
+        kind: String,
+        url: String,
+        currency: Option<String>,
+        content_hash: Option<Vec<u8>>,
+    }
 }
 
 /// Enabled providers of one selection with their enabled pages, in display order. A listed
 /// provider without pages is left to the weekly pass.
 pub(crate) async fn vendors(state: &AppState, selection: Selection) -> Result<Vec<Vendor>> {
-    let rows: Vec<VendorRow> = sqlx::query_as(VENDORS)
-        .bind(match selection {
-            Selection::Listed => "listed",
-            Selection::Stale => "stale",
-            Selection::Waiting => "waiting",
-        })
-        .fetch_all(&state.pool)
+    let rows: Vec<VendorRow> = state
+        .pool
+        .all(
+            VENDORS,
+            &[&match selection {
+                Selection::Listed => "listed",
+                Selection::Stale => "stale",
+                Selection::Waiting => "waiting",
+            }],
+        )
         .await?;
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-    let sources: Vec<SourceRow> = sqlx::query_as(
-        "SELECT id, vendor_id, kind, url, currency, content_hash FROM llm_sources
-         WHERE vendor_id = ANY($1) ORDER BY sort_weight, id",
-    )
-    .bind(&ids)
-    .fetch_all(&state.pool)
-    .await?;
+    let sources: Vec<SourceRow> = state
+        .pool
+        .all(
+            "SELECT id, vendor_id, kind, url, currency, content_hash FROM llm_sources
+             WHERE vendor_id = ANY($1) ORDER BY sort_weight, id",
+            &[&ids],
+        )
+        .await?;
     Ok(rows
         .into_iter()
         .map(|row| Vendor {
@@ -151,30 +160,33 @@ pub(crate) async fn vendors(state: &AppState, selection: Selection) -> Result<Ve
 }
 
 pub(crate) async fn listed_ids(state: &AppState, vendor: &str) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT model_id FROM llm_models WHERE vendor_id = $1 AND removed_at IS NULL ORDER BY model_id",
-    )
-    .bind(vendor)
-    .fetch_all(&state.pool)
-    .await?)
+    state
+        .pool
+        .values(
+            "SELECT model_id FROM llm_models WHERE vendor_id = $1 AND removed_at IS NULL ORDER BY model_id",
+            &[&vendor],
+        )
+        .await
 }
 
 pub(crate) async fn source_failed(state: &AppState, source: i64, error: &str) -> Result<()> {
-    sqlx::query(
-        "UPDATE llm_sources SET checked_at = NOW(), failures = failures + 1, error = $2 WHERE id = $1",
-    )
-    .bind(source)
-    .bind(clip(error))
-    .execute(&state.pool)
-    .await?;
+    state
+        .pool
+        .run(
+            "UPDATE llm_sources SET checked_at = NOW(), failures = failures + 1, error = $2 WHERE id = $1",
+            &[&source, &clip(error)],
+        )
+        .await?;
     Ok(())
 }
 
 pub(crate) async fn vendor_failed(state: &AppState, vendor: &str, error: &str) -> Result<()> {
-    sqlx::query("UPDATE llm_vendors SET checked_at = NOW(), error = $2 WHERE id = $1")
-        .bind(vendor)
-        .bind(clip(error))
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE llm_vendors SET checked_at = NOW(), error = $2 WHERE id = $1",
+            &[&vendor, &clip(error)],
+        )
         .await?;
     Ok(())
 }
@@ -182,19 +194,20 @@ pub(crate) async fn vendor_failed(state: &AppState, vendor: &str, error: &str) -
 /// Unchanged pages still confirm the published catalogue as current.
 pub(crate) async fn confirm_unchanged(state: &AppState, vendor: &Vendor) -> Result<()> {
     let ids: Vec<i64> = vendor.sources.iter().map(|source| source.id).collect();
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query(
-        "UPDATE llm_sources SET checked_at = NOW(), failures = 0, error = NULL WHERE id = ANY($1)",
-    )
-    .bind(&ids)
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query(
-        "UPDATE llm_vendors SET checked_at = NOW(), verified_at = NOW(), error = NULL WHERE id = $1",
-    )
-    .bind(&vendor.id)
-    .execute(&mut *transaction)
-    .await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .run(
+            "UPDATE llm_sources SET checked_at = NOW(), failures = 0, error = NULL WHERE id = ANY($1)",
+            &[&ids],
+        )
+        .await?;
+    transaction
+        .run(
+            "UPDATE llm_vendors SET checked_at = NOW(), verified_at = NOW(), error = NULL WHERE id = $1",
+            &[&vendor.id],
+        )
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -203,20 +216,21 @@ fn clip(error: &str) -> String {
     error.chars().take(300).collect()
 }
 
-#[derive(FromRow)]
-struct Stored {
-    model_id: String,
-    status: String,
-    knowledge_cutoff: String,
-    context_tokens: Option<i32>,
-    max_output_tokens: Option<i32>,
-    input_modalities: Vec<String>,
-    output_modalities: Vec<String>,
-    features: Vec<String>,
-    prices: Json<Vec<Price>>,
-    links: Json<Links>,
-    evidence: Json<Value>,
-    removed_at: Option<DateTime<Utc>>,
+row! {
+    struct Stored {
+        model_id: String,
+        status: String,
+        knowledge_cutoff: String,
+        context_tokens: Option<i32>,
+        max_output_tokens: Option<i32>,
+        input_modalities: Vec<String>,
+        output_modalities: Vec<String>,
+        features: Vec<String>,
+        prices: Json<Vec<Price>>,
+        links: Json<Links>,
+        evidence: Json<Value>,
+        removed_at: Option<SystemTime>,
+    }
 }
 
 struct Change {
@@ -272,8 +286,9 @@ pub(crate) async fn apply(
     complete: bool,
     docs: Option<&str>,
 ) -> Result<usize> {
-    let mut transaction = state.pool.begin().await?;
-    let changes = write(&mut transaction, vendor, pages, &models, complete, docs).await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    let changes = write(&transaction, vendor, pages, &models, complete, docs).await?;
     transaction.commit().await?;
     Ok(changes)
 }
@@ -283,7 +298,7 @@ pub(crate) async fn apply(
 /// skipped stays. Page digests are kept only for a complete read, so a partial one is
 /// read again.
 async fn write(
-    connection: &mut PgConnection,
+    connection: &impl Db,
     vendor: &Vendor,
     pages: &[Page],
     models: &[Model],
@@ -291,29 +306,29 @@ async fn write(
     docs: Option<&str>,
 ) -> Result<usize> {
     // Whether most of the catalogue has been missing from the pages for a week.
-    let hold_expired: bool = sqlx::query_scalar(
-        "SELECT COALESCE(held_since <= NOW() - INTERVAL '7 days', false)
-         FROM llm_vendors WHERE id = $1 FOR UPDATE",
-    )
-    .bind(&vendor.id)
-    .fetch_one(&mut *connection)
-    .await?;
-    let stored: Vec<Stored> = sqlx::query_as(
-        "SELECT model_id, status, knowledge_cutoff, context_tokens, max_output_tokens,
-                input_modalities, output_modalities, features, prices, links, evidence, removed_at
-         FROM llm_models WHERE vendor_id = $1 FOR UPDATE",
-    )
-    .bind(&vendor.id)
-    .fetch_all(&mut *connection)
-    .await?;
+    let hold_expired: bool = connection
+        .value(
+            "SELECT COALESCE(held_since <= NOW() - INTERVAL '7 days', false)
+             FROM llm_vendors WHERE id = $1 FOR UPDATE",
+            &[&vendor.id],
+        )
+        .await?;
+    let stored: Vec<Stored> = connection
+        .all(
+            "SELECT model_id, status, knowledge_cutoff, context_tokens, max_output_tokens,
+                    input_modalities, output_modalities, features, prices, links, evidence, removed_at
+             FROM llm_models WHERE vendor_id = $1 FOR UPDATE",
+            &[&vendor.id],
+        )
+        .await?;
     let import = stored.is_empty();
     // A model the previous pages already named was on the page all along, not released.
-    let previous: Vec<String> = sqlx::query_scalar(
-        "SELECT content FROM llm_sources WHERE vendor_id = $1 AND content IS NOT NULL",
-    )
-    .bind(&vendor.id)
-    .fetch_all(&mut *connection)
-    .await?;
+    let previous: Vec<String> = connection
+        .values(
+            "SELECT content FROM llm_sources WHERE vendor_id = $1 AND content IS NOT NULL",
+            &[&vendor.id],
+        )
+        .await?;
     let mut changes = Vec::new();
     for (position, model) in models.iter().enumerate() {
         let old = stored.iter().find(|old| old.model_id == model.model_id);
@@ -398,7 +413,7 @@ async fn write(
         }
         let empty = Vec::new();
         let kept = |pick: fn(&Stored) -> &Vec<String>| old.map_or(&empty, pick);
-        sqlx::query(
+        connection.run(
             "INSERT INTO llm_models (vendor_id, model_id, name, summary, summary_en, status,
                 knowledge_cutoff, context_tokens, max_output_tokens, input_modalities, output_modalities,
                 features, prices, links, evidence, position, category)
@@ -413,30 +428,31 @@ async fn write(
                 prices = EXCLUDED.prices, links = EXCLUDED.links, evidence = EXCLUDED.evidence,
                 position = EXCLUDED.position, verified_at = NOW(), removed_at = NULL,
                 changed_at = CASE WHEN $16 THEN NOW() ELSE llm_models.changed_at END",
+            &[
+                &vendor.id,
+                &model.model_id,
+                &model.name,
+                &model.summary,
+                &model.summary_en,
+                &status,
+                &if model.knowledge_cutoff.is_empty() {
+                    old.map_or("", |old| old.knowledge_cutoff.as_str())
+                } else {
+                    model.knowledge_cutoff.as_str()
+                },
+                &context,
+                &output,
+                &or_kept(model.input_modalities.clone(), kept(|old| &old.input_modalities)),
+                &or_kept(model.output_modalities.clone(), kept(|old| &old.output_modalities)),
+                &or_kept(model.features.clone(), kept(|old| &old.features)),
+                &Json(&prices),
+                &Json(&links),
+                &Json(&evidence),
+                &changed,
+                &(position as i32),
+                &model.category.as_str(),
+            ],
         )
-        .bind(&vendor.id)
-        .bind(&model.model_id)
-        .bind(&model.name)
-        .bind(&model.summary)
-        .bind(&model.summary_en)
-        .bind(status)
-        .bind(if model.knowledge_cutoff.is_empty() {
-            old.map_or("", |old| old.knowledge_cutoff.as_str())
-        } else {
-            model.knowledge_cutoff.as_str()
-        })
-        .bind(context)
-        .bind(output)
-        .bind(or_kept(model.input_modalities.clone(), kept(|old| &old.input_modalities)))
-        .bind(or_kept(model.output_modalities.clone(), kept(|old| &old.output_modalities)))
-        .bind(or_kept(model.features.clone(), kept(|old| &old.features)))
-        .bind(Json(&prices))
-        .bind(Json(&links))
-        .bind(Json(&evidence))
-        .bind(changed)
-        .bind(position as i32)
-        .bind(model.category.as_str())
-        .execute(&mut *connection)
         .await?;
     }
     let read: HashSet<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
@@ -455,13 +471,12 @@ async fn write(
     // for a week.
     let held = gone.len() > 1 && gone.len() * 2 > listed && !hold_expired;
     for old in gone.iter().filter(|_| !held) {
-        sqlx::query(
-            "UPDATE llm_models SET removed_at = NOW(), changed_at = NOW() WHERE vendor_id = $1 AND model_id = $2",
-        )
-        .bind(&vendor.id)
-        .bind(&old.model_id)
-        .execute(&mut *connection)
-        .await?;
+        connection
+            .run(
+                "UPDATE llm_models SET removed_at = NOW(), changed_at = NOW() WHERE vendor_id = $1 AND model_id = $2",
+                &[&vendor.id, &old.model_id],
+            )
+            .await?;
         changes.push(Change {
             model_id: old.model_id.clone(),
             kind: "removed",
@@ -475,54 +490,60 @@ async fn write(
     }
     let source_url = source_url(pages);
     for change in &changes {
-        sqlx::query(
-            "INSERT INTO llm_changes (vendor_id, model_id, kind, before, after, source_url)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&vendor.id)
-        .bind(&change.model_id)
-        .bind(change.kind)
-        .bind(change.before.as_ref().map(Json))
-        .bind(change.after.as_ref().map(Json))
-        .bind(source_url)
-        .execute(&mut *connection)
-        .await?;
+        connection
+            .run(
+                "INSERT INTO llm_changes (vendor_id, model_id, kind, before, after, source_url)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &vendor.id,
+                    &change.model_id,
+                    &change.kind,
+                    &change.before.as_ref().map(Json),
+                    &change.after.as_ref().map(Json),
+                    &source_url,
+                ],
+            )
+            .await?;
     }
     // An import keeps the pages' text even when partial: the models a later read completes
     // were on them all along, not released.
     for page in pages {
-        sqlx::query(
-            "UPDATE llm_sources SET checked_at = NOW(), failures = 0, error = NULL,
-                changed_at = CASE WHEN $3 AND content_hash IS DISTINCT FROM $2 THEN NOW() ELSE changed_at END,
-                content_hash = CASE WHEN $3 THEN $2 ELSE content_hash END,
-                content = CASE WHEN $3 OR $5 THEN $4 ELSE content END
-             WHERE id = $1",
-        )
-        .bind(page.source_id)
-        .bind(&page.hash)
-        .bind(complete && !held)
-        .bind(page.text())
-        .bind(import)
-        .execute(&mut *connection)
-        .await?;
+        connection
+            .run(
+                "UPDATE llm_sources SET checked_at = NOW(), failures = 0, error = NULL,
+                    changed_at = CASE WHEN $3 AND content_hash IS DISTINCT FROM $2 THEN NOW() ELSE changed_at END,
+                    content_hash = CASE WHEN $3 THEN $2 ELSE content_hash END,
+                    content = CASE WHEN $3 OR $5 THEN $4 ELSE content END
+                 WHERE id = $1",
+                &[
+                    &page.source_id,
+                    &page.hash,
+                    &(complete && !held),
+                    &page.text(),
+                    &import,
+                ],
+            )
+            .await?;
     }
     let error = if held {
         Some("官方页面不再列出多数已收录模型，暂缓下线；一周后页面仍如此时下线")
     } else {
         (!complete).then_some("部分模型未通过核验，下次运行重新读取")
     };
-    sqlx::query(
-        "UPDATE llm_vendors SET checked_at = NOW(), verified_at = NOW(), error = $2,
-            held_since = CASE WHEN $3 THEN COALESCE(held_since, NOW()) END,
-            docs = COALESCE($4, docs)
-         WHERE id = $1",
-    )
-    .bind(&vendor.id)
-    .bind(error)
-    .bind(held)
-    .bind(docs.filter(|url| url.len() <= MAX_URL))
-    .execute(&mut *connection)
-    .await?;
+    connection
+        .run(
+            "UPDATE llm_vendors SET checked_at = NOW(), verified_at = NOW(), error = $2,
+                held_since = CASE WHEN $3 THEN COALESCE(held_since, NOW()) END,
+                docs = COALESCE($4, docs)
+             WHERE id = $1",
+            &[
+                &vendor.id,
+                &error,
+                &held,
+                &docs.filter(|url| url.len() <= MAX_URL),
+            ],
+        )
+        .await?;
     Ok(changes.len())
 }
 
@@ -545,32 +566,36 @@ pub(crate) async fn publish(
     complete: bool,
     docs: Option<&str>,
 ) -> Result<usize> {
-    let mut transaction = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
     let mut ids = Vec::with_capacity(pages.len());
     for (weight, page) in (0..).step_by(10).zip(pages.iter_mut()) {
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO llm_sources (vendor_id, kind, url, currency, sort_weight)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (vendor_id, url) DO UPDATE SET kind = EXCLUDED.kind,
-                currency = EXCLUDED.currency, sort_weight = EXCLUDED.sort_weight
-             RETURNING id",
-        )
-        .bind(&vendor.id)
-        .bind(page.kind.as_str())
-        .bind(&page.url)
-        .bind(page.currency.map(Currency::as_str))
-        .bind(weight)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let id: i64 = transaction
+            .value(
+                "INSERT INTO llm_sources (vendor_id, kind, url, currency, sort_weight)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (vendor_id, url) DO UPDATE SET kind = EXCLUDED.kind,
+                    currency = EXCLUDED.currency, sort_weight = EXCLUDED.sort_weight
+                 RETURNING id",
+                &[
+                    &vendor.id,
+                    &page.kind.as_str(),
+                    &page.url,
+                    &page.currency.map(Currency::as_str),
+                    &weight,
+                ],
+            )
+            .await?;
         page.source_id = id;
         ids.push(id);
     }
     // The pages being replaced still name the models they listed, so none of those is new.
-    let mut changes = write(&mut transaction, vendor, &pages, &models, complete, docs).await?;
-    sqlx::query("DELETE FROM llm_sources WHERE vendor_id = $1 AND id <> ALL($2)")
-        .bind(&vendor.id)
-        .bind(&ids)
-        .execute(&mut *transaction)
+    let mut changes = write(&transaction, vendor, &pages, &models, complete, docs).await?;
+    transaction
+        .run(
+            "DELETE FROM llm_sources WHERE vendor_id = $1 AND id <> ALL($2)",
+            &[&vendor.id, &ids],
+        )
         .await?;
     if vendor.standing != Standing::Active {
         let shown = current(&models, |model| {
@@ -585,22 +610,24 @@ pub(crate) async fn publish(
             )
         })
         .len();
-        sqlx::query(
-            "UPDATE llm_vendors SET state = 'active', state_changed_at = NOW() WHERE id = $1",
-        )
-        .bind(&vendor.id)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "INSERT INTO llm_changes (vendor_id, kind, before, after, source_url)
-             VALUES ($1, 'vendor_added', $2, $3, $4)",
-        )
-        .bind(&vendor.id)
-        .bind(Json(json!({"state": vendor.standing.as_str()})))
-        .bind(Json(json!({"models": shown})))
-        .bind(source_url(&pages))
-        .execute(&mut *transaction)
-        .await?;
+        transaction
+            .run(
+                "UPDATE llm_vendors SET state = 'active', state_changed_at = NOW() WHERE id = $1",
+                &[&vendor.id],
+            )
+            .await?;
+        transaction
+            .run(
+                "INSERT INTO llm_changes (vendor_id, kind, before, after, source_url)
+                 VALUES ($1, 'vendor_added', $2, $3, $4)",
+                &[
+                    &vendor.id,
+                    &Json(json!({"state": vendor.standing.as_str()})),
+                    &Json(json!({"models": shown})),
+                    &source_url(&pages),
+                ],
+            )
+            .await?;
         changes += 1;
     }
     transaction.commit().await?;
@@ -611,63 +638,71 @@ pub(crate) async fn publish(
 /// and none could be found from its homepage. Its models go with it: if it returns, its
 /// pages are read as a new provider's.
 pub(crate) async fn retire(state: &AppState, vendor: &Vendor, reason: &str) -> Result<()> {
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM llm_vendors WHERE id = $1 FOR UPDATE")
-        .bind(&vendor.id)
-        .execute(&mut *transaction)
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .run(
+            "SELECT 1 FROM llm_vendors WHERE id = $1 FOR UPDATE",
+            &[&vendor.id],
+        )
         .await?;
-    let models = sqlx::query("DELETE FROM llm_models WHERE vendor_id = $1")
-        .bind(&vendor.id)
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
-    sqlx::query("UPDATE llm_sources SET content = NULL, content_hash = NULL WHERE vendor_id = $1")
-        .bind(&vendor.id)
-        .execute(&mut *transaction)
+    let models = transaction
+        .run("DELETE FROM llm_models WHERE vendor_id = $1", &[&vendor.id])
         .await?;
-    sqlx::query(
-        "UPDATE llm_vendors SET state = 'offline', state_changed_at = NOW(), checked_at = NOW(),
-            held_since = NULL, error = $2
-         WHERE id = $1",
-    )
-    .bind(&vendor.id)
-    .bind(clip(reason))
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query(
-        "INSERT INTO llm_changes (vendor_id, kind, before, source_url)
-         VALUES ($1, 'vendor_removed', $2, $3)",
-    )
-    .bind(&vendor.id)
-    .bind(Json(json!({"models": models})))
-    .bind(&vendor.homepage)
-    .execute(&mut *transaction)
-    .await?;
+    transaction
+        .run(
+            "UPDATE llm_sources SET content = NULL, content_hash = NULL WHERE vendor_id = $1",
+            &[&vendor.id],
+        )
+        .await?;
+    transaction
+        .run(
+            "UPDATE llm_vendors SET state = 'offline', state_changed_at = NOW(), checked_at = NOW(),
+                held_since = NULL, error = $2
+             WHERE id = $1",
+            &[&vendor.id, &clip(reason)],
+        )
+        .await?;
+    transaction
+        .run(
+            "INSERT INTO llm_changes (vendor_id, kind, before, source_url)
+             VALUES ($1, 'vendor_removed', $2, $3)",
+            &[
+                &vendor.id,
+                &Json(json!({"models": models})),
+                &vendor.homepage,
+            ],
+        )
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
 
-/// Every provider the catalogue knows, in any state: what discovery must not add again.
-#[derive(Debug, FromRow)]
-pub(crate) struct Known {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) name_en: String,
-    pub(crate) region: String,
-    pub(crate) domains: Vec<String>,
-    /// Its registered pages.
-    pub(crate) urls: Vec<String>,
+row! {
+    /// Every provider the catalogue knows, in any state: what discovery must not add again.
+    #[derive(Debug)]
+    pub(crate) struct Known {
+        pub(crate) id: String,
+        pub(crate) name: String,
+        pub(crate) name_en: String,
+        pub(crate) region: String,
+        pub(crate) domains: Vec<String>,
+        /// Its registered pages.
+        pub(crate) urls: Vec<String>,
+    }
 }
 
 pub(crate) async fn known(state: &AppState) -> Result<Vec<Known>> {
-    Ok(sqlx::query_as(
-        "SELECT v.id, v.name, v.name_en, v.region, v.domains,
-                COALESCE(array_agg(s.url) FILTER (WHERE s.url IS NOT NULL), '{}') AS urls
-         FROM llm_vendors v LEFT JOIN llm_sources s ON s.vendor_id = v.id
-         GROUP BY v.id ORDER BY v.sort_weight, v.id",
-    )
-    .fetch_all(&state.pool)
-    .await?)
+    state
+        .pool
+        .all(
+            "SELECT v.id, v.name, v.name_en, v.region, v.domains,
+                    COALESCE(array_agg(s.url) FILTER (WHERE s.url IS NOT NULL), '{}') AS urls
+             FROM llm_vendors v LEFT JOIN llm_sources s ON s.vendor_id = v.id
+             GROUP BY v.id ORDER BY v.sort_weight, v.id",
+            &[],
+        )
+        .await
 }
 
 /// Registers a price page an administrator pointed to; a provider not listed yet is tried
@@ -678,21 +713,22 @@ pub(crate) async fn register(
     url: &str,
     currency: Currency,
 ) -> Result<()> {
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO llm_sources (vendor_id, kind, url, currency, sort_weight)
-         SELECT $1, 'pricing', $2, $3, COALESCE(MAX(sort_weight), 0) + 10
-         FROM llm_sources WHERE vendor_id = $1
-         ON CONFLICT (vendor_id, url) DO NOTHING",
-    )
-    .bind(vendor)
-    .bind(url)
-    .bind(currency.as_str())
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query("UPDATE llm_vendors SET checked_at = NULL WHERE id = $1 AND state <> 'active'")
-        .bind(vendor)
-        .execute(&mut *transaction)
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .run(
+            "INSERT INTO llm_sources (vendor_id, kind, url, currency, sort_weight)
+             SELECT $1, 'pricing', $2, $3, COALESCE(MAX(sort_weight), 0) + 10
+             FROM llm_sources WHERE vendor_id = $1
+             ON CONFLICT (vendor_id, url) DO NOTHING",
+            &[&vendor, &url, &currency.as_str()],
+        )
+        .await?;
+    transaction
+        .run(
+            "UPDATE llm_vendors SET checked_at = NULL WHERE id = $1 AND state <> 'active'",
+            &[&vendor],
+        )
         .await?;
     transaction.commit().await?;
     Ok(())
@@ -713,25 +749,27 @@ pub(crate) struct Proposal {
 }
 
 pub(crate) async fn propose(state: &AppState, proposal: &Proposal) -> Result<bool> {
-    let mut transaction = state.pool.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO llm_vendors (id, name, name_en, region, homepage, domains, note, state,
-            origin, sort_weight, state_changed_at)
-         SELECT $1, $2, $3, $4, $5, $6, $7, 'candidate', 'discovered',
-            COALESCE(MAX(sort_weight), 0) + 10, NOW()
-         FROM llm_vendors
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(&proposal.id)
-    .bind(&proposal.name)
-    .bind(&proposal.name_en)
-    .bind(proposal.region)
-    .bind(&proposal.homepage)
-    .bind(&proposal.domains)
-    .bind(&proposal.note)
-    .execute(&mut *transaction)
-    .await?
-    .rows_affected();
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    let inserted = transaction
+        .run(
+            "INSERT INTO llm_vendors (id, name, name_en, region, homepage, domains, note, state,
+                origin, sort_weight, state_changed_at)
+             SELECT $1, $2, $3, $4, $5, $6, $7, 'candidate', 'discovered',
+                COALESCE(MAX(sort_weight), 0) + 10, NOW()
+             FROM llm_vendors
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                &proposal.id,
+                &proposal.name,
+                &proposal.name_en,
+                &proposal.region,
+                &proposal.homepage,
+                &proposal.domains,
+                &proposal.note,
+            ],
+        )
+        .await?;
     if inserted == 0 {
         return Ok(false);
     }
@@ -741,14 +779,12 @@ pub(crate) async fn propose(state: &AppState, proposal: &Proposal) -> Result<boo
         } else {
             Currency::Usd
         };
-        sqlx::query(
-            "INSERT INTO llm_sources (vendor_id, kind, url, currency) VALUES ($1, 'pricing', $2, $3)",
-        )
-        .bind(&proposal.id)
-        .bind(url)
-        .bind(currency.as_str())
-        .execute(&mut *transaction)
-        .await?;
+        transaction
+            .run(
+                "INSERT INTO llm_sources (vendor_id, kind, url, currency) VALUES ($1, 'pricing', $2, $3)",
+                &[&proposal.id, url, &currency.as_str()],
+            )
+            .await?;
     }
     transaction.commit().await?;
     Ok(true)
@@ -758,7 +794,8 @@ pub(crate) async fn propose(state: &AppState, proposal: &Proposal) -> Result<boo
 /// model leaves with its last change, and a discovered provider not listed within eight
 /// weeks is forgotten, so the news can propose it afresh.
 pub(crate) async fn prune(state: &AppState) -> Result<u64> {
-    let mut transaction = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
     let mut total = 0;
     for statement in [
         "DELETE FROM llm_changes WHERE detected_at < NOW() - INTERVAL '1 day'",
@@ -767,10 +804,7 @@ pub(crate) async fn prune(state: &AppState) -> Result<u64> {
          WHERE origin = 'discovered' AND state <> 'active'
            AND COALESCE(state_changed_at, created_at) < NOW() - INTERVAL '56 days'",
     ] {
-        total += sqlx::query(statement)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected();
+        total += transaction.run(statement, &[]).await?;
     }
     transaction.commit().await?;
     Ok(total)

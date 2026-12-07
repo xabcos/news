@@ -1,13 +1,12 @@
 use super::*;
-use chrono::{Duration, Utc};
 use place::{fold, is_item, matched, slug};
-use std::collections::HashSet;
+use std::{collections::HashSet, time::SystemTime};
 use unicode_normalization::UnicodeNormalization;
 
 fn window() -> NewsWindow {
     NewsWindow {
-        start: Utc::now() - Duration::hours(24),
-        end: Utc::now(),
+        start: SystemTime::now() - clock::HOUR * 24,
+        end: SystemTime::now(),
     }
 }
 
@@ -73,9 +72,9 @@ fn destinations_are_addressed_by_their_guide() {
 
 #[test]
 fn regions_take_turns() {
-    let at = |hours: i64| NewsWindow {
-        start: Utc::now(),
-        end: chrono::DateTime::from_timestamp(hours * 3600, 0).unwrap(),
+    let at = |hours: u32| NewsWindow {
+        start: SystemTime::now(),
+        end: SystemTime::UNIX_EPOCH + clock::HOUR * hours,
     };
     let seen = (0..12)
         .step_by(2)
@@ -105,9 +104,9 @@ fn reads_the_named_places_by_post() {
 
 #[test]
 fn confirms_posts_with_their_photographs_in_order() {
-    let created = Utc::now() - Duration::hours(2);
+    let created = SystemTime::now() - clock::HOUR * 2;
     let record = || {
-        json!({ "created_at": created, "user": { "name": " ハッシー ", "screen_name": "famcom103" },
+        json!({ "created_at": clock::format_rfc3339(created), "user": { "name": " ハッシー ", "screen_name": "famcom103" },
             "text": "早く着きすぎて野宮神社参拝出来た。 https://t.co/NbOYXwl3EA", "lang": "ja",
             "mediaDetails": [photo("One", 4000, 2256), photo("Small", 800, 600), photo("Two", 2256, 4000),
                 photo("Three", 3000, 2000), photo("Four", 2000, 3000), photo("Five", 3000, 3000)] })
@@ -151,7 +150,8 @@ fn confirms_posts_with_their_photographs_in_order() {
         "X 标记为敏感内容"
     );
     assert_eq!(
-        refused(|value| value["created_at"] = json!(Utc::now() - Duration::days(3))),
+        refused(|value| value["created_at"] =
+            json!(clock::format_rfc3339(SystemTime::now() - clock::DAY * 3))),
         "发布时间不在采集窗口内"
     );
     assert_eq!(
@@ -457,7 +457,7 @@ async fn world(
                     assert_eq!(target, "/upload");
                     json(json!({
                         "direct_link": format!("https://media.example.test/files/{upload}.jpg"),
-                        "expires_at": Utc::now() + Duration::hours(36),
+                        "expires_at": clock::format_rfc3339(SystemTime::now() + clock::HOUR * 36),
                     }))
                 }
                 "www.wikidata.org" => match query["action"].as_str() {
@@ -564,25 +564,21 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     use std::sync::Mutex;
     let database_url =
         std::env::var("NEWS_TRAVEL_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_travel_test"));
-    // A database left by an earlier run starts over; a fresh one has no tables yet.
+    crate::db::assert_disposable(&database_url, "news_travel_test");
+    let pool = crate::db::connect(&database_url, 1).await.unwrap();
+    // A database left by an earlier run starts over.
     for statement in [
         "DELETE FROM runs WHERE topic_id = 'travel'",
         "DELETE FROM items WHERE topic_id = 'travel'",
         "DELETE FROM travel_places",
         "UPDATE topics SET enabled = true, last_run_at = NULL, last_status = NULL WHERE owner_user_id IS NULL",
     ] {
-        sqlx::query(statement).execute(&pool).await.ok();
+        pool.run(statement, &[]).await.unwrap();
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let id = |n: u64| (2_105_000_000_000_000_000_u64 + n).to_string();
     let record = |account: &str, text: &str, lang: &str, photos: Value| {
-        json!({ "__typename": "Tweet", "created_at": now - Duration::hours(2), "text": text, "lang": lang,
+        json!({ "__typename": "Tweet", "created_at": clock::format_rfc3339(now - clock::HOUR * 2), "text": text, "lang": lang,
             "user": { "name": account.to_uppercase(), "screen_name": account }, "mediaDetails": photos })
     };
     // (post, account, words, language, place, place in English)
@@ -817,7 +813,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
             json!({ "title": format!("旅途{n}"), "title_en": format!("Journey {n}"),
                 "summary": "旅途中的风景。", "summary_en": "A view from the road.",
                 "url": format!("https://x.com/{account}/status/{}", id(*n)), "source": "Model",
-                "published_at": now - Duration::hours(1), "tags": ["风景"], "tags_en": ["Scenery"],
+                "published_at": clock::format_rfc3339(now - clock::HOUR), "tags": ["风景"], "tags_en": ["Scenery"],
                 "importance": 4, "place": place, "place_en": place_en })
         })
         .collect::<Vec<_>>();
@@ -894,8 +890,9 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     state.http = client();
     state.origin_http = client();
 
-    let topic: Topic = sqlx::query_as("SELECT * FROM topics WHERE id = 'travel'")
-        .fetch_one(&state.pool)
+    let topic: Topic = state
+        .pool
+        .one("SELECT * FROM topics WHERE id = 'travel'", &[])
         .await
         .unwrap();
     assert!(is_travel(&topic) && topic.enabled && topic.visible);
@@ -921,13 +918,14 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .await
         .unwrap();
     let (status, new, dropped, payload) = loop {
-        let row: (String, i32, i32, Option<Value>) = sqlx::query_as(
-            "SELECT status, new_count, dropped_count, payload FROM runs WHERE id = $1",
-        )
-        .bind(run)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
+        let row: (String, i32, i32, Option<Value>) = state
+            .pool
+            .one(
+                "SELECT status, new_count, dropped_count, payload FROM runs WHERE id = $1",
+                &[&run],
+            )
+            .await
+            .unwrap();
         if row.0 != "running" {
             break row;
         }
@@ -991,12 +989,14 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .collect::<Vec<_>>();
     assert_eq!(corrected, [false, true]);
 
-    let places = sqlx::query_as::<_, (String, String, String, String, String, bool, i16)>(
-        "SELECT id, slug, name, country, country_id, guide IS NOT NULL, guide_attempts FROM travel_places ORDER BY id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap();
+    let places = state
+        .pool
+        .all::<(String, String, String, String, String, bool, i16)>(
+            "SELECT id, slug, name, country, country_id, guide IS NOT NULL, guide_attempts FROM travel_places ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
     let place = |id: &str, slug: &str, name: &str, country: &str, country_id: &str, guide: bool| {
         (
             id.to_owned(),
@@ -1024,13 +1024,15 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         Value,
         String,
         String,
-    ) = sqlx::query_as(
-        "SELECT m.spot_id, m.spot, m.place_id, m.extra_photos, m.text, m.lang FROM travel_moments m
+    ) = state
+        .pool
+        .one(
+            "SELECT m.spot_id, m.spot, m.place_id, m.extra_photos, m.text, m.lang FROM travel_moments m
              JOIN items i ON i.id = m.item_id WHERE i.url LIKE '%/alice/%'",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         (spot_id.as_str(), spot.as_str(), destination.as_str()),
         ("Q501266", "野宫神社", "Q34600")
@@ -1052,8 +1054,9 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         photos[0]["origin_url"],
         "https://pbs.twimg.com/media/AliceTwo?format=jpg&name=medium"
     );
-    let guide: Value = sqlx::query_scalar("SELECT guide FROM travel_places WHERE id = 'Q34600'")
-        .fetch_one(&state.pool)
+    let guide: Value = state
+        .pool
+        .value("SELECT guide FROM travel_places WHERE id = 'Q34600'", &[])
         .await
         .unwrap();
     let names = |field: &str| {
@@ -1070,7 +1073,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     assert_eq!(guide["origin"], "名字的意思是都城。");
     assert_eq!(guide["sources"].as_array().unwrap().len(), 3);
 
-    let today = state.digest.today();
+    let today = Day::today();
     let snapshot = state
         .digest
         .snapshot(&state, TOPIC_ID, today)
@@ -1111,13 +1114,15 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .unwrap();
     assert_eq!(bangkok.travel.as_ref().unwrap()["place"]["name"], "曼谷");
     // A moment keeps the likes its post had when X confirmed it.
-    let likes: Vec<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT i.source, m.likes FROM travel_moments m JOIN items i ON i.id = m.item_id
+    let likes: Vec<(String, Option<i64>)> = state
+        .pool
+        .all(
+            "SELECT i.source, m.likes FROM travel_moments m JOIN items i ON i.id = m.item_id
          WHERE i.source IN ('ALICE', 'JACK') ORDER BY i.source",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(likes, [("ALICE".into(), Some(101)), ("JACK".into(), None)]);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1173,16 +1178,18 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         assert!(!html.contains(text), "unexpected {text}");
     }
     // Older moments load a page at a time after the newest one.
-    let (time, newest): (chrono::DateTime<Utc>, uuid::Uuid) = sqlx::query_as(
-        "SELECT i.first_seen_at, i.id FROM items i JOIN travel_moments m ON m.item_id = i.id
+    let (time, newest): (SystemTime, uuid::Uuid) = state
+        .pool
+        .one(
+            "SELECT i.first_seen_at, i.id FROM items i JOIN travel_moments m ON m.item_id = i.id
          WHERE m.place_id = 'Q34600' ORDER BY i.first_seen_at DESC, i.id DESC LIMIT 1",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     let page: Value = get(&format!(
         "/travel/kyoto/moments?before={}_{newest}",
-        time.timestamp_micros()
+        clock::unix_micros(time)
     ))
     .await
     .unwrap()
@@ -1199,7 +1206,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
             "/travel/kyoto/guide.json".into(),
             format!(
                 "/travel/kyoto/moments?before={}_{newest}",
-                time.timestamp_micros()
+                clock::unix_micros(time)
             ),
         ],
     )
@@ -1263,13 +1270,15 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         ["hokkaido", "bangkok", "kyoto", "manhattan"]
     );
     // Hokkaido has several moments; its most liked one stands for it.
-    let hokkaido: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT m.likes, i.image->>'url' FROM travel_moments m JOIN items i ON i.id = m.item_id
+    let hokkaido: Vec<(i64, String)> = state
+        .pool
+        .all(
+            "SELECT m.likes, i.image->>'url' FROM travel_moments m JOIN items i ON i.id = m.item_id
          JOIN travel_places p ON p.id = m.place_id WHERE p.slug = 'hokkaido' ORDER BY m.likes DESC",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     assert!(hokkaido.len() > 1 && hokkaido[0].0 > hokkaido[1].0);
     assert_eq!(map["featured"][0]["likes"], hokkaido[0].0);
     assert_eq!(map["featured"][0]["photo"]["url"], hokkaido[0].1);
@@ -1332,14 +1341,16 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
 
     // A guide that keeps failing is tried again in later runs, up to three times; one whose
     // pages cannot be read waits for a later run without using up its attempts.
-    sqlx::query(
-        "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
+    state
+        .pool
+        .run(
+            "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
              latitude, longitude, voyage) VALUES ('Q404', 'unreachable', '远方', 'Faraway', 'Q404',
              '远方', 'Faraway', 0, 0, 'Unreachable')",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     let mut usage = crate::fetch::Usage::default();
     let deadline = Instant::now() + std::time::Duration::from_secs(600);
     for _ in 0..3 {
@@ -1353,17 +1364,23 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
             "{outcomes:?}"
         );
     }
-    let attempts: i16 =
-        sqlx::query_scalar("SELECT guide_attempts FROM travel_places WHERE id = 'Q404'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let attempts: i16 = state
+        .pool
+        .value(
+            "SELECT guide_attempts FROM travel_places WHERE id = 'Q404'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(attempts, 0);
-    let attempts: i16 =
-        sqlx::query_scalar("SELECT guide_attempts FROM travel_places WHERE id = 'Q11299'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let attempts: i16 = state
+        .pool
+        .value(
+            "SELECT guide_attempts FROM travel_places WHERE id = 'Q11299'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(attempts, 3);
     // Photographed again, a destination that used up its tries gets fresh ones at once.
     let outcomes = guide::write(&state, &topic, &["Q11299".to_owned()], &mut usage, deadline)
@@ -1373,38 +1390,47 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         outcomes.iter().any(|outcome| outcome["place"] == "Q11299"),
         "{outcomes:?}"
     );
-    let attempts: i16 =
-        sqlx::query_scalar("SELECT guide_attempts FROM travel_places WHERE id = 'Q11299'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let attempts: i16 = state
+        .pool
+        .value(
+            "SELECT guide_attempts FROM travel_places WHERE id = 'Q11299'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(attempts, 1);
 
     // The map and the onward links name only destinations with a page: a place with only a guide
     // joins both, one whose moments are all hidden leaves them, and old moments fade its pin.
-    sqlx::query(
-        "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
+    state
+        .pool
+        .run(
+            "INSERT INTO travel_places (id, slug, name, name_en, country_id, country, country_en,
              latitude, longitude, voyage, guide, guide_at)
          SELECT 'Q169134', 'nara', '奈良市', 'Nara', country_id, country, country_en, 34.68, 135.8,
              'Nara', guide, guide_at FROM travel_places WHERE slug = 'kyoto'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE items SET hidden = true WHERE id IN (SELECT m.item_id FROM travel_moments m
+            &[],
+        )
+        .await
+        .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE items SET hidden = true WHERE id IN (SELECT m.item_id FROM travel_moments m
          JOIN travel_places p ON p.id = m.place_id WHERE p.slug = 'manhattan')",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE items SET day = day - 10 WHERE id IN (SELECT m.item_id FROM travel_moments m
+            &[],
+        )
+        .await
+        .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE items SET day = day - 10 WHERE id IN (SELECT m.item_id FROM travel_moments m
          JOIN travel_places p ON p.id = m.place_id WHERE p.slug = 'bangkok')",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     let map: Value = get("/travel/map.json").await.unwrap().json().await.unwrap();
     let pins = map["places"]
         .as_array()
@@ -1440,15 +1466,17 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     assert!(focus.contains("奈良市（Nara，日本）"), "{focus}");
 
     // The briefing neither collects nor reads travel moments.
-    sqlx::query("UPDATE topics SET enabled = (id = 'travel')")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled = (id = 'travel')", &[])
         .await
         .unwrap();
     crate::runner::collect_briefing(&state, window())
         .await
         .unwrap();
-    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE topic_id = 'travel'")
-        .fetch_one(&state.pool)
+    let runs: i64 = state
+        .pool
+        .value("SELECT COUNT(*) FROM runs WHERE topic_id = 'travel'", &[])
         .await
         .unwrap();
     assert_eq!(runs, 1);

@@ -7,6 +7,8 @@
 
 use crate::{
     auth::{self, User},
+    clock::{self, Day},
+    db::{Db, row},
     error::{ApiJson, AppError, Result},
     state::AppState,
 };
@@ -17,14 +19,13 @@ use axum::{
     http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use deadpool_postgres::{Pool, Transaction};
 use hmac::{Hmac, KeyInit, Mac};
 use qrcode::{QrCode, render::svg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use sqlx::{FromRow, PgPool};
-use std::time::Duration as StdDuration;
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -32,44 +33,56 @@ type HmacSha256 = Hmac<Sha256>;
 
 const PRO_PRICE_FEN: i64 = 9_900;
 const PRO_DURATION_DAYS: i32 = 31;
-const PAYMENT_CREATE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
-const PAYMENT_CLAIM_TTL: ChronoDuration = ChronoDuration::minutes(2);
+const PAYMENT_CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+const PAYMENT_CLAIM_TTL: Duration = Duration::from_mins(2);
 const ORDER_CLEANUP_BATCH_SIZE: i64 = 500;
 const ORDER_CLEANUP_MAX_BATCHES: usize = 20;
 
-#[derive(Debug, Serialize, FromRow)]
-pub(crate) struct Plan {
-    pub(crate) code: String,
-    pub(crate) name: String,
-    pub(crate) price_fen: i64,
-    pub(crate) duration_days: i32,
-    pub(crate) description: String,
-    pub(crate) active: bool,
-    pub(crate) sort_weight: i32,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+row! {
+    #[derive(Debug, Serialize)]
+    pub(crate) struct Plan {
+        pub(crate) code: String,
+        pub(crate) name: String,
+        pub(crate) price_fen: i64,
+        pub(crate) duration_days: i32,
+        pub(crate) description: String,
+        pub(crate) active: bool,
+        pub(crate) sort_weight: i32,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub(crate) created_at: SystemTime,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub(crate) updated_at: SystemTime,
+    }
 }
 
-#[derive(Debug, Serialize, FromRow)]
-pub(crate) struct Order {
-    pub(crate) id: i64,
-    pub(crate) plan_code: String,
-    pub(crate) out_trade_no: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_trade_no: Option<String>,
-    pub(crate) amount_fen: i64,
-    pub(crate) duration_days: i32,
-    pub(crate) status: String,
-    pub(crate) expires_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) paid_at: Option<DateTime<Utc>>,
-    /// The provider's checkout; `OrderResponse::payment` exposes it while it is usable.
-    #[serde(skip_serializing)]
-    pub(crate) payment: Value,
-    #[serde(skip_serializing)]
-    pub(crate) payment_started_at: Option<DateTime<Utc>>,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
+row! {
+    #[derive(Debug, Serialize)]
+    pub(crate) struct Order {
+        pub(crate) id: i64,
+        pub(crate) plan_code: String,
+        pub(crate) out_trade_no: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) provider_trade_no: Option<String>,
+        pub(crate) amount_fen: i64,
+        pub(crate) duration_days: i32,
+        pub(crate) status: String,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub(crate) expires_at: SystemTime,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            with = "crate::clock::rfc3339::option"
+        )]
+        pub(crate) paid_at: Option<SystemTime>,
+        /// The provider's checkout; `OrderResponse::payment` exposes it while it is usable.
+        #[serde(skip_serializing)]
+        pub(crate) payment: Value,
+        #[serde(skip_serializing)]
+        pub(crate) payment_started_at: Option<SystemTime>,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub(crate) created_at: SystemTime,
+        #[serde(with = "crate::clock::rfc3339")]
+        pub(crate) updated_at: SystemTime,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -108,8 +121,12 @@ pub(crate) struct YpayPayment {
     pub(crate) sign_data: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) h5_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) expired_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::clock::rfc3339::option"
+    )]
+    pub(crate) expired_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,15 +143,17 @@ pub(crate) struct PaymentWebhookRequest {
     pub(crate) status: String,
 }
 
-#[derive(Debug, FromRow)]
-struct PaymentOrder {
-    id: i64,
-    user_id: i64,
-    plan_code: String,
-    amount_fen: i64,
-    duration_days: i32,
-    status: String,
-    paid_at: Option<DateTime<Utc>>,
+row! {
+    #[derive(Debug)]
+    struct PaymentOrder {
+        id: i64,
+        user_id: i64,
+        plan_code: String,
+        amount_fen: i64,
+        duration_days: i32,
+        status: String,
+        paid_at: Option<SystemTime>,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -152,17 +171,19 @@ struct YpayCreateOrderRequest {
 }
 
 pub(crate) async fn list_plans(State(state): State<AppState>) -> Result<Json<PlansResponse>> {
-    let plans = sqlx::query_as::<_, Plan>(
-        r#"
-        SELECT code, name, price_fen, duration_days, description, active,
-               sort_weight, created_at, updated_at
-        FROM plans
-        WHERE active = TRUE
-        ORDER BY sort_weight, code
-        "#,
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let plans = state
+        .pool
+        .all::<Plan>(
+            r#"
+            SELECT code, name, price_fen, duration_days, description, active,
+                   sort_weight, created_at, updated_at
+            FROM plans
+            WHERE active = TRUE
+            ORDER BY sort_weight, code
+            "#,
+            &[],
+        )
+        .await?;
     Ok(Json(PlansResponse {
         plans,
         checkout_enabled: payment_enabled(&state),
@@ -180,18 +201,19 @@ pub(crate) async fn create_order(
     if plan_code != "pro" {
         return Err(AppError::BadRequest("当前仅支持 Pro 套餐".into()));
     }
-    let plan = sqlx::query_as::<_, Plan>(
-        r#"
-        SELECT code, name, price_fen, duration_days, description, active,
-               sort_weight, created_at, updated_at
-        FROM plans
-        WHERE code = $1 AND active = TRUE
-        "#,
-    )
-    .bind(&plan_code)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::BadRequest("当前套餐不可用".into()))?;
+    let plan = state
+        .pool
+        .optional::<Plan>(
+            r#"
+            SELECT code, name, price_fen, duration_days, description, active,
+                   sort_weight, created_at, updated_at
+            FROM plans
+            WHERE code = $1 AND active = TRUE
+            "#,
+            &[&plan_code],
+        )
+        .await?
+        .ok_or_else(|| AppError::BadRequest("当前套餐不可用".into()))?;
     if plan.price_fen != PRO_PRICE_FEN || plan.duration_days != PRO_DURATION_DAYS {
         return Err(AppError::Internal("Pro 套餐配置不一致".into()));
     }
@@ -200,38 +222,36 @@ pub(crate) async fn create_order(
     // Claim the local order in a short transaction. The YPay request happens
     // after commit so a slow provider cannot occupy a database connection, and
     // the committed pending row can still receive a webhook after a restart.
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(user_id)
-        .execute(&mut *transaction)
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .run("SELECT pg_advisory_xact_lock($1)", &[&user_id])
         .await?;
-    sqlx::query(
-        "UPDATE orders SET status = 'closed', updated_at = NOW() \
-         WHERE user_id = $1 AND plan_code = $2 AND status = 'pending' \
-         AND (expires_at <= NOW() OR created_at <= NOW() - INTERVAL '1 hour')",
-    )
-    .bind(user_id)
-    .bind(&plan.code)
-    .execute(&mut *transaction)
-    .await?;
-    let mut order = if let Some(order) = sqlx::query_as::<_, Order>(
-        r#"
-        SELECT *
-        FROM orders
-        WHERE user_id = $1 AND plan_code = $2 AND status = 'pending' AND expires_at > NOW()
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
-        FOR UPDATE
-        "#,
-    )
-    .bind(user_id)
-    .bind(&plan.code)
-    .fetch_optional(&mut *transaction)
-    .await?
+    transaction
+        .run(
+            "UPDATE orders SET status = 'closed', updated_at = NOW() \
+             WHERE user_id = $1 AND plan_code = $2 AND status = 'pending' \
+             AND (expires_at <= NOW() OR created_at <= NOW() - INTERVAL '1 hour')",
+            &[&user_id, &plan.code],
+        )
+        .await?;
+    let mut order = if let Some(order) = transaction
+        .optional::<Order>(
+            r#"
+            SELECT *
+            FROM orders
+            WHERE user_id = $1 AND plan_code = $2 AND status = 'pending' AND expires_at > NOW()
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+            &[&user_id, &plan.code],
+        )
+        .await?
     {
         order
     } else {
-        new_order(&mut transaction, user_id, &plan).await?
+        new_order(&transaction, user_id, &plan).await?
     };
     if let Some(payment) = stored_payment(&order) {
         transaction.commit().await?;
@@ -241,9 +261,11 @@ pub(crate) async fn create_order(
         }));
     }
 
-    let now = Utc::now();
     if let Some(started) = order.payment_started_at {
-        if now - started < PAYMENT_CLAIM_TTL {
+        if started
+            .elapsed()
+            .map_or(true, |age| age < PAYMENT_CLAIM_TTL)
+        {
             transaction.commit().await?;
             return Err(AppError::Conflict(
                 "支付二维码正在生成，请稍后刷新订单".into(),
@@ -253,50 +275,54 @@ pub(crate) async fn create_order(
         // but before saving its response. YPay does not accept duplicate
         // merchant numbers, so retire that uncertain local order; a signed
         // late webhook is still accepted and can credit it normally.
-        sqlx::query(
-            "UPDATE orders SET status = 'closed', updated_at = NOW() WHERE id = $1 AND status = 'pending'",
-        )
-        .bind(order.id)
-        .execute(&mut *transaction)
-        .await?;
-        order = new_order(&mut transaction, user_id, &plan).await?;
+        transaction
+            .run(
+                "UPDATE orders SET status = 'closed', updated_at = NOW() WHERE id = $1 AND status = 'pending'",
+                &[&order.id],
+            )
+            .await?;
+        order = new_order(&transaction, user_id, &plan).await?;
     }
-    let order = sqlx::query_as::<_, Order>(
-        r#"
-        UPDATE orders
-        SET payment_started_at = NOW(), updated_at = NOW()
-        WHERE id = $1 AND status = 'pending'
-        RETURNING *
-        "#,
-    )
-    .bind(order.id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let order = transaction
+        .one::<Order>(
+            r#"
+            UPDATE orders
+            SET payment_started_at = NOW(), updated_at = NOW()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            "#,
+            &[&order.id],
+        )
+        .await?;
     let claim_started_at = order
         .payment_started_at
         .ok_or_else(|| AppError::Internal("支付订单租约创建失败".into()))?;
     transaction.commit().await?;
+    drop(client);
 
     // Keep the lease on every provider error. A timeout or malformed response
     // is ambiguous: YPay may already have accepted the order, so reusing its
     // merchant number immediately could strand a paid checkout.
     let payment = create_ypay_order(&state, &user, &plan, &order).await?;
     let payment_value = serde_json::to_value(&payment)?;
-    let saved_order = sqlx::query_as::<_, Order>(
-        r#"
-        UPDATE orders
-        SET payment = $2, expires_at = LEAST(COALESCE($3, expires_at), created_at + INTERVAL '1 hour'),
-            payment_started_at = NULL, updated_at = NOW()
-        WHERE id = $1 AND status = 'pending' AND payment_started_at = $4
-        RETURNING *
-        "#,
-    )
-    .bind(order.id)
-    .bind(payment_value)
-    .bind(payment.expired_at)
-    .bind(claim_started_at)
-    .fetch_optional(&state.pool)
-    .await?;
+    let saved_order = state
+        .pool
+        .optional::<Order>(
+            r#"
+            UPDATE orders
+            SET payment = $2, expires_at = LEAST(COALESCE($3, expires_at), created_at + INTERVAL '1 hour'),
+                payment_started_at = NULL, updated_at = NOW()
+            WHERE id = $1 AND status = 'pending' AND payment_started_at = $4
+            RETURNING *
+            "#,
+            &[
+                &order.id,
+                &payment_value,
+                &payment.expired_at,
+                &claim_started_at,
+            ],
+        )
+        .await?;
     let order = if let Some(order) = saved_order {
         order
     } else {
@@ -321,18 +347,19 @@ pub(crate) async fn list_orders(
 ) -> Result<Json<Vec<Order>>> {
     auth::require_personal(&user)?;
     close_expired_orders(&state, user.id).await?;
-    let orders = sqlx::query_as::<_, Order>(
-        r#"
-        SELECT *
-        FROM orders
-        WHERE user_id = $1
-        ORDER BY created_at DESC, id DESC
-        LIMIT 20
-        "#,
-    )
-    .bind(user.id)
-    .fetch_all(&state.pool)
-    .await?;
+    let orders = state
+        .pool
+        .all::<Order>(
+            r#"
+            SELECT *
+            FROM orders
+            WHERE user_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT 20
+            "#,
+            &[&user.id],
+        )
+        .await?;
     Ok(Json(orders))
 }
 
@@ -360,7 +387,7 @@ pub(crate) async fn order_qr(
     validate_out_trade_no(&out_trade_no)?;
     close_expired_orders(&state, user.id).await?;
     let order = load_user_order(&state, user.id, &out_trade_no).await?;
-    if order.status != "pending" || order.expires_at <= Utc::now() {
+    if order.status != "pending" || order.expires_at <= SystemTime::now() {
         return Err(AppError::Conflict("当前订单无需继续支付".into()));
     }
     let payment = stored_payment(&order)
@@ -407,30 +434,27 @@ pub(crate) async fn payment_webhook(
     Ok(Json(json!({
         "ok": true,
         "duplicate": duplicate,
-        "pro_until": pro_until,
+        "pro_until": pro_until.map(clock::format_rfc3339),
     })))
 }
 
 async fn close_expired_orders(state: &AppState, user_id: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE orders SET status = 'closed', updated_at = NOW() \
-         WHERE user_id = $1 AND status = 'pending' \
-         AND (expires_at <= NOW() OR created_at <= NOW() - INTERVAL '1 hour')",
-    )
-    .bind(user_id)
-    .execute(&state.pool)
-    .await?;
+    state
+        .pool
+        .run(
+            "UPDATE orders SET status = 'closed', updated_at = NOW() \
+             WHERE user_id = $1 AND status = 'pending' \
+             AND (expires_at <= NOW() OR created_at <= NOW() - INTERVAL '1 hour')",
+            &[&user_id],
+        )
+        .await?;
     Ok(())
 }
 
 /// Runs independently of slow news/image maintenance and also when NEWS
 /// collection is disabled. The first interval tick performs startup catch-up.
-pub(crate) async fn maintenance_loop(
-    pool: PgPool,
-    timezone: chrono_tz::Tz,
-    shutdown: CancellationToken,
-) {
-    let mut interval = tokio::time::interval(StdDuration::from_secs(60));
+pub(crate) async fn maintenance_loop(pool: Pool, shutdown: CancellationToken) {
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cleaned_day = None;
     loop {
@@ -443,7 +467,7 @@ pub(crate) async fn maintenance_loop(
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "order closure deferred"),
         }
-        let day = Utc::now().with_timezone(&timezone).date_naive();
+        let day = Day::today();
         if cleaned_day != Some(day) {
             match cleanup_orders(&pool, day).await {
                 Ok(Some(deleted)) => {
@@ -459,23 +483,22 @@ pub(crate) async fn maintenance_loop(
     }
 }
 
-async fn close_pending_orders(pool: &PgPool) -> Result<u64> {
+async fn close_pending_orders(pool: &Pool) -> Result<u64> {
     let mut total = 0;
     for _ in 0..ORDER_CLEANUP_MAX_BATCHES {
-        let closed = sqlx::query(
-            r#"WITH expired AS (
-                   SELECT id FROM orders
-                   WHERE status='pending' AND paid_at IS NULL
-                     AND created_at <= NOW() - INTERVAL '1 hour'
-                   ORDER BY created_at,id LIMIT $1 FOR UPDATE SKIP LOCKED
-               )
-               UPDATE orders SET status='closed',updated_at=NOW()
-               WHERE id IN (SELECT id FROM expired)"#,
-        )
-        .bind(ORDER_CLEANUP_BATCH_SIZE)
-        .execute(pool)
-        .await?
-        .rows_affected();
+        let closed = pool
+            .run(
+                r#"WITH expired AS (
+                       SELECT id FROM orders
+                       WHERE status='pending' AND paid_at IS NULL
+                         AND created_at <= NOW() - INTERVAL '1 hour'
+                       ORDER BY created_at,id LIMIT $1 FOR UPDATE SKIP LOCKED
+                   )
+                   UPDATE orders SET status='closed',updated_at=NOW()
+                   WHERE id IN (SELECT id FROM expired)"#,
+                &[&ORDER_CLEANUP_BATCH_SIZE],
+            )
+            .await?;
         total += closed;
         if closed < ORDER_CLEANUP_BATCH_SIZE as u64 {
             break;
@@ -486,95 +509,104 @@ async fn close_pending_orders(pool: &PgPool) -> Result<u64> {
 
 /// The date marker and deletion commit together. A second process or restart
 /// observes the completed day, while a failed transaction can retry safely.
-async fn cleanup_orders(pool: &PgPool, day: NaiveDate) -> Result<Option<u64>> {
-    let mut tx = pool.begin().await?;
-    let locked: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended('news:order_cleanup',0))",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+async fn cleanup_orders(pool: &Pool, day: Day) -> Result<Option<u64>> {
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let locked = transaction
+        .value::<bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('news:order_cleanup',0))",
+            &[],
+        )
+        .await?;
     if !locked {
         return Ok(None);
     }
-    let last_day = sqlx::query_scalar::<_, NaiveDate>(
-        "SELECT last_completed_day FROM maintenance_state WHERE task='order_cleanup'",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+    let last_day = transaction
+        .optional_value::<Day>(
+            "SELECT last_completed_day FROM maintenance_state WHERE task='order_cleanup'",
+            &[],
+        )
+        .await?;
     if last_day.is_some_and(|previous| previous >= day) {
         return Ok(Some(0));
     }
     let mut total = 0;
     for _ in 0..ORDER_CLEANUP_MAX_BATCHES {
-        let ids = sqlx::query_scalar::<_, i64>(
-            r#"SELECT o.id FROM orders o
-               WHERE o.status='closed' AND o.paid_at IS NULL
-                 AND o.created_at <= NOW() - INTERVAL '1 hour'
-                 AND NOT EXISTS (SELECT 1 FROM payment_events e
-                     WHERE e.out_trade_no=o.out_trade_no AND e.status='paid')
-               ORDER BY o.created_at,o.id LIMIT $1
-               FOR UPDATE OF o SKIP LOCKED"#,
-        )
-        .bind(ORDER_CLEANUP_BATCH_SIZE)
-        .fetch_all(&mut *tx)
-        .await?;
+        let ids = transaction
+            .values::<i64>(
+                r#"SELECT o.id FROM orders o
+                   WHERE o.status='closed' AND o.paid_at IS NULL
+                     AND o.created_at <= NOW() - INTERVAL '1 hour'
+                     AND NOT EXISTS (SELECT 1 FROM payment_events e
+                         WHERE e.out_trade_no=o.out_trade_no AND e.status='paid')
+                   ORDER BY o.created_at,o.id LIMIT $1
+                   FOR UPDATE OF o SKIP LOCKED"#,
+                &[&ORDER_CLEANUP_BATCH_SIZE],
+            )
+            .await?;
         if ids.is_empty() {
             break;
         }
-        sqlx::query(
-            r#"INSERT INTO payment_events(event_key,out_trade_no,user_id,status,payload)
-               SELECT 'closed:'||out_trade_no,out_trade_no,user_id,'closed',
-                   jsonb_build_object('plan_code',plan_code,'amount_fen',amount_fen,
-                       'duration_days',duration_days,'created_at',created_at,'expires_at',expires_at)
-               FROM orders WHERE id=ANY($1)
-               ON CONFLICT(event_key) DO NOTHING"#,
-        )
-        .bind(&ids).execute(&mut *tx).await?;
-        let deleted = sqlx::query(
-            "DELETE FROM orders WHERE id=ANY($1) AND status='closed' AND paid_at IS NULL",
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        transaction
+            .run(
+                r#"INSERT INTO payment_events(event_key,out_trade_no,user_id,status,payload)
+                   SELECT 'closed:'||out_trade_no,out_trade_no,user_id,'closed',
+                       jsonb_build_object('plan_code',plan_code,'amount_fen',amount_fen,
+                           'duration_days',duration_days,'created_at',created_at,'expires_at',expires_at)
+                   FROM orders WHERE id=ANY($1)
+                   ON CONFLICT(event_key) DO NOTHING"#,
+                &[&ids],
+            )
+            .await?;
+        let deleted = transaction
+            .run(
+                "DELETE FROM orders WHERE id=ANY($1) AND status='closed' AND paid_at IS NULL",
+                &[&ids],
+            )
+            .await?;
         total += deleted;
         if ids.len() < ORDER_CLEANUP_BATCH_SIZE as usize {
             break;
         }
     }
-    sqlx::query("INSERT INTO maintenance_state(task,last_completed_day) VALUES('order_cleanup',$1) ON CONFLICT(task) DO UPDATE SET last_completed_day=EXCLUDED.last_completed_day")
-        .bind(day).execute(&mut *tx).await?;
-    tx.commit().await?;
+    transaction
+        .run(
+            "INSERT INTO maintenance_state(task,last_completed_day) VALUES('order_cleanup',$1) ON CONFLICT(task) DO UPDATE SET last_completed_day=EXCLUDED.last_completed_day",
+            &[&day],
+        )
+        .await?;
+    transaction.commit().await?;
     Ok(Some(total))
 }
 
 async fn load_user_order(state: &AppState, user_id: i64, out_trade_no: &str) -> Result<Order> {
-    sqlx::query_as::<_, Order>(
-        r#"
-        SELECT *
-        FROM orders
-        WHERE user_id = $1 AND out_trade_no = $2
-        "#,
-    )
-    .bind(user_id)
-    .bind(out_trade_no)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("订单不存在或已过期清理，请重新发起支付".into()))
+    state
+        .pool
+        .optional::<Order>(
+            r#"
+            SELECT *
+            FROM orders
+            WHERE user_id = $1 AND out_trade_no = $2
+            "#,
+            &[&user_id, &out_trade_no],
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("订单不存在或已过期清理，请重新发起支付".into()))
 }
 
 async fn load_order(state: &AppState, order_id: i64) -> Result<Order> {
-    sqlx::query_as::<_, Order>(
-        r#"
-        SELECT *
-        FROM orders
-        WHERE id = $1
-        "#,
-    )
-    .bind(order_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("订单不存在".into()))
+    state
+        .pool
+        .optional::<Order>(
+            r#"
+            SELECT *
+            FROM orders
+            WHERE id = $1
+            "#,
+            &[&order_id],
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("订单不存在".into()))
 }
 
 async fn create_ypay_order(
@@ -647,55 +679,53 @@ async fn apply_payment_event(
     state: &AppState,
     request: &PaymentWebhookRequest,
     payload: Value,
-) -> Result<(Option<DateTime<Utc>>, bool)> {
+) -> Result<(Option<SystemTime>, bool)> {
     let (user_id, pro_until, duplicate) = settle_payment(&state.pool, request, payload).await?;
     crate::topics::wake_personal_topics(state, user_id, crate::auth::PRO_LIMITS.max_topics).await?;
     Ok((pro_until, duplicate))
 }
 
 async fn lock_payment_order(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    transaction: &Transaction<'_>,
     out_trade_no: &str,
 ) -> Result<Option<PaymentOrder>> {
-    Ok(sqlx::query_as::<_, PaymentOrder>(
-        r#"
-        SELECT id, user_id, plan_code, amount_fen,
-               duration_days, status, paid_at
-        FROM orders
-        WHERE out_trade_no = $1
-        FOR UPDATE
-        "#,
-    )
-    .bind(out_trade_no)
-    .fetch_optional(&mut **transaction)
-    .await?)
+    transaction
+        .optional::<PaymentOrder>(
+            r#"
+            SELECT id, user_id, plan_code, amount_fen,
+                   duration_days, status, paid_at
+            FROM orders
+            WHERE out_trade_no = $1
+            FOR UPDATE
+            "#,
+            &[&out_trade_no],
+        )
+        .await
 }
 
 async fn settle_payment(
-    pool: &PgPool,
+    pool: &Pool,
     request: &PaymentWebhookRequest,
     payload: Value,
-) -> Result<(i64, Option<DateTime<Utc>>, bool)> {
+) -> Result<(i64, Option<SystemTime>, bool)> {
     let event_key = format!("paid:{}", request.out_trade_no);
-    let mut transaction = pool.begin().await?;
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
     // Use the same per-user lock as order creation so a delayed webhook cannot
     // race a second tab that is preparing the same pending order.
-    let user_id =
-        sqlx::query_scalar::<_, i64>("SELECT user_id FROM orders WHERE out_trade_no = $1 UNION ALL SELECT user_id FROM payment_events WHERE event_key = 'closed:' || $1 AND status = 'closed' LIMIT 1")
-            .bind(&request.out_trade_no)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or_else(|| AppError::NotFound("订单不存在".into()))?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(user_id)
-        .execute(&mut *transaction)
+    let user_id = transaction
+        .optional_value::<i64>("SELECT user_id FROM orders WHERE out_trade_no = $1 UNION ALL SELECT user_id FROM payment_events WHERE event_key = 'closed:' || $1 AND status = 'closed' LIMIT 1", &[&request.out_trade_no])
+        .await?
+        .ok_or_else(|| AppError::NotFound("订单不存在".into()))?;
+    transaction
+        .run("SELECT pg_advisory_xact_lock($1)", &[&user_id])
         .await?;
-    let order = match lock_payment_order(&mut transaction, &request.out_trade_no).await? {
+    let order = match lock_payment_order(&transaction, &request.out_trade_no).await? {
         Some(order) => order,
         None => {
             // Cleanup removes checkout/QR details, but a signed delayed payment may
             // reconstruct its immutable purchase terms from the minimal closure event.
-            sqlx::query(
+            transaction.run(
                 r#"INSERT INTO orders(user_id,plan_code,out_trade_no,amount_fen,duration_days,status,created_at,expires_at)
                    SELECT user_id,payload->>'plan_code',out_trade_no,
                        (payload->>'amount_fen')::bigint,(payload->>'duration_days')::integer,'closed',
@@ -704,9 +734,9 @@ async fn settle_payment(
                    WHERE e.event_key='closed:'||$1 AND e.user_id=$2 AND e.status='closed'
                      AND NOT EXISTS(SELECT 1 FROM orders o WHERE o.out_trade_no=$1)
                    ON CONFLICT(out_trade_no) DO NOTHING"#,
-            )
-            .bind(&request.out_trade_no).bind(user_id).execute(&mut *transaction).await?;
-            lock_payment_order(&mut transaction, &request.out_trade_no)
+                &[&request.out_trade_no, &user_id],
+            ).await?;
+            lock_payment_order(&transaction, &request.out_trade_no)
                 .await?
                 .ok_or_else(|| AppError::NotFound("订单不存在".into()))?
         }
@@ -718,75 +748,74 @@ async fn settle_payment(
         return Err(AppError::Conflict("订单套餐信息不一致".into()));
     }
     if order.status == "paid" {
-        let pro_until = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-            "SELECT pro_until FROM users WHERE id = $1",
-        )
-        .bind(order.user_id)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let pro_until = transaction
+            .value::<Option<SystemTime>>(
+                "SELECT pro_until FROM users WHERE id = $1",
+                &[&order.user_id],
+            )
+            .await?;
         transaction.commit().await?;
         return Ok((order.user_id, pro_until, true));
     }
 
-    let inserted = sqlx::query_scalar::<_, i64>(
-        r#"
-        INSERT INTO payment_events (event_key, out_trade_no, status, payload, user_id)
-        VALUES ($1, $2, 'paid', $3, $4)
-        ON CONFLICT (event_key) DO NOTHING
-        RETURNING id
-        "#,
-    )
-    .bind(&event_key)
-    .bind(&request.out_trade_no)
-    .bind(payload)
-    .bind(order.user_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
+    let inserted = transaction
+        .optional_value::<i64>(
+            r#"
+            INSERT INTO payment_events (event_key, out_trade_no, status, payload, user_id)
+            VALUES ($1, $2, 'paid', $3, $4)
+            ON CONFLICT (event_key) DO NOTHING
+            RETURNING id
+            "#,
+            &[&event_key, &request.out_trade_no, &payload, &order.user_id],
+        )
+        .await?;
     if inserted.is_none() {
-        let pro_until = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-            "SELECT pro_until FROM users WHERE id = $1",
-        )
-        .bind(order.user_id)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let pro_until = transaction
+            .value::<Option<SystemTime>>(
+                "SELECT pro_until FROM users WHERE id = $1",
+                &[&order.user_id],
+            )
+            .await?;
         transaction.commit().await?;
         return Ok((order.user_id, pro_until, true));
     }
 
-    let now = Utc::now();
-    let current = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT pro_until FROM users WHERE id = $1 FOR UPDATE",
-    )
-    .bind(order.user_id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let now = SystemTime::now();
+    let current = transaction
+        .value::<Option<SystemTime>>(
+            "SELECT pro_until FROM users WHERE id = $1 FOR UPDATE",
+            &[&order.user_id],
+        )
+        .await?;
     let base = current.filter(|expires| *expires > now).unwrap_or(now);
-    let pro_until = base + ChronoDuration::days(i64::from(order.duration_days));
-    let pro_until = sqlx::query_scalar::<_, DateTime<Utc>>(
-        "UPDATE users SET pro_until = $2 WHERE id = $1 RETURNING pro_until",
-    )
-    .bind(order.user_id)
-    .bind(pro_until)
-    .fetch_one(&mut *transaction)
-    .await?;
-    sqlx::query(
-        r#"
-        UPDATE orders
-        SET status = 'paid', provider_trade_no = COALESCE($2, provider_trade_no),
-            paid_at = COALESCE(paid_at, $3), payment_started_at = NULL,
-            updated_at = NOW()
-        WHERE id = $1
-        "#,
-    )
-    .bind(order.id)
-    .bind(request.provider_trade_no.as_deref())
-    .bind(order.paid_at.unwrap_or(now))
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query("DELETE FROM payment_events WHERE event_key='closed:'||$1 AND user_id=$2")
-        .bind(&request.out_trade_no)
-        .bind(order.user_id)
-        .execute(&mut *transaction)
+    let pro_until = base + clock::DAY * order.duration_days as u32;
+    let pro_until = transaction
+        .value::<SystemTime>(
+            "UPDATE users SET pro_until = $2 WHERE id = $1 RETURNING pro_until",
+            &[&order.user_id, &pro_until],
+        )
+        .await?;
+    transaction
+        .run(
+            r#"
+            UPDATE orders
+            SET status = 'paid', provider_trade_no = COALESCE($2, provider_trade_no),
+                paid_at = COALESCE(paid_at, $3), payment_started_at = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+            &[
+                &order.id,
+                &request.provider_trade_no.as_deref(),
+                &order.paid_at.unwrap_or(now),
+            ],
+        )
+        .await?;
+    transaction
+        .run(
+            "DELETE FROM payment_events WHERE event_key='closed:'||$1 AND user_id=$2",
+            &[&request.out_trade_no, &order.user_id],
+        )
         .await?;
     transaction.commit().await?;
     Ok((order.user_id, Some(pro_until), false))
@@ -854,31 +883,33 @@ fn stored_payment(order: &Order) -> Option<YpayPayment> {
 }
 
 /// A new pending order for the plan, under a merchant number of its own.
-async fn new_order(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    user_id: i64,
-    plan: &Plan,
-) -> Result<Order> {
-    Ok(sqlx::query_as::<_, Order>(
-        r#"
-        INSERT INTO orders
-            (user_id, plan_code, out_trade_no, amount_fen, duration_days)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING *
-        "#,
-    )
-    .bind(user_id)
-    .bind(&plan.code)
-    .bind(new_out_trade_no())
-    .bind(plan.price_fen)
-    .bind(plan.duration_days)
-    .fetch_one(&mut **transaction)
-    .await?)
+async fn new_order(transaction: &Transaction<'_>, user_id: i64, plan: &Plan) -> Result<Order> {
+    transaction
+        .one::<Order>(
+            r#"
+            INSERT INTO orders
+                (user_id, plan_code, out_trade_no, amount_fen, duration_days)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING *
+            "#,
+            &[
+                &user_id,
+                &plan.code,
+                &new_out_trade_no(),
+                &plan.price_fen,
+                &plan.duration_days,
+            ],
+        )
+        .await
 }
 
 fn new_out_trade_no() -> String {
     let nonce = Uuid::new_v4().simple().to_string();
-    format!("NW{}{}", Utc::now().timestamp(), &nonce[..12])
+    format!(
+        "NW{}{}",
+        clock::unix_seconds(SystemTime::now()),
+        &nonce[..12]
+    )
 }
 
 fn fen_amount_input(amount_fen: i64) -> String {
@@ -939,46 +970,38 @@ mod tests {
         );
     }
 
-    async fn fixture_owner(pool: &PgPool) -> i64 {
-        sqlx::query_scalar("INSERT INTO users(email) VALUES($1) RETURNING id")
-            .bind(format!("payment-{}@example.test", Uuid::new_v4()))
-            .fetch_one(pool)
-            .await
-            .unwrap()
+    async fn fixture_owner(pool: &Pool) -> i64 {
+        pool.value(
+            "INSERT INTO users(email) VALUES($1) RETURNING id",
+            &[&format!("payment-{}@example.test", Uuid::new_v4())],
+        )
+        .await
+        .unwrap()
     }
 
-    async fn fixture_order(pool: &PgPool, user: i64, age_minutes: i64, status: &str) -> String {
+    async fn fixture_order(pool: &Pool, user: i64, age_minutes: i64, status: &str) -> String {
         let number = new_out_trade_no();
-        sqlx::query("INSERT INTO orders(user_id,plan_code,out_trade_no,amount_fen,duration_days,status,created_at,paid_at,payment) VALUES($1,'pro',$2,9900,31,$3,NOW()-($4*INTERVAL '1 minute'),CASE WHEN $3='paid' THEN NOW() END,'{\"code_url\":\"private-checkout-data\"}')")
-            .bind(user).bind(&number).bind(status).bind(age_minutes).execute(pool).await.unwrap();
+        pool.run("INSERT INTO orders(user_id,plan_code,out_trade_no,amount_fen,duration_days,status,created_at,paid_at,payment) VALUES($1,'pro',$2,9900,31,$3,NOW()-($4::bigint*INTERVAL '1 minute'),CASE WHEN $3='paid' THEN NOW() END,'{\"code_url\":\"private-checkout-data\"}')",
+            &[&user, &number, &status, &age_minutes]).await.unwrap();
         number
     }
 
-    async fn order_status(pool: &PgPool, number: &str) -> Option<String> {
-        sqlx::query_scalar("SELECT status FROM orders WHERE out_trade_no=$1")
-            .bind(number)
-            .fetch_optional(pool)
-            .await
-            .unwrap()
+    async fn order_status(pool: &Pool, number: &str) -> Option<String> {
+        pool.optional_value(
+            "SELECT status FROM orders WHERE out_trade_no=$1",
+            &[&number],
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
     #[ignore = "requires an explicitly named disposable PostgreSQL database"]
     async fn postgres_daily_order_cleanup_preserves_late_payments_and_idempotency() {
         let url = std::env::var("NEWS_PAYMENT_TEST_DATABASE_URL").expect("disposable database URL");
-        let pool = PgPool::connect(&url).await.unwrap();
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert!(database.starts_with("news_payment_audit_"));
-        sqlx::migrate::Migrator::new(std::path::Path::new("migrations"))
-            .await
-            .unwrap()
-            .run(&pool)
-            .await
-            .unwrap();
-        let day = Utc::now().date_naive();
+        crate::db::assert_disposable(&url, "news_payment_audit_");
+        let pool = crate::db::connect(&url, 2).await.unwrap();
+        let day = Day::today();
         let user = fixture_owner(&pool).await;
         let overdue = fixture_order(&pool, user, 61, "pending").await;
         let fresh = fixture_order(&pool, user, 59, "pending").await;
@@ -986,8 +1009,8 @@ mod tests {
         let recent_closed = fixture_order(&pool, user, 30, "closed").await;
         let paid = fixture_order(&pool, user, 90, "paid").await;
         let recorded_payment = fixture_order(&pool, user, 90, "closed").await;
-        sqlx::query("INSERT INTO payment_events(event_key,out_trade_no,user_id,status,payload) VALUES($1,$2,$3,'paid','{}')")
-            .bind(format!("paid:{recorded_payment}")).bind(&recorded_payment).bind(user).execute(&pool).await.unwrap();
+        pool.run("INSERT INTO payment_events(event_key,out_trade_no,user_id,status,payload) VALUES($1,$2,$3,'paid','{}')",
+            &[&format!("paid:{recorded_payment}"), &recorded_payment, &user]).await.unwrap();
         assert_eq!(close_pending_orders(&pool).await.unwrap(), 1);
         assert_eq!(
             order_status(&pool, &overdue).await.as_deref(),
@@ -1009,27 +1032,23 @@ mod tests {
             order_status(&pool, &recent_closed).await.as_deref(),
             Some("closed")
         );
-        let receipt: Value =
-            sqlx::query_scalar("SELECT payload FROM payment_events WHERE event_key=$1")
-                .bind(format!("closed:{overdue}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let receipt: Value = pool
+            .value(
+                "SELECT payload FROM payment_events WHERE event_key=$1",
+                &[&format!("closed:{overdue}")],
+            )
+            .await
+            .unwrap();
         assert!(receipt.get("payment").is_none());
         assert!(receipt.get("code_url").is_none());
 
         let later = fixture_order(&pool, user, 61, "pending").await;
         assert_eq!(close_pending_orders(&pool).await.unwrap(), 1);
-        let restarted = PgPool::connect(&url).await.unwrap();
+        let restarted = crate::db::connect(&url, 2).await.unwrap();
         assert_eq!(cleanup_orders(&restarted, day).await.unwrap(), Some(0));
         assert_eq!(order_status(&pool, &later).await.as_deref(), Some("closed"));
-        assert_eq!(
-            cleanup_orders(&restarted, day + ChronoDuration::days(1))
-                .await
-                .unwrap(),
-            Some(1)
-        );
-        restarted.close().await;
+        assert_eq!(cleanup_orders(&restarted, day + 1).await.unwrap(), Some(1));
+        restarted.close();
 
         let request = PaymentWebhookRequest {
             out_trade_no: overdue.clone(),
@@ -1046,12 +1065,13 @@ mod tests {
             .unwrap();
         assert!(duplicate);
         assert_eq!(granted, repeated);
-        let closed_events: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM payment_events WHERE event_key=$1")
-                .bind(format!("closed:{overdue}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let closed_events: i64 = pool
+            .value(
+                "SELECT count(*) FROM payment_events WHERE event_key=$1",
+                &[&format!("closed:{overdue}")],
+            )
+            .await
+            .unwrap();
         assert_eq!(closed_events, 0);
 
         // Either cleanup or the callback may lock first. The account must get
@@ -1065,7 +1085,7 @@ mod tests {
                 status: "paid".into(),
             };
             let (cleaned, settled) = tokio::join!(
-                cleanup_orders(&pool, day + ChronoDuration::days(index)),
+                cleanup_orders(&pool, day + index),
                 settle_payment(&pool, &request, json!({"status":"paid"})),
             );
             cleaned.unwrap();
@@ -1078,6 +1098,6 @@ mod tests {
             assert!(duplicate);
             assert_eq!(granted, again);
         }
-        pool.close().await;
+        pool.close();
     }
 }

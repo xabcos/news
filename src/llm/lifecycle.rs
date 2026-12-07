@@ -10,8 +10,15 @@ use super::{
     store::{self, Known, Proposal, Selection, Standing, Vendor},
     verify,
 };
-use crate::{error::Result, fetch::Usage, media::is_public_origin, state::AppState, topics::Topic};
-use chrono::NaiveDate;
+use crate::{
+    clock::Day,
+    db::{Db, row},
+    error::Result,
+    fetch::Usage,
+    media::is_public_origin,
+    state::AppState,
+    topics::Topic,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -19,7 +26,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
 use url::Url;
 
 const DISCOVERY_TASK: &str = "llm_discovery";
-const DISCOVERY_DAYS: i64 = 7;
+const DISCOVERY_DAYS: i32 = 7;
 /// News read for providers: the last two weeks of these topics.
 const NEWS_TOPICS: [&str; 2] = ["china-ai", "overseas-ai"];
 const MAX_NEWS: i64 = 400;
@@ -214,14 +221,14 @@ async fn steps(state: &AppState, topic: &Topic, deadline: Instant, pass: &mut Pa
     if discovery_due(state).await? && left(deadline) >= VISIT_BUDGET {
         let found = match discover(state, topic, &mut pass.usage).await {
             Ok(found) => {
-                sqlx::query(
-                    "INSERT INTO maintenance_state (task, last_completed_day) VALUES ($1, $2)
-                     ON CONFLICT (task) DO UPDATE SET last_completed_day = EXCLUDED.last_completed_day",
-                )
-                .bind(DISCOVERY_TASK)
-                .bind(state.digest.today())
-                .execute(&state.pool)
-                .await?;
+                state
+                    .pool
+                    .run(
+                        "INSERT INTO maintenance_state (task, last_completed_day) VALUES ($1, $2)
+                         ON CONFLICT (task) DO UPDATE SET last_completed_day = EXCLUDED.last_completed_day",
+                        &[&DISCOVERY_TASK, &Day::today()],
+                    )
+                    .await?;
                 found
             }
             Err(error) => json!({"error": error.to_string()}),
@@ -602,21 +609,24 @@ fn locate_request(topic: &Topic, vendor: &Vendor, links: &[Link], explore: bool)
 }
 
 async fn discovery_due(state: &AppState) -> Result<bool> {
-    let last: Option<NaiveDate> =
-        sqlx::query_scalar("SELECT last_completed_day FROM maintenance_state WHERE task = $1")
-            .bind(DISCOVERY_TASK)
-            .fetch_optional(&state.pool)
-            .await?;
-    let today = state.digest.today();
-    Ok(last.is_none_or(|day| (today - day).num_days() >= DISCOVERY_DAYS))
+    let last: Option<Day> = state
+        .pool
+        .optional_value(
+            "SELECT last_completed_day FROM maintenance_state WHERE task = $1",
+            &[&DISCOVERY_TASK],
+        )
+        .await?;
+    let today = Day::today();
+    Ok(last.is_none_or(|day| today - day >= DISCOVERY_DAYS))
 }
 
-#[derive(sqlx::FromRow)]
-struct Report {
-    url: String,
-    title: String,
-    summary: String,
-    source: String,
+row! {
+    struct Report {
+        url: String,
+        title: String,
+        summary: String,
+        source: String,
+    }
 }
 
 #[derive(Deserialize)]
@@ -639,15 +649,15 @@ pub(crate) struct Proposed {
 
 /// Providers the news reported that the catalogue does not know, added as candidates.
 async fn discover(state: &AppState, topic: &Topic, usage: &mut Usage) -> Result<Value> {
-    let news: Vec<Report> = sqlx::query_as(
-        "SELECT url, title, summary, source FROM items
-         WHERE topic_id = ANY($1) AND NOT hidden AND first_seen_at > NOW() - INTERVAL '14 days'
-         ORDER BY first_seen_at DESC LIMIT $2",
-    )
-    .bind(&NEWS_TOPICS[..])
-    .bind(MAX_NEWS)
-    .fetch_all(&state.pool)
-    .await?;
+    let news: Vec<Report> = state
+        .pool
+        .all(
+            "SELECT url, title, summary, source FROM items
+             WHERE topic_id = ANY($1) AND NOT hidden AND first_seen_at > NOW() - INTERVAL '14 days'
+             ORDER BY first_seen_at DESC LIMIT $2",
+            &[&NEWS_TOPICS.as_slice(), &MAX_NEWS],
+        )
+        .await?;
     if news.is_empty() {
         return Ok(json!({"news": 0}));
     }

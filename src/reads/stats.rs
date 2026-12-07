@@ -1,10 +1,14 @@
 use crate::{
+    clock,
+    db::{Db, row},
     error::{AppError, Result},
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime},
+};
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
@@ -16,14 +20,15 @@ pub(crate) const TRACK_URL: &str =
 const REFRESH: Duration = Duration::from_secs(32 * 60);
 const FULL_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(sqlx::FromRow)]
-struct Reading {
-    id: Uuid,
-    url: String,
-    first_seen_at: DateTime<Utc>,
-    /// The count the last refresh stored, none before the first.
-    views: Option<i64>,
-    hot: bool,
+row! {
+    struct Reading {
+        id: Uuid,
+        url: String,
+        first_seen_at: SystemTime,
+        /// The count the last refresh stored, none before the first.
+        views: Option<i64>,
+        hot: bool,
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,20 +67,22 @@ pub(crate) async fn refresh_loop(state: AppState) {
 }
 
 pub(super) async fn refresh(state: &AppState, endpoint: &str, full: bool) -> Result<()> {
-    let rows: Vec<Reading> = sqlx::query_as(
-        "SELECT i.id, i.url, i.first_seen_at, a.views, a.hot_rank IS NOT NULL AS hot FROM items i
-         JOIN topics t ON t.id = i.topic_id JOIN read_articles a ON a.item_id = i.id
-         WHERE i.topic_id = 'reads' AND t.enabled AND t.owner_user_id IS NULL
-           AND NOT i.hidden AND i.first_seen_at >= NOW() - INTERVAL '30 days'
-         ORDER BY i.first_seen_at DESC, i.id DESC LIMIT 1500",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let rows: Vec<Reading> = state
+        .pool
+        .all(
+            "SELECT i.id, i.url, i.first_seen_at, a.views, a.hot_rank IS NOT NULL AS hot FROM items i
+             JOIN topics t ON t.id = i.topic_id JOIN read_articles a ON a.item_id = i.id
+             WHERE i.topic_id = 'reads' AND t.enabled AND t.owner_user_id IS NULL
+               AND NOT i.hidden AND i.first_seen_at >= NOW() - INTERVAL '30 days'
+             ORDER BY i.first_seen_at DESC, i.id DESC LIMIT 1500",
+            &[],
+        )
+        .await?;
     if rows.is_empty() {
         return Ok(());
     }
     let base = state.config.public_base_url.as_str().trim_end_matches('/');
-    let now = Utc::now();
+    let now = SystemTime::now();
     let asked = asked(&rows, full, now);
     // The others keep the counts they have, which 热读 still ranks.
     let mut counts: HashMap<_, _> = rows
@@ -118,30 +125,33 @@ pub(super) async fn refresh(state: &AppState, endpoint: &str, full: bool) -> Res
     let ranks = rank(&rows, &counts, now);
     let ids: Vec<_> = asked.iter().map(|row| row.id).collect();
     let views: Vec<_> = ids.iter().map(|id| counts[id]).collect();
-    let mut tx = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
     // Only counts that moved are written.
-    sqlx::query("UPDATE read_articles a SET views = v.views FROM unnest($1::uuid[], $2::bigint[]) AS v(id, views) WHERE a.item_id = v.id AND a.views IS DISTINCT FROM v.views")
-        .bind(ids).bind(views).execute(&mut *tx).await?;
-    sqlx::query("UPDATE read_articles SET hot_rank = NULL WHERE hot_rank IS NOT NULL")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE read_articles a SET hot_rank = r.rank FROM unnest($1::uuid[]) WITH ORDINALITY AS r(id, rank) WHERE a.item_id = r.id")
-        .bind(ranks).execute(&mut *tx).await?;
+    tx.run("UPDATE read_articles a SET views = v.views FROM unnest($1::uuid[], $2::bigint[]) AS v(id, views) WHERE a.item_id = v.id AND a.views IS DISTINCT FROM v.views",
+        &[&ids, &views]).await?;
+    tx.run(
+        "UPDATE read_articles SET hot_rank = NULL WHERE hot_rank IS NOT NULL",
+        &[],
+    )
+    .await?;
+    tx.run("UPDATE read_articles a SET hot_rank = r.rank FROM unnest($1::uuid[]) WITH ORDINALITY AS r(id, rank) WHERE a.item_id = r.id",
+        &[&ranks]).await?;
     tx.commit().await?;
     Ok(())
 }
 
 /// The articles a refresh asks Stats about: all of them in a full one, otherwise the week's,
 /// 热读's and any never counted.
-fn asked(rows: &[Reading], full: bool, now: DateTime<Utc>) -> Vec<&Reading> {
-    let week = now - chrono::Duration::days(7);
+fn asked(rows: &[Reading], full: bool, now: SystemTime) -> Vec<&Reading> {
+    let week = now - clock::DAY * 7;
     rows.iter()
         .filter(|row| full || row.hot || row.views.is_none() || row.first_seen_at >= week)
         .collect()
 }
 
 // Cumulative PV with a seven-day freshness half-life; this is not a weekly PV chart.
-fn rank(rows: &[Reading], counts: &HashMap<Uuid, i64>, now: DateTime<Utc>) -> Vec<Uuid> {
+fn rank(rows: &[Reading], counts: &HashMap<Uuid, i64>, now: SystemTime) -> Vec<Uuid> {
     let mut candidates: Vec<_> = rows
         .iter()
         .filter_map(|row| {
@@ -149,7 +159,11 @@ fn rank(rows: &[Reading], counts: &HashMap<Uuid, i64>, now: DateTime<Utc>) -> Ve
             if views == 0 {
                 return None;
             }
-            let age = (now - row.first_seen_at).num_seconds().max(0) as f64 / 86400.0;
+            let age = now
+                .duration_since(row.first_seen_at)
+                .unwrap_or_default()
+                .as_secs() as f64
+                / 86400.0;
             let score = (views as f64).ln_1p() * 2_f64.powf(-age / 7.0);
             Some((row, score))
         })
@@ -182,11 +196,11 @@ mod tests {
 
     #[test]
     fn a_refresh_between_full_ones_asks_about_the_week_hot_reads_and_uncounted_articles() {
-        let now = Utc::now();
-        let reading = |id: u128, days: i64, views: Option<i64>, hot: bool| Reading {
+        let now = SystemTime::now();
+        let reading = |id: u128, days: u32, views: Option<i64>, hot: bool| Reading {
             id: Uuid::from_u128(id),
             url: format!("https://example.com/{id}"),
-            first_seen_at: now - chrono::Duration::days(days),
+            first_seen_at: now - clock::DAY * days,
             views,
             hot,
         };
@@ -208,12 +222,12 @@ mod tests {
 
     #[test]
     fn popularity_balances_freshness_diversity_and_real_views() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let rows: Vec<_> = (0..60)
             .map(|i| Reading {
                 id: Uuid::from_u128(i + 1),
                 url: format!("https://source{}.example/essay/{i}", i / 3),
-                first_seen_at: now - chrono::Duration::days(if i == 0 { 29 } else { 1 }),
+                first_seen_at: now - clock::DAY * if i == 0 { 29 } else { 1 },
                 views: None,
                 hot: false,
             })

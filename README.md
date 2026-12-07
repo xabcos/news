@@ -186,7 +186,7 @@ docker compose up -d
 | `AI_WRITING_MODEL` | `gpt-6.1-terra` | XABC 写分享、解说、时代、追踪和评测的模型 |
 | `AI_IMAGE_MODEL` | `gpt-image-2.6-flare` | XABC 画插图和封面的生图模型 |
 | `AI_FALLBACK_MODEL` | 空 | grok 的请求重试后仍没有完成的回答时改问的模型，如 `gpt-6.1-terra`；空则不替代，规则见 [DESIGN](DESIGN.md) |
-| `NEWS_TIMEZONE` / `NEWS_BRIEFING_TIME` | `Asia/Shanghai` / `06:00` | 日期边界和日报截止时间 |
+| `NEWS_BRIEFING_TIME` | `06:00` | 日报截止时间（北京时间；日期边界也按北京时间） |
 | `NEWS_SCHEDULER_ENABLED` | `true` | 自动采集与日报调度 |
 | `NEWS_FETCH_TIMEOUT_SECS` / `NEWS_MAX_CONCURRENT_RUNS` | `1800` / `2` | 请求超时与采集、生成共用并发数 |
 | `NEWS_RETENTION_DAYS` | `128` | 新闻保留天数 |
@@ -240,7 +240,7 @@ docker compose up -d
 ## 目录结构
 
 ```text
-src/                     Rust 服务（Axum + sqlx）
+src/                     Rust 服务（Axum + tokio-postgres）
 ├── runner.rs fetch.rs   栏目调度与 AI 采集
 ├── insight/             XAI 日报
 ├── articles/            分享、调研与 XABC / XAI 写作线（时代、追踪、评测、手册）

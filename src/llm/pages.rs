@@ -2,6 +2,8 @@
 //! category. `/llm.json` and `/llm/feed.xml` publish the same catalogue for other readers.
 use super::{Band, Category, Currency, Links, Mode, Period, Price, Status, Tier, Unit, headline};
 use crate::{
+    clock,
+    db::{Db, row},
     digest::{Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
@@ -16,12 +18,10 @@ use axum::{
     response::Response,
     routing::get,
 };
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{FromRow, types::Json};
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, time::SystemTime};
+use tokio_postgres::types::Json;
 
 const CHANGES_SHOWN: i64 = 20;
 const FEED_SIZE: i64 = 50;
@@ -55,47 +55,49 @@ struct VendorRow {
     name: String,
     name_en: String,
     region: String,
-    verified_at: Option<DateTime<Utc>>,
+    verified_at: Option<SystemTime>,
     pricing: Vec<String>,
     docs: Option<String>,
 }
 
-#[derive(FromRow)]
-struct ModelRow {
-    vendor_id: String,
-    model_id: String,
-    category: String,
-    name: String,
-    summary: String,
-    summary_en: String,
-    status: String,
-    knowledge_cutoff: String,
-    context_tokens: Option<i32>,
-    max_output_tokens: Option<i32>,
-    input_modalities: Vec<String>,
-    output_modalities: Vec<String>,
-    features: Vec<String>,
-    prices: Json<Vec<Price>>,
-    links: Json<Links>,
-    evidence: Json<Value>,
-    first_seen_at: DateTime<Utc>,
-    verified_at: DateTime<Utc>,
-    changed_at: DateTime<Utc>,
+row! {
+    struct ModelRow {
+        vendor_id: String,
+        model_id: String,
+        category: String,
+        name: String,
+        summary: String,
+        summary_en: String,
+        status: String,
+        knowledge_cutoff: String,
+        context_tokens: Option<i32>,
+        max_output_tokens: Option<i32>,
+        input_modalities: Vec<String>,
+        output_modalities: Vec<String>,
+        features: Vec<String>,
+        prices: Json<Vec<Price>>,
+        links: Json<Links>,
+        evidence: Json<Value>,
+        first_seen_at: SystemTime,
+        verified_at: SystemTime,
+        changed_at: SystemTime,
+    }
 }
 
-#[derive(FromRow)]
-struct ChangeRow {
-    id: i64,
-    vendor_id: String,
-    /// `None` for a provider joining or leaving the catalogue.
-    model_id: Option<String>,
-    name: Option<String>,
-    category: Option<String>,
-    kind: String,
-    before: Option<Json<Value>>,
-    after: Option<Json<Value>>,
-    source_url: String,
-    detected_at: DateTime<Utc>,
+row! {
+    struct ChangeRow {
+        id: i64,
+        vendor_id: String,
+        /// `None` for a provider joining or leaving the catalogue.
+        model_id: Option<String>,
+        name: Option<String>,
+        category: Option<String>,
+        kind: String,
+        before: Option<Json<Value>>,
+        after: Option<Json<Value>>,
+        source_url: String,
+        detected_at: SystemTime,
+    }
 }
 
 struct Catalog {
@@ -112,7 +114,7 @@ impl Catalog {
         self.known.iter().find(|vendor| vendor.id == id)
     }
 
-    fn verified_at(&self) -> Option<DateTime<Utc>> {
+    fn verified_at(&self) -> Option<SystemTime> {
         self.vendors
             .iter()
             .filter_map(|vendor| vendor.verified_at)
@@ -133,56 +135,57 @@ async fn load(state: &AppState, changes: i64, reader: Reader) -> Result<Option<C
     if reader.check(state, super::TOPIC_ID).is_err() {
         return Ok(None);
     }
-    let known: Vec<(VendorRow, String)> = sqlx::query_as::<
-        _,
-        (
+    let known: Vec<(VendorRow, String)> = state
+        .pool
+        .all::<(
             String,
             String,
             String,
             String,
-            Option<DateTime<Utc>>,
+            Option<SystemTime>,
             Vec<String>,
             Option<String>,
             String,
-        ),
-    >(
-        "SELECT v.id, v.name, v.name_en, v.region, v.verified_at,
-                COALESCE(array_agg(s.url ORDER BY s.sort_weight, s.id)
-                    FILTER (WHERE s.kind = 'pricing'), '{}') AS pricing, v.docs, v.state
-         FROM llm_vendors v LEFT JOIN llm_sources s ON s.vendor_id = v.id
-         WHERE v.enabled GROUP BY v.id ORDER BY v.sort_weight, v.id",
-    )
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(
-        |(id, name, name_en, region, verified_at, pricing, docs, state)| {
-            (
-                VendorRow {
-                    id,
-                    name,
-                    name_en,
-                    region,
-                    verified_at,
-                    pricing,
-                    docs,
-                },
-                state,
-            )
-        },
-    )
-    .collect();
-    let mut models: Vec<ModelRow> = sqlx::query_as(
-        "SELECT m.vendor_id, m.model_id, m.category, m.name, m.summary, m.summary_en, m.status,
-                m.knowledge_cutoff, m.context_tokens, m.max_output_tokens, m.input_modalities,
-                m.output_modalities, m.features, m.prices, m.links, m.evidence, m.first_seen_at,
-                m.verified_at, m.changed_at
-         FROM llm_models m JOIN llm_vendors v ON v.id = m.vendor_id
-         WHERE v.enabled AND v.state = 'active' AND NOT m.hidden AND m.removed_at IS NULL
-         ORDER BY v.sort_weight, v.id, m.position, m.model_id",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+        )>(
+            "SELECT v.id, v.name, v.name_en, v.region, v.verified_at,
+                    COALESCE(array_agg(s.url ORDER BY s.sort_weight, s.id)
+                        FILTER (WHERE s.kind = 'pricing'), '{}') AS pricing, v.docs, v.state
+             FROM llm_vendors v LEFT JOIN llm_sources s ON s.vendor_id = v.id
+             WHERE v.enabled GROUP BY v.id ORDER BY v.sort_weight, v.id",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(
+            |(id, name, name_en, region, verified_at, pricing, docs, state)| {
+                (
+                    VendorRow {
+                        id,
+                        name,
+                        name_en,
+                        region,
+                        verified_at,
+                        pricing,
+                        docs,
+                    },
+                    state,
+                )
+            },
+        )
+        .collect();
+    let mut models: Vec<ModelRow> = state
+        .pool
+        .all(
+            "SELECT m.vendor_id, m.model_id, m.category, m.name, m.summary, m.summary_en, m.status,
+                    m.knowledge_cutoff, m.context_tokens, m.max_output_tokens, m.input_modalities,
+                    m.output_modalities, m.features, m.prices, m.links, m.evidence, m.first_seen_at,
+                    m.verified_at, m.changed_at
+             FROM llm_models m JOIN llm_vendors v ON v.id = m.vendor_id
+             WHERE v.enabled AND v.state = 'active' AND NOT m.hidden AND m.removed_at IS NULL
+             ORDER BY v.sort_weight, v.id, m.position, m.model_id",
+            &[],
+        )
+        .await?;
     let shown: HashSet<(String, String)> = super::current(&models, |model| {
         (
             model.vendor_id.as_str(),
@@ -195,9 +198,7 @@ async fn load(state: &AppState, changes: i64, reader: Reader) -> Result<Option<C
     .map(|(vendor, model)| (vendor.to_owned(), model.to_owned()))
     .collect();
     models.retain(|model| shown.contains(&(model.vendor_id.clone(), model.model_id.clone())));
-    let mut recent: Vec<ChangeRow> = sqlx::query_as(RECENT_CHANGES)
-        .fetch_all(&state.pool)
-        .await?;
+    let mut recent: Vec<ChangeRow> = state.pool.all(RECENT_CHANGES, &[]).await?;
     // Lines readers see, for telling a line that ended from an old version being retired.
     let lines: HashSet<(String, String)> = models
         .iter()
@@ -379,14 +380,12 @@ pub(super) fn tokens(count: i32) -> String {
     }
 }
 
-fn day(at: DateTime<Utc>, timezone: Tz) -> String {
-    at.with_timezone(&timezone).format("%m-%d").to_string()
+fn day(at: SystemTime) -> String {
+    clock::format_beijing(at, "%m-%d")
 }
 
-fn moment(at: DateTime<Utc>, timezone: Tz) -> String {
-    at.with_timezone(&timezone)
-        .format("%m-%d %H:%M")
-        .to_string()
+fn moment(at: SystemTime) -> String {
+    clock::format_beijing(at, "%m-%d %H:%M")
 }
 
 fn status_label(status: Status, en: bool) -> Option<&'static str> {
@@ -718,7 +717,6 @@ async fn index(
     let catalog = load(&state, CHANGES_SHOWN, reader)
         .await?
         .ok_or_else(not_found)?;
-    let timezone = state.config.timezone;
     let description = choose(
         en,
         "全球主流大模型价格与更新，以各服务商官方文档为准",
@@ -739,8 +737,8 @@ async fn index(
         meta.push(format!(
             "{} <time datetime=\"{}\">{}</time>",
             choose(en, "核验于", "Checked"),
-            at.to_rfc3339(),
-            moment(at, timezone)
+            clock::format_rfc3339(at),
+            moment(at)
         ));
     }
     meta.push(
@@ -785,8 +783,8 @@ async fn index(
                 content,
                 "<li class=\"llm-change llm-change-{kind_class}\"><time datetime=\"{at}\">{day}</time><span class=llm-change-kind>{kind}</span>{target}<span>{vendor}</span>{model}{close}<span class=llm-change-detail>{detail}</span>{source}</li>",
                 kind_class = escape(&change.kind),
-                at = change.detected_at.to_rfc3339(),
-                day = day(change.detected_at, timezone),
+                at = clock::format_rfc3339(change.detected_at),
+                day = day(change.detected_at),
                 vendor = escape(choose(en, &vendor.name, &vendor.name_en)),
                 model = model.map_or_else(String::new, |model| format!(
                     " <code>{}</code>",
@@ -920,7 +918,7 @@ async fn index(
                     .collect::<String>(),
             );
             for model in rows {
-                content.push_str(&model_row(model, category, vendor, timezone, en));
+                content.push_str(&model_row(model, category, vendor, en));
             }
             content.push_str("</div>");
         }
@@ -941,7 +939,7 @@ async fn index(
         "name": "𝑳𝑳𝑴", "description": description,
         "url": absolute(&state, &localized("/llm", en)),
         "isAccessibleForFree": true,
-        "dateModified": catalog.verified_at().map(|at| at.to_rfc3339()),
+        "dateModified": catalog.verified_at().map(clock::format_rfc3339),
         "distribution": [{"@type": "DataDownload", "encodingFormat": "application/json", "contentUrl": absolute(&state, "/llm.json")}],
     });
     let html = crate::site::layout(
@@ -988,13 +986,7 @@ fn columns(category: Category, en: bool) -> Vec<&'static str> {
     }
 }
 
-fn model_row(
-    model: &ModelRow,
-    category: Category,
-    vendor: &VendorRow,
-    timezone: Tz,
-    en: bool,
-) -> String {
+fn model_row(model: &ModelRow, category: Category, vendor: &VendorRow, en: bool) -> String {
     let prices = &model.prices.0;
     let currency = primary(&vendor.region, prices);
     let row = headline(prices, currency, category);
@@ -1150,13 +1142,10 @@ fn model_row(
         html,
         "<p class=llm-provenance>{} <time datetime=\"{}\">{}</time> · {} {}</p></div></details>",
         choose(en, "核验于", "Checked"),
-        model.verified_at.to_rfc3339(),
-        moment(model.verified_at, timezone),
+        clock::format_rfc3339(model.verified_at),
+        moment(model.verified_at),
         choose(en, "首次收录", "First listed"),
-        model
-            .first_seen_at
-            .with_timezone(&timezone)
-            .format("%Y-%m-%d"),
+        clock::format_beijing(model.first_seen_at, "%Y-%m-%d"),
     );
     html
 }
@@ -1238,7 +1227,7 @@ fn change_json(change: &ChangeRow) -> Value {
         "id": change.id, "vendor": change.vendor_id, "model_id": change.model_id,
         "kind": change.kind, "before": change.before.as_ref().map(|value| &value.0),
         "after": change.after.as_ref().map(|value| &value.0),
-        "source_url": change.source_url, "detected_at": change.detected_at,
+        "source_url": change.source_url, "detected_at": clock::format_rfc3339(change.detected_at),
     })
 }
 
@@ -1256,7 +1245,7 @@ async fn data(
         .map(|vendor| {
             json!({
                 "id": vendor.id, "name": vendor.name, "name_en": vendor.name_en,
-                "region": vendor.region, "verified_at": vendor.verified_at, "pricing_urls": vendor.pricing,
+                "region": vendor.region, "verified_at": vendor.verified_at.map(clock::format_rfc3339), "pricing_urls": vendor.pricing,
                 "docs_url": vendor.docs,
             })
         })
@@ -1278,7 +1267,9 @@ async fn data(
                     urls.dedup();
                     urls
                 }),
-                "first_seen_at": model.first_seen_at, "verified_at": model.verified_at, "changed_at": model.changed_at,
+                "first_seen_at": clock::format_rfc3339(model.first_seen_at),
+                "verified_at": clock::format_rfc3339(model.verified_at),
+                "changed_at": clock::format_rfc3339(model.changed_at),
             })
         })
         .collect();
@@ -1286,7 +1277,7 @@ async fn data(
     let body = json!({
         "name": "𝑳𝑳𝑴", "url": absolute(&state, "/llm"),
         "description": "Mainstream model prices and specs from each provider's own documentation: language, image, video, audio, embedding and rerank models. Each price row states its currency and unit: tokens and characters per 1M, image, second, minute, hour and request per one.",
-        "verified_at": catalog.verified_at(), "vendors": vendors, "models": models, "changes": changes,
+        "verified_at": catalog.verified_at().map(clock::format_rfc3339), "vendors": vendors, "models": models, "changes": changes,
     });
     Ok(conditional(
         &headers,
@@ -1305,10 +1296,10 @@ async fn feed(State(state): State<AppState>, headers: HeaderMap) -> Result<Respo
         .first()
         .map(|change| change.detected_at)
         .or_else(|| catalog.verified_at())
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(SystemTime::now);
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" xml:lang="zh-CN"><title>𝑳𝑳𝑴 · NEWS</title><id>{base}llm/feed.xml</id><link rel="self" href="{base}llm/feed.xml"/><link rel="alternate" href="{base}llm"/><updated>{}</updated>"#,
-        updated.to_rfc3339()
+        clock::format_rfc3339(updated)
     );
     for change in &catalog.changes {
         let Some(vendor) = catalog.vendor(&change.vendor_id) else {
@@ -1327,7 +1318,7 @@ async fn feed(State(state): State<AppState>, headers: HeaderMap) -> Result<Respo
                 Some(model) => format!("{base}llm#{}", fragment(&change.vendor_id, model)),
                 None => format!("{base}llm"),
             }),
-            at = change.detected_at.to_rfc3339(),
+            at = clock::format_rfc3339(change.detected_at),
             vendor = escape(&vendor.name),
             summary = escape(&match &change.name {
                 Some(name) => format!("{name} {detail}"),

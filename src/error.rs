@@ -36,10 +36,10 @@ pub enum AppError {
     ServiceUnavailable(Cow<'static, str>),
     #[error("{0}")]
     Internal(Cow<'static, str>),
-    #[error(transparent)]
-    Sqlx(#[from] sqlx::Error),
-    #[error(transparent)]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("{}", database_cause(.0))]
+    Postgres(#[from] tokio_postgres::Error),
+    #[error("{}", pool_cause(.0))]
+    Pool(#[from] deadpool_postgres::PoolError),
     #[error(transparent)]
     Redis(#[from] redis::RedisError),
     #[error(transparent)]
@@ -48,7 +48,45 @@ pub enum AppError {
     Json(#[from] serde_json::Error),
 }
 
+/// What went wrong, for logs. The driver's own text is only "db error"; the server's SQLSTATE
+/// and message say why, while its DETAIL line can quote row data and is left out.
+fn database_cause(error: &tokio_postgres::Error) -> String {
+    match (error.as_db_error(), std::error::Error::source(error)) {
+        (Some(server), _) => format!(
+            "{} {}: {}",
+            server.severity(),
+            server.code().code(),
+            server.message()
+        ),
+        (None, Some(source)) => format!("{error}: {source}"),
+        (None, None) => error.to_string(),
+    }
+}
+
+fn pool_cause(error: &deadpool_postgres::PoolError) -> String {
+    match error {
+        deadpool_postgres::PoolError::Backend(error) => database_cause(error),
+        other => other.to_string(),
+    }
+}
+
 impl AppError {
+    /// What PostgreSQL said of a statement that failed, if this is such a failure.
+    pub(crate) fn sql_state(&self) -> Option<&tokio_postgres::error::SqlState> {
+        match self {
+            Self::Postgres(error) => error.code(),
+            _ => None,
+        }
+    }
+
+    /// The constraint such a statement broke.
+    pub(crate) fn constraint(&self) -> Option<&str> {
+        match self {
+            Self::Postgres(error) => error.as_db_error()?.constraint(),
+            _ => None,
+        }
+    }
+
     fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -64,8 +102,8 @@ impl AppError {
             }
             Self::Config(_)
             | Self::Internal(_)
-            | Self::Sqlx(_)
-            | Self::Migrate(_)
+            | Self::Postgres(_)
+            | Self::Pool(_)
             | Self::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -74,8 +112,8 @@ impl AppError {
         match self {
             Self::Config(_)
             | Self::Internal(_)
-            | Self::Sqlx(_)
-            | Self::Migrate(_)
+            | Self::Postgres(_)
+            | Self::Pool(_)
             | Self::Redis(_)
             | Self::Http(_)
             | Self::Json(_) => "服务暂时不可用，请稍后重试".to_string(),

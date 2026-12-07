@@ -9,6 +9,8 @@ use super::{
     guide::{Entry, Guide},
 };
 use crate::{
+    clock::{self, Day},
+    db::{Db, QueryBuilder, row},
     digest::{Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
@@ -22,10 +24,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{cmp::Reverse, fmt::Write};
+use std::{cmp::Reverse, fmt::Write, time::SystemTime};
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 const CHROME: Chrome<'static> = Chrome {
@@ -37,7 +39,7 @@ const CHROME: Chrome<'static> = Chrome {
 };
 /// Map pins of destinations with moments from this many recent days stand out, and the most
 /// liked of those moments, one per destination, are offered to show beside the map.
-const MAP_DAYS: i64 = 7;
+const MAP_DAYS: i32 = 7;
 const FEATURED: i64 = 6;
 /// Moments per page of a destination, newest first.
 const PAGE_MOMENTS: usize = 24;
@@ -68,17 +70,18 @@ struct Page {
     before: String,
 }
 
-#[derive(sqlx::FromRow)]
-struct Place {
-    slug: String,
-    country_id: String,
-    name: String,
-    name_en: String,
-    country: String,
-    country_en: String,
-    latitude: f64,
-    longitude: f64,
-    guide: Option<sqlx::types::Json<Guide>>,
+row! {
+    struct Place {
+        slug: String,
+        country_id: String,
+        name: String,
+        name_en: String,
+        country: String,
+        country_en: String,
+        latitude: f64,
+        longitude: f64,
+        guide: Option<Json<Guide>>,
+    }
 }
 
 /// The feed lives on the news page.
@@ -97,24 +100,24 @@ async fn destination(
     reader.check(&state, TOPIC_ID)?;
     let en = params.lang.as_deref() == Some("en");
     let missing = || AppError::NotFound("目的地不存在".into());
-    let place = sqlx::QueryBuilder::new(
-        "SELECT slug, country_id, name, name_en, country, country_en, latitude, longitude, guide
-         FROM travel_places WHERE slug = ",
-    )
-    .push_bind(&slug)
-    .build_query_as::<Place>()
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(missing)?;
+    let place = state
+        .pool
+        .optional::<Place>(
+            "SELECT slug, country_id, name, name_en, country, country_en, latitude, longitude, guide
+             FROM travel_places WHERE slug = $1",
+            &[&slug],
+        )
+        .await?
+        .ok_or_else(missing)?;
     let (moments, next) = moments(&state, &slug, None).await?;
-    let total = sqlx::QueryBuilder::new(
-        "SELECT COUNT(*) FROM travel_moments m JOIN items i ON i.id = m.item_id
-         JOIN travel_places p ON p.id = m.place_id WHERE NOT i.hidden AND p.slug = ",
-    )
-    .push_bind(&slug)
-    .build_query_scalar::<i64>()
-    .fetch_one(&state.pool)
-    .await?;
+    let total = state
+        .pool
+        .value::<i64>(
+            "SELECT COUNT(*) FROM travel_moments m JOIN items i ON i.id = m.item_id
+             JOIN travel_places p ON p.id = m.place_id WHERE NOT i.hidden AND p.slug = $1",
+            &[&slug],
+        )
+        .await?;
     let guide = place.guide.as_ref().map(|guide| &guide.0);
     if guide.is_none() && moments.is_empty() {
         return Err(missing());
@@ -279,8 +282,10 @@ async fn destination(
 async fn onward(state: &AppState, place: &Place, en: bool) -> Result<String> {
     // The lateral join gives a destination its photograph and leaves out one without; the
     // limit comes after it.
-    let nearby = sqlx::query_as::<_, (String, String, String, String, String, f64, Value)>(
-        "SELECT n.slug, n.name, n.name_en, n.country, n.country_en, n.km, c.image
+    let nearby = state
+        .pool
+        .all::<(String, String, String, String, String, f64, Value)>(
+            "SELECT n.slug, n.name, n.name_en, n.country, n.country_en, n.km, c.image
          FROM (SELECT p.id, p.slug, p.name, p.name_en, p.country, p.country_en,
                       12742 * asin(sqrt(LEAST(1, power(sin(radians(p.latitude - $1) / 2), 2)
                           + cos(radians($1)) * cos(radians(p.latitude))
@@ -291,30 +296,25 @@ async fn onward(state: &AppState, place: &Place, en: bool) -> Result<String> {
                WHERE m.place_id = n.id AND NOT i.hidden AND jsonb_typeof(i.image) = 'object'
                ORDER BY i.importance DESC, i.first_seen_at DESC LIMIT 1) c
          ORDER BY n.km LIMIT $4",
-    )
-    .bind(place.latitude)
-    .bind(place.longitude)
-    .bind(&place.slug)
-    .bind(NEARBY)
-    .fetch_all(&state.pool)
-    .await?;
+            &[&place.latitude, &place.longitude, &place.slug, &NEARBY],
+        )
+        .await?;
     let shown = nearby
         .iter()
         .map(|(slug, ..)| slug.as_str())
         .chain([place.slug.as_str()])
         .collect::<Vec<_>>();
-    let country = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT p.slug, p.name, p.name_en FROM travel_places p
-         CROSS JOIN LATERAL (SELECT COUNT(*) AS moments FROM travel_moments m
-             JOIN items i ON i.id = m.item_id WHERE m.place_id = p.id AND NOT i.hidden) v
-         WHERE p.country_id = $1 AND p.slug <> ALL($2) AND (p.guide IS NOT NULL OR v.moments > 0)
-         ORDER BY v.moments DESC, p.slug LIMIT $3",
-    )
-    .bind(&place.country_id)
-    .bind(&shown)
-    .bind(SAME_COUNTRY)
-    .fetch_all(&state.pool)
-    .await?;
+    let country = state
+        .pool
+        .all::<(String, String, String)>(
+            "SELECT p.slug, p.name, p.name_en FROM travel_places p
+             CROSS JOIN LATERAL (SELECT COUNT(*) AS moments FROM travel_moments m
+                 JOIN items i ON i.id = m.item_id WHERE m.place_id = p.id AND NOT i.hidden) v
+             WHERE p.country_id = $1 AND p.slug <> ALL($2) AND (p.guide IS NOT NULL OR v.moments > 0)
+             ORDER BY v.moments DESC, p.slug LIMIT $3",
+            &[&place.country_id, &shown, &SAME_COUNTRY],
+        )
+        .await?;
     if nearby.is_empty() && country.is_empty() {
         return Ok(String::new());
     }
@@ -451,7 +451,7 @@ async fn moments(
     slug: &str,
     before: Option<After>,
 ) -> Result<(Vec<Value>, Option<String>)> {
-    let mut query = sqlx::QueryBuilder::new(
+    let mut query = QueryBuilder::new(
         "SELECT items.first_seen_at, items.id, jsonb_build_object('id', items.id,
              'title', items.title, 'title_en', items.title_en, 'summary', items.summary,
              'summary_en', items.summary_en, 'url', items.url, 'source', items.source,
@@ -468,9 +468,9 @@ async fn moments(
         .push(" AND NOT items.hidden AND p.slug = ")
         .push_bind(slug);
     push_page(&mut query, before, PAGE_MOMENTS);
-    let mut rows = query
-        .build_query_as::<(DateTime<Utc>, Uuid, Value)>()
-        .fetch_all(&state.pool)
+    let mut rows = state
+        .pool
+        .all::<(SystemTime, Uuid, Value)>(query.sql(), &query.params())
         .await?;
     let next = next_page(&mut rows, PAGE_MOMENTS, |(time, id, _)| (*time, *id));
     Ok((rows.into_iter().map(|(.., moment)| moment).collect(), next))
@@ -503,13 +503,14 @@ async fn guide(
     headers: HeaderMap,
 ) -> Result<Response> {
     reader.check(&state, TOPIC_ID)?;
-    let guide = sqlx::query_scalar::<_, Value>(
-        "SELECT guide - 'sources' FROM travel_places WHERE slug = $1 AND guide IS NOT NULL",
-    )
-    .bind(&slug)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("目的地没有导读".into()))?;
+    let guide = state
+        .pool
+        .optional_value::<Value>(
+            "SELECT guide - 'sources' FROM travel_places WHERE slug = $1 AND guide IS NOT NULL",
+            &[&slug],
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("目的地没有导读".into()))?;
     Ok(conditional(
         &headers,
         &Rendered::new(json!({ "guide": guide }).to_string()),
@@ -538,30 +539,24 @@ async fn map(
     headers: HeaderMap,
 ) -> Result<Response> {
     reader.check(&state, TOPIC_ID)?;
-    let since = state.digest.today() - chrono::Duration::days(MAP_DAYS - 1);
-    let places = sqlx::QueryBuilder::new(
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object('slug', p.slug, 'name', p.name,
-                 'name_en', p.name_en, 'country', p.country, 'country_en', p.country_en,
-                 'latitude', round(p.latitude::numeric, 3), 'longitude', round(p.longitude::numeric, 3),
-                 'moments', COALESCE(visited.moments, 0), 'recent', COALESCE(visited.last_day >= ",
-    )
-    .push_bind(since)
-    .push(
-        ", false)) ORDER BY visited.latest DESC NULLS LAST, p.slug), '[]')
-         FROM travel_places p LEFT JOIN (
-             SELECT m.place_id, COUNT(*) AS moments, MAX(i.first_seen_at) AS latest, MAX(i.day) AS last_day
-             FROM travel_moments m JOIN items i ON i.id = m.item_id
-             WHERE NOT i.hidden AND i.topic_id = ",
-    )
-    .push_bind(TOPIC_ID)
-    .push(
-        " GROUP BY m.place_id) visited ON visited.place_id = p.id
-         WHERE p.guide IS NOT NULL OR visited.place_id IS NOT NULL",
-    )
-    .build_query_scalar::<Value>()
-    .fetch_one(&state.pool)
-    .await?;
-    let featured = sqlx::query_scalar::<_, Value>(
+    let since = Day::today() - (MAP_DAYS - 1);
+    let places = state
+        .pool
+        .value::<Value>(
+            "SELECT COALESCE(jsonb_agg(jsonb_build_object('slug', p.slug, 'name', p.name,
+                     'name_en', p.name_en, 'country', p.country, 'country_en', p.country_en,
+                     'latitude', round(p.latitude::numeric, 3), 'longitude', round(p.longitude::numeric, 3),
+                     'moments', COALESCE(visited.moments, 0), 'recent', COALESCE(visited.last_day >= $1, false))
+                     ORDER BY visited.latest DESC NULLS LAST, p.slug), '[]')
+             FROM travel_places p LEFT JOIN (
+                 SELECT m.place_id, COUNT(*) AS moments, MAX(i.first_seen_at) AS latest, MAX(i.day) AS last_day
+                 FROM travel_moments m JOIN items i ON i.id = m.item_id
+                 WHERE NOT i.hidden AND i.topic_id = $2 GROUP BY m.place_id) visited ON visited.place_id = p.id
+             WHERE p.guide IS NOT NULL OR visited.place_id IS NOT NULL",
+            &[&since, &TOPIC_ID],
+        )
+        .await?;
+    let featured = state.pool.value::<Value>(
         "SELECT COALESCE(jsonb_agg(moment ORDER BY likes DESC NULLS LAST, importance DESC, first_seen_at DESC), '[]')
          FROM (SELECT * FROM (
                  SELECT DISTINCT ON (m.place_id) m.likes, i.importance, i.first_seen_at,
@@ -576,11 +571,8 @@ async fn map(
                  ORDER BY m.place_id, m.likes DESC NULLS LAST, i.importance DESC, i.first_seen_at DESC
                ) best
                ORDER BY likes DESC NULLS LAST, importance DESC, first_seen_at DESC LIMIT $3) chosen",
+        &[&TOPIC_ID, &since, &FEATURED],
     )
-    .bind(TOPIC_ID)
-    .bind(since)
-    .bind(FEATURED)
-    .fetch_one(&state.pool)
     .await?;
     Ok(conditional(
         &headers,
@@ -592,11 +584,13 @@ async fn map(
 /// Destination pages with a guide, in both languages.
 async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     let rows = if listed(&state) {
-        sqlx::query_as::<_, (String, DateTime<Utc>)>(
-            "SELECT slug, guide_at FROM travel_places WHERE guide_at IS NOT NULL ORDER BY slug LIMIT 25000",
-        )
-        .fetch_all(&state.pool)
-        .await?
+        state
+            .pool
+            .all::<(String, SystemTime)>(
+                "SELECT slug, guide_at FROM travel_places WHERE guide_at IS NOT NULL ORDER BY slug LIMIT 25000",
+                &[],
+            )
+            .await?
     } else {
         Vec::new()
     };
@@ -610,7 +604,7 @@ async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
                     &state,
                     &localized(&format!("/travel/{slug}"), en)
                 )),
-                time.to_rfc3339()
+                clock::format_rfc3339(time)
             );
         }
     }

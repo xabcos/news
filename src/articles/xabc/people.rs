@@ -17,18 +17,19 @@ use super::{
 };
 use crate::{
     ai,
+    clock::{self, Day},
+    db::{Db, row},
     error::{AppError, Result},
     fetch::{NewsImage, Usage},
     media,
     state::AppState,
 };
-use chrono::{DateTime, Timelike, Utc};
-use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
+    time::SystemTime,
 };
 use url::Url;
 use uuid::Uuid;
@@ -58,8 +59,8 @@ impl Round {
     /// The round starting at `time`: of every six hours, three are hot, two find leaders and one
     /// a company. A round that fails is tried again as whatever its hour holds, so no round can
     /// hold the line.
-    fn at(time: DateTime<Tz>) -> Self {
-        match time.hour() % 6 {
+    fn at(time: SystemTime) -> Self {
+        match clock::beijing_minute(time) / 60 % 6 {
             5 => Self::Company,
             1 | 3 => Self::Leaders,
             _ => Self::Hot,
@@ -76,43 +77,46 @@ impl Round {
     }
 }
 
-/// A profile to bring up to date, as it reads now.
-#[derive(sqlx::FromRow)]
-struct Due {
-    id: Uuid,
-    title: String,
-    body: String,
-    revision: i32,
-    cover: Option<Uuid>,
-    updated_at: DateTime<Utc>,
+row! {
+    /// A profile to bring up to date, as it reads now.
+    struct Due {
+        id: Uuid,
+        title: String,
+        body: String,
+        revision: i32,
+        cover: Option<Uuid>,
+        updated_at: SystemTime,
+    }
 }
 
 /// Profiles the person or the company the round finds, or brings a profile up to date. The
 /// round goes by the hour it starts, an interval after `since`.
-pub(super) async fn write(state: &AppState, author: i64, since: DateTime<Utc>) -> Result<Uuid> {
-    let zone = state.config.timezone;
-    let round = Round::at((since + Line::People.interval()).with_timezone(&zone));
+pub(super) async fn write(state: &AppState, author: i64, since: SystemTime) -> Result<Uuid> {
+    let round = Round::at(since + Line::People.interval());
     let company = round == Round::Company;
     let kind = if company { "企业" } else { "人物" };
     // Who the round passes over, as the scouts are told: for people talked about now, those
     // profiled lately and those an administrator took back; for leaders every person profiled,
     // and for companies every company, since those are written once.
-    let written: Vec<String> = sqlx::query_scalar(
-        "SELECT subject FROM articles WHERE kind = 'person' AND starts_with(subject, $1) = $2
-           AND ($3 OR status <> 'published' OR updated_at > now() - make_interval(days => $4))
-         ORDER BY updated_at DESC",
-    )
-    .bind(COMPANY)
-    .bind(company)
-    .bind(round != Round::Hot)
-    .bind(REVISE_AFTER_DAYS)
-    .fetch_all(&state.pool)
-    .await?;
+    let written: Vec<String> = state
+        .pool
+        .values(
+            "SELECT subject FROM articles WHERE kind = 'person' AND starts_with(subject, $1) = $2
+               AND ($3 OR status <> 'published' OR updated_at > now() - make_interval(days => $4))
+             ORDER BY updated_at DESC",
+            &[
+                &COMPANY,
+                &company,
+                &(round != Round::Hot),
+                &REVISE_AFTER_DAYS,
+            ],
+        )
+        .await?;
     let written: Vec<String> = written
         .into_iter()
         .map(|key| key.strip_prefix(COMPANY).map(str::to_owned).unwrap_or(key))
         .collect();
-    let today = Utc::now().with_timezone(&zone).date_naive();
+    let today = Day::today();
     let mut input = format!("今天是 {today}。\n{}", round.brief());
     if !written.is_empty() {
         let _ = writeln!(
@@ -138,8 +142,8 @@ pub(super) async fn write(state: &AppState, author: i64, since: DateTime<Utc>) -
 /// Profiles the person or the company an administrator names, whichever the scouts tell it is,
 /// or brings its profile up to date.
 pub(super) async fn named(state: &AppState, author: i64, name: &str) -> Result<Uuid> {
-    let since = Utc::now();
-    let today = since.with_timezone(&state.config.timezone).date_naive();
+    let since = SystemTime::now();
+    let today = Day::of(since);
     let input = format!("今天是 {today}。\n{NAMED}{name}");
     let mut found = look(state, Line::People, SEARCHING, &input, &HashSet::new()).await;
     (_, found.finds) = pick(found.finds, &HashSet::new(), usize::MAX)
@@ -153,7 +157,7 @@ pub(super) async fn named(state: &AppState, author: i64, name: &str) -> Result<U
 async fn profile(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
     company: bool,
     mut found: Found,
     revisable: bool,
@@ -166,8 +170,7 @@ async fn profile(
         ("人物", "", WRITING)
     };
     let subject = format!("{prefix}{}", key(name));
-    let zone = state.config.timezone;
-    let today = Utc::now().with_timezone(&zone).date_naive();
+    let today = Day::today();
     let mut material = format!("今天是 {today}。\n{kind}：{name}\n");
     let pages = Pages::of(&found);
     if let Some(entry) = &pages.wiki {
@@ -179,13 +182,14 @@ async fn profile(
         found.known.insert(home.clone());
     }
     let due: Option<Due> = if revisable {
-        sqlx::query_as(
-            "SELECT id, title, body, revision, cover, updated_at FROM articles
-             WHERE kind = 'person' AND subject = $1",
-        )
-        .bind(&subject)
-        .fetch_optional(&state.pool)
-        .await?
+        state
+            .pool
+            .optional(
+                "SELECT id, title, body, revision, cover, updated_at FROM articles
+                 WHERE kind = 'person' AND subject = $1",
+                &[&subject],
+            )
+            .await?
     } else {
         None
     };
@@ -216,7 +220,7 @@ async fn profile(
     // The profile's links were checked when it went out.
     found.known.extend(linked(&due.body));
     let (body, kept) = figures(&due.body);
-    let last = due.updated_at.with_timezone(&zone).format("%Y-%m-%d");
+    let last = clock::format_beijing(due.updated_at, "%Y-%m-%d");
     let material = format!(
         "{material}这篇{kind}介绍上次更新于 {last}，现有全文：\n标题：{}\n\n{body}\n\n最近的线索：\n{}",
         due.title,
@@ -498,14 +502,13 @@ const COMPANY_PHOTO: &str = "你为一篇企业长文找一张封面照片。输
 mod tests {
     use super::super::{Find, Scout};
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn of_every_six_hours_three_rounds_are_hot_two_find_leaders_and_one_a_company() {
         use Round::{Company, Hot, Leaders};
-        let zone = chrono_tz::Asia::Shanghai;
+        let day = Day::from_ymd(2026, 10, 31).unwrap();
         let rounds: Vec<Round> = (0..12)
-            .map(|hour| Round::at(zone.with_ymd_and_hms(2026, 10, 31, hour, 30, 0).unwrap()))
+            .map(|hour| Round::at(day.at(hour * 60 + 30)))
             .collect();
         assert_eq!(
             rounds,

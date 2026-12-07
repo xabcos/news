@@ -1,5 +1,4 @@
 use super::*;
-use chrono::DateTime;
 
 #[test]
 fn x_aliases_and_tracking_links_have_one_identity() {
@@ -44,7 +43,7 @@ fn source(path: &str) -> source::Source {
     source::Source {
         url: url::Url::parse(&format!("https://example.com/{path}")).unwrap(),
         title: "A small team’s notes on building dependable AI tools".into(),
-        author: "Example Author".into(), language: "en".into(), published_at: Some(Utc::now()),
+        author: "Example Author".into(), language: "en".into(), published_at: Some(SystemTime::now()),
         body: "## Start with a question\n\nAn original source discusses how a small team reduced review effort by choosing a narrow task and checking the results against real examples. The scope of the experiment matters more than the number of features.\n\n".repeat(4),
         images: Vec::new(),
     }
@@ -57,7 +56,7 @@ fn item(index: usize) -> NewItem {
         "summary":"一篇关于小团队如何缩小问题、建立反馈并持续改进的经验文章。", "summary_en":"An essay on how small teams narrow a problem and learn from feedback.",
         "url":format!("https://example.com/reading/{index}"), "source":"Example", "published_at":null,
         "tags":["AI"], "tags_en":["AI"], "importance":3,
-    })).unwrap(), Utc::now() - chrono::Duration::days(3)).unwrap()
+    })).unwrap(), SystemTime::now() - clock::DAY * 3).unwrap()
 }
 
 fn article(index: usize) -> Article {
@@ -100,12 +99,7 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
     };
     let database_url =
         std::env::var("NEWS_READS_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_reads_test"));
+    crate::db::assert_disposable(&database_url, "news_reads_test");
     let mut config = crate::config::Config::from_env().unwrap();
     config.database_url = database_url;
     config.redis_addr = None;
@@ -149,8 +143,9 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         .unwrap();
     let ai_server = tokio::spawn(async move { axum::serve(listener, ai).await.unwrap() });
     let state = AppState::new(config).await.unwrap();
-    let topic: Topic = sqlx::query_as("SELECT * FROM topics WHERE id='reads'")
-        .fetch_one(&state.pool)
+    let topic: Topic = state
+        .pool
+        .one("SELECT * FROM topics WHERE id='reads'", &[])
         .await
         .unwrap();
     assert_eq!(topic.name, "精读");
@@ -170,10 +165,10 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
     // 𝑳𝑳𝑴 takes 81 and moves Reads after it on a fresh database.
     assert_eq!(topic.sort_weight, 82);
     let run_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO runs (id,topic_id,triggered_by,status,model) VALUES ($1,'reads','manual','ok','test')")
-        .bind(run_id).execute(&state.pool).await.unwrap();
-    let today = state.digest.today();
-    let old = today - chrono::Duration::days(200);
+    state.pool.run("INSERT INTO runs (id,topic_id,triggered_by,status,model) VALUES ($1,'reads','manual','ok','test')", &[&run_id])
+        .await.unwrap();
+    let today = Day::today();
+    let old = today - 200;
     // Available capacity never overrides an editorial rejection.
     let rejected = source("rejected");
     assert!(
@@ -275,13 +270,14 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         (0, 1, 0)
     );
     // The archive keeps an essay once however old, and counts each sighting of it.
-    let seen: i32 = sqlx::query_scalar(
-        "SELECT seen_count FROM items WHERE topic_id = 'reads' AND fingerprint = $1",
-    )
-    .bind(fingerprint(&source("essay").url))
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let seen: i32 = state
+        .pool
+        .value(
+            "SELECT seen_count FROM items WHERE topic_id = 'reads' AND fingerprint = $1",
+            &[&fingerprint(&source("essay").url)],
+        )
+        .await
+        .unwrap();
     assert_eq!(seen, 2);
     // No metadata-only placeholder survives a body failure.
     assert!(
@@ -346,9 +342,9 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         .await
         .unwrap();
     for _ in 0..100 {
-        let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id=$1")
-            .bind(cap_run)
-            .fetch_one(&state.pool)
+        let status: String = state
+            .pool
+            .value("SELECT status FROM runs WHERE id=$1", &[&cap_run])
             .await
             .unwrap();
         if status == "ok" {
@@ -356,16 +352,17 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let payload: Value = sqlx::query_scalar("SELECT payload FROM runs WHERE id=$1")
-        .bind(cap_run)
-        .fetch_one(&state.pool)
+    let payload: Value = state
+        .pool
+        .value("SELECT payload FROM runs WHERE id=$1", &[&cap_run])
         .await
         .unwrap();
     assert_eq!(payload["skip"], "reads_daily_limit");
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     // News retention cannot remove Reads or its body.
-    let news_topic: Topic = sqlx::query_as("SELECT * FROM topics WHERE id='x'")
-        .fetch_one(&state.pool)
+    let news_topic: Topic = state
+        .pool
+        .one("SELECT * FROM topics WHERE id='x'", &[])
         .await
         .unwrap();
     crate::runner::persist_items(
@@ -380,24 +377,29 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
     )
     .await
     .unwrap();
-    crate::runner::cleanup_items(&state, today - chrono::Duration::days(128))
+    crate::runner::cleanup_items(&state, today - 128)
         .await
         .unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM read_articles")
-        .fetch_one(&state.pool)
+    let count: i64 = state
+        .pool
+        .value("SELECT COUNT(*) FROM read_articles", &[])
         .await
         .unwrap();
     assert_eq!(count, DAILY_LIMIT + 2);
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE topic_id='x'")
-        .fetch_one(&state.pool)
+    let count: i64 = state
+        .pool
+        .value("SELECT COUNT(*) FROM items WHERE topic_id='x'", &[])
         .await
         .unwrap();
     assert_eq!(count, 0);
-    let id: Uuid =
-        sqlx::query_scalar("SELECT item_id FROM read_articles WHERE full_text IS NOT NULL")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let id: Uuid = state
+        .pool
+        .value(
+            "SELECT item_id FROM read_articles WHERE full_text IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = crate::web::router(state.clone());
@@ -473,9 +475,9 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         .await
         .unwrap();
     assert!(sitemap.contains(&id.to_string()));
-    sqlx::query("UPDATE items SET hidden=true WHERE id=$1")
-        .bind(id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE items SET hidden=true WHERE id=$1", &[&id])
         .await
         .unwrap();
     assert_eq!(
@@ -496,13 +498,14 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         .await
         .unwrap();
     assert!(!sitemap.contains(&id.to_string()));
-    sqlx::query("UPDATE items SET hidden=false WHERE id=$1")
-        .bind(id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE items SET hidden=false WHERE id=$1", &[&id])
         .await
         .unwrap();
-    sqlx::query("UPDATE topics SET visible=false WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET visible=false WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -529,8 +532,9 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
             .iter()
             .all(|body| !body.contains(crate::reading::PREFIX))
     );
-    sqlx::query("UPDATE topics SET visible=true WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET visible=true WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -544,22 +548,27 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         404
     );
     // Deleting an item also removes its body, with no orphaned public page.
-    let deleted: Uuid =
-        sqlx::query_scalar("SELECT item_id FROM read_articles WHERE full_text IS NULL LIMIT 1")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    sqlx::query("DELETE FROM items WHERE id=$1")
-        .bind(deleted)
-        .execute(&state.pool)
+    let deleted: Uuid = state
+        .pool
+        .value(
+            "SELECT item_id FROM read_articles WHERE full_text IS NULL LIMIT 1",
+            &[],
+        )
         .await
         .unwrap();
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM read_articles WHERE item_id=$1)")
-            .bind(deleted)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    state
+        .pool
+        .run("DELETE FROM items WHERE id=$1", &[&deleted])
+        .await
+        .unwrap();
+    let exists: bool = state
+        .pool
+        .value(
+            "SELECT EXISTS(SELECT 1 FROM read_articles WHERE item_id=$1)",
+            &[&deleted],
+        )
+        .await
+        .unwrap();
     assert!(!exists);
     let items: Vec<_> = (130..134).map(item).collect();
     let articles = items
@@ -590,8 +599,12 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
     assert!(first_page.contains("rel=next href=\"/reads?page=2\""));
     assert!(first_page.contains("<h1>精读</h1>"));
     // The heading follows the topic's name, as the navigation does, and stays text.
-    sqlx::query("UPDATE topics SET name = '好文 <β>' WHERE id = 'reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE topics SET name = '好文 <β>' WHERE id = 'reads'",
+            &[],
+        )
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -604,8 +617,9 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         .await
         .unwrap();
     assert!(renamed.contains("<h1>好文 &lt;β&gt;</h1>"));
-    sqlx::query("UPDATE topics SET name = '精读' WHERE id = 'reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET name = '精读' WHERE id = 'reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(&state).await.unwrap();
@@ -656,7 +670,7 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
         "UPDATE items SET first_seen_at = first_seen_at - INTERVAL '1 day' WHERE url = 'https://example.com/reading/140'",
         "UPDATE items SET pinned = true WHERE url = 'https://example.com/reading/141'",
     ] {
-        sqlx::query(statement).execute(&state.pool).await.unwrap();
+        state.pool.run(statement, &[]).await.unwrap();
     }
     let search = |q: &str| {
         let query = url::form_urlencoded::Serializer::new(String::new())
@@ -732,13 +746,14 @@ async fn postgres_reads_publication_visibility_and_permanent_archive() {
             .status(),
         404
     );
-    sqlx::query("DELETE FROM items WHERE url = ANY($1)")
-        .bind(
-            (140..143)
+    state
+        .pool
+        .run(
+            "DELETE FROM items WHERE url = ANY($1)",
+            &[&(140..143)
                 .map(|i| format!("https://example.com/reading/{i}"))
-                .collect::<Vec<_>>(),
+                .collect::<Vec<_>>()],
         )
-        .execute(&state.pool)
         .await
         .unwrap();
     let list = client.get(format!("{base}/reads")).send().await.unwrap();
@@ -837,20 +852,21 @@ async fn check_full_text_variants(
 }
 
 async fn check_full_text_image_renewal(state: &AppState, id: Uuid) {
-    use sqlx::types::Json;
     let mut media_state = state.clone();
     let mut config = crate::config::Config::from_env().unwrap();
     config.tmpfile_base_url = "https://media.example.test".parse().unwrap();
     media_state.config = std::sync::Arc::new(config);
-    let Json(mut document): Json<full_text::Document> =
-        sqlx::query_scalar("SELECT full_text FROM read_articles WHERE item_id=$1")
-            .bind(id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let Json(mut document): Json<full_text::Document> = state
+        .pool
+        .value(
+            "SELECT full_text FROM read_articles WHERE item_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
     let stored = crate::media::UploadResponse {
         direct_link: "https://media.example.test/previous.png".into(),
-        expires_at: Utc::now() + chrono::Duration::hours(3),
+        expires_at: SystemTime::now() + clock::HOUR * 3,
     };
     document.images.push(full_text::Image {
         origin: "https://127.0.0.1/private.png".into(),
@@ -858,7 +874,7 @@ async fn check_full_text_image_renewal(state: &AppState, id: Uuid) {
         failures: 0,
         next_retry_at: None,
     });
-    let retry_at = Utc::now() + chrono::Duration::hours(8);
+    let retry_at = SystemTime::now() + clock::HOUR * 8;
     let waiting = full_text::Image {
         origin: "https://127.0.0.1/waiting.png".into(),
         stored: Some(stored.clone()),
@@ -866,35 +882,41 @@ async fn check_full_text_image_renewal(state: &AppState, id: Uuid) {
         next_retry_at: Some(retry_at),
     };
     document.images.push(waiting.clone());
-    sqlx::query("UPDATE read_articles SET full_text=$2, images_renew_at=NOW() - INTERVAL '1 hour' WHERE item_id=$1")
-        .bind(id).bind(Json(&document)).execute(&state.pool).await.unwrap();
+    state.pool.run("UPDATE read_articles SET full_text=$2, images_renew_at=NOW() - INTERVAL '1 hour' WHERE item_id=$1", &[&id, &Json(&document)])
+        .await.unwrap();
     // Disabled topics have no image traffic or renewal updates.
-    sqlx::query("UPDATE topics SET enabled=false WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled=false WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
     full_text::refresh_images(&media_state).await.unwrap();
-    let still_due: bool =
-        sqlx::query_scalar("SELECT images_renew_at < NOW() FROM read_articles WHERE item_id=$1")
-            .bind(id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let still_due: bool = state
+        .pool
+        .value(
+            "SELECT images_renew_at < NOW() FROM read_articles WHERE item_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
     assert!(still_due);
-    sqlx::query("UPDATE topics SET enabled=true WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled=true WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
     full_text::refresh_images(&media_state).await.unwrap();
-    let (Json(updated), next): (Json<full_text::Document>, DateTime<Utc>) =
-        sqlx::query_as("SELECT full_text,images_renew_at FROM read_articles WHERE item_id=$1")
-            .bind(id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    assert!(next > Utc::now());
+    let (Json(updated), next): (Json<full_text::Document>, SystemTime) = state
+        .pool
+        .one(
+            "SELECT full_text,images_renew_at FROM read_articles WHERE item_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(next > SystemTime::now());
     assert_eq!(
         updated.images[0].stored.as_ref().unwrap().direct_link,
         stored.direct_link
@@ -904,11 +926,12 @@ async fn check_full_text_image_renewal(state: &AppState, id: Uuid) {
         stored.expires_at
     );
     assert_eq!(updated.images[0].failures, 1);
+    // The column keeps microseconds.
     assert_eq!(
-        updated.images[0].next_retry_at.unwrap().timestamp_micros(),
-        next.timestamp_micros()
+        clock::unix_micros(updated.images[0].next_retry_at.unwrap()),
+        clock::unix_micros(next)
     );
-    assert!((next - Utc::now()).num_minutes() >= 119);
+    assert!(next >= SystemTime::now() + clock::MINUTE * 119);
     assert!(next < retry_at);
     assert_eq!(updated.images[1], waiting);
     assert_eq!(updated.original, document.original);
@@ -928,21 +951,21 @@ async fn check_related_candidates(
     base: &str,
     current: Uuid,
 ) {
-    let now = Utc::now();
-    sqlx::query(
+    let now = SystemTime::now();
+    state.pool.run(
         "UPDATE items SET first_seen_at = CASE WHEN id=$1 THEN $2::timestamptz ELSE $2 - INTERVAL '2 days' END,
          tags = CASE WHEN id=$1 THEN ARRAY['related-test'] ELSE '{}'::text[] END, pinned=false
          WHERE topic_id='reads'",
+        &[&current, &now],
     )
-    .bind(current)
-    .bind(now)
-    .execute(&state.pool)
     .await
     .unwrap();
     // The hidden match and current article must not consume the 200 visible slots.
     // Match 200 is included; pinned match 201 is outside the recency window.
-    sqlx::query(
-        "WITH inserted AS (
+    state
+        .pool
+        .run(
+            "WITH inserted AS (
             INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, tags,
                                first_seen_at, hidden, pinned)
             SELECT lpad(to_hex(g+1),32,'0')::uuid, 'reads', CURRENT_DATE,
@@ -956,11 +979,10 @@ async fn check_related_candidates(
         INSERT INTO read_articles (item_id, author, source_title, source_language, body)
         SELECT id, 'Example Author', 'Original essay', 'en',
                repeat('A paragraph explaining the original argument. ',6) FROM inserted",
-    )
-    .bind(now)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+            &[&now],
+        )
+        .await
+        .unwrap();
     let html = client
         .get(format!("{base}/reads/{current}"))
         .send()
@@ -1025,8 +1047,8 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    sqlx::query("UPDATE items SET url = 'https://source' || (get_byte(uuid_send(id),15) % 16) || '.example/essay/' || id WHERE topic_id='reads'")
-        .execute(&state.pool).await.unwrap();
+    state.pool.run("UPDATE items SET url = 'https://source' || (get_byte(uuid_send(id),15) % 16) || '.example/essay/' || id WHERE topic_id='reads'", &[])
+        .await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let fail_at = Arc::new(AtomicUsize::new(usize::MAX));
     let (counter, failure) = (calls.clone(), fail_at.clone());
@@ -1057,8 +1079,8 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
     assert!(cold.contains("热读正在积累"));
     assert_eq!(cards(&cold, ".reads-list"), 0);
     // A single ranked article must keep the hot route and active tab.
-    sqlx::query("UPDATE read_articles SET views=15, hot_rank=1 WHERE item_id=(SELECT id FROM items WHERE topic_id='reads' AND NOT hidden ORDER BY first_seen_at DESC LIMIT 1)")
-        .execute(&state.pool).await.unwrap();
+    state.pool.run("UPDATE read_articles SET views=15, hot_rank=1 WHERE item_id=(SELECT id FROM items WHERE topic_id='reads' AND NOT hidden ORDER BY first_seen_at DESC LIMIT 1)", &[])
+        .await.unwrap();
     let sparse = client
         .get(format!("{base}/reads?view=hot"))
         .send()
@@ -1073,8 +1095,8 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
     assert!(sparse.contains("</time> · <span class=read-views"));
     assert!(!sparse.contains("热读 24"));
     stats::refresh(state, &endpoint, true).await.unwrap();
-    let snapshot: Vec<(Uuid, i64, Option<i16>)> = sqlx::query_as("SELECT item_id, views, hot_rank FROM read_articles WHERE views IS NOT NULL ORDER BY item_id")
-        .fetch_all(&state.pool).await.unwrap();
+    let snapshot: Vec<(Uuid, i64, Option<i16>)> = state.pool.all("SELECT item_id, views, hot_rank FROM read_articles WHERE views IS NOT NULL ORDER BY item_id", &[])
+        .await.unwrap();
     assert_eq!(snapshot.iter().filter(|row| row.2.is_some()).count(), 24);
     assert!(snapshot.iter().all(|row| row.1 == 42));
     let before = calls.load(Ordering::SeqCst);
@@ -1100,13 +1122,13 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
     // A later batch failing must not publish the earlier batch's changed counts.
     fail_at.store(before + 1, Ordering::SeqCst);
     assert!(stats::refresh(state, &endpoint, true).await.is_err());
-    let unchanged: Vec<(Uuid, i64, Option<i16>)> = sqlx::query_as("SELECT item_id, views, hot_rank FROM read_articles WHERE views IS NOT NULL ORDER BY item_id")
-        .fetch_all(&state.pool).await.unwrap();
+    let unchanged: Vec<(Uuid, i64, Option<i16>)> = state.pool.all("SELECT item_id, views, hot_rank FROM read_articles WHERE views IS NOT NULL ORDER BY item_id", &[])
+        .await.unwrap();
     assert_eq!(unchanged, snapshot);
     let ranked = snapshot.iter().find(|row| row.2 == Some(1)).unwrap().0;
-    sqlx::query("UPDATE items SET hidden=true WHERE id=$1")
-        .bind(ranked)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE items SET hidden=true WHERE id=$1", &[&ranked])
         .await
         .unwrap();
     let hot = client
@@ -1118,13 +1140,14 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
         .await
         .unwrap();
     assert!(!hot.contains(&format!("/reads/{ranked}")));
-    sqlx::query(
-        "UPDATE items SET hidden=false, first_seen_at = NOW() - INTERVAL '31 days' WHERE id=$1",
-    )
-    .bind(ranked)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE items SET hidden=false, first_seen_at = NOW() - INTERVAL '31 days' WHERE id=$1",
+            &[&ranked],
+        )
+        .await
+        .unwrap();
     let hot = client
         .get(format!("{base}/reads?view=hot"))
         .send()
@@ -1134,16 +1157,18 @@ async fn check_cached_reads_stats(state: &AppState, client: &reqwest::Client, ba
         .await
         .unwrap();
     assert!(!hot.contains(&format!("/reads/{ranked}")));
-    sqlx::query("UPDATE topics SET enabled=false WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled=false WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
     let before = calls.load(Ordering::SeqCst);
     stats::refresh(state, &endpoint, true).await.unwrap();
     assert_eq!(before, calls.load(Ordering::SeqCst));
-    sqlx::query("UPDATE topics SET enabled=true WHERE id='reads'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled=true WHERE id='reads'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();

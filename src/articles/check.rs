@@ -6,13 +6,14 @@
 use super::{Quota, pictures, take};
 use crate::{
     ai,
+    clock::Day,
+    db::Db,
     error::{AppError, Result},
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 /// How long a submit waits for the AI before leaving the article to an administrator, well
@@ -56,14 +57,16 @@ pub(super) async fn settled(
     state: &AppState,
     id: Uuid,
     revision: i32,
-) -> Result<(String, Option<DateTime<Utc>>)> {
+) -> Result<(String, Option<SystemTime>)> {
     if let Err(error) = review(state, id, revision).await {
         tracing::info!(%id, revision, %error, "the AI could not review an article");
     }
-    sqlx::query_as("SELECT status, published_at FROM articles WHERE id = $1 AND revision = $2")
-        .bind(id)
-        .bind(revision)
-        .fetch_optional(&state.pool)
+    state
+        .pool
+        .optional(
+            "SELECT status, published_at FROM articles WHERE id = $1 AND revision = $2",
+            &[&id, &revision],
+        )
         .await?
         .ok_or_else(|| AppError::Conflict("文章已在别处修改，请刷新".into()))
 }
@@ -72,21 +75,20 @@ pub(super) async fn settled(
 /// article already held isn't sent, nor one whose author's reviews for the day are used up.
 async fn review(state: &AppState, id: Uuid, revision: i32) -> Result<()> {
     // What to review, and how many ❤️ the article had when its review began.
-    let Some((author, approvals, title, body, cover, question)) =
-        sqlx::query_as::<_, (i64, i32, String, String, Option<Uuid>, Option<String>)>(
+    let Some((author, approvals, title, body, cover, question)) = state
+        .pool
+        .optional::<(i64, i32, String, String, Option<Uuid>, Option<String>)>(
             "SELECT author_id, approvals, title, body, cover,
                     CASE WHEN kind = 'question' THEN subject END
              FROM articles
              WHERE id = $1 AND revision = $2 AND status = 'pending' AND held IS NULL",
+            &[&id, &revision],
         )
-        .bind(id)
-        .bind(revision)
-        .fetch_optional(&state.pool)
         .await?
     else {
         return Ok(());
     };
-    match take(&state.pool, author, state.digest.today(), Quota::Reviews).await {
+    match take(&state.pool, author, Day::today(), Quota::Reviews).await {
         Ok(_) => {}
         Err(AppError::TooManyRequests(_)) => {
             return hold(state, id, approvals, "作者今天的审核次数已用完").await;
@@ -94,15 +96,15 @@ async fn review(state: &AppState, id: Uuid, revision: i32) -> Result<()> {
         Err(error) => return Err(error),
     }
     // What readers see: a picture tmpfile no longer keeps doesn't show.
-    let urls: Vec<String> = sqlx::query_scalar(
-        "SELECT i.url FROM unnest($2::uuid[]) WITH ORDINALITY AS shown(id, place)
-         JOIN article_images i ON i.id = shown.id AND i.article_id = $1 AND i.expires_at > now()
-         ORDER BY shown.place",
-    )
-    .bind(id)
-    .bind(pictures(&body, cover))
-    .fetch_all(&state.pool)
-    .await?;
+    let urls: Vec<String> = state
+        .pool
+        .values(
+            "SELECT i.url FROM unnest($2::uuid[]) WITH ORDINALITY AS shown(id, place)
+             JOIN article_images i ON i.id = shown.id AND i.article_id = $1 AND i.expires_at > now()
+             ORDER BY shown.place",
+            &[&id, &pictures(&body, cover)],
+        )
+        .await?;
     // A research shows the question it answers too.
     let asked = question.map_or_else(String::new, |question| {
         format!("读者的问题：{question}\n\n")
@@ -116,15 +118,14 @@ async fn review(state: &AppState, id: Uuid, revision: i32) -> Result<()> {
     if let Some(reason) = refusal(state, ARTICLE, content).await? {
         return hold(state, id, approvals, &reason).await;
     }
-    let published = sqlx::query(
-        "UPDATE articles SET status = 'published', published_at = COALESCE(published_at, now())
-         WHERE id = $1 AND revision = $2 AND status = 'pending' AND held IS NULL",
-    )
-    .bind(id)
-    .bind(revision)
-    .execute(&state.pool)
-    .await?
-    .rows_affected();
+    let published = state
+        .pool
+        .run(
+            "UPDATE articles SET status = 'published', published_at = COALESCE(published_at, now())
+             WHERE id = $1 AND revision = $2 AND status = 'pending' AND held IS NULL",
+            &[&id, &revision],
+        )
+        .await?;
     if published > 0 {
         tracing::info!(%id, revision, "the AI passed an article");
     } else {
@@ -184,16 +185,14 @@ async fn refusal(
 /// the review began (`approvals`) or it is public. What its author saved or resubmitted meanwhile
 /// is held too, so a refusal can't be outrun.
 async fn hold(state: &AppState, id: Uuid, approvals: i32, held: &str) -> Result<()> {
-    let holding = sqlx::query(
-        "UPDATE articles SET held = $3
-         WHERE id = $1 AND approvals = $2 AND held IS NULL AND status <> 'published'",
-    )
-    .bind(id)
-    .bind(approvals)
-    .bind(held)
-    .execute(&state.pool)
-    .await?
-    .rows_affected();
+    let holding = state
+        .pool
+        .run(
+            "UPDATE articles SET held = $3
+             WHERE id = $1 AND approvals = $2 AND held IS NULL AND status <> 'published'",
+            &[&id, &approvals, &held],
+        )
+        .await?;
     if holding > 0 {
         tracing::info!(%id, %held, "an article waits for an administrator");
     } else {

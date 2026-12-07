@@ -1,11 +1,14 @@
 use super::*;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
-use std::{collections::HashMap, sync::Arc};
+use crate::{
+    clock::{self, Day},
+    db::Db,
+};
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 fn window() -> NewsWindow {
     NewsWindow {
-        start: Utc::now() - Duration::hours(24),
-        end: Utc::now(),
+        start: SystemTime::now() - clock::HOUR * 24,
+        end: SystemTime::now(),
     }
 }
 
@@ -48,9 +51,9 @@ fn photo(key: &str, width: u32, height: u32) -> Value {
 
 #[test]
 fn confirms_proposals_with_the_post_record() {
-    let created = Utc::now() - Duration::hours(2);
+    let created = SystemTime::now() - clock::HOUR * 2;
     let record = || {
-        json!({ "created_at": created, "user": { "name": " Alice ", "screen_name": "Alice_1" },
+        json!({ "created_at": clock::format_rfc3339(created), "user": { "name": " Alice ", "screen_name": "Alice_1" },
             "possibly_sensitive": false,
             "mediaDetails": [photo("FIRSTkey", 3000, 4000), photo("CHOSEN_key", 2000, 3000)] })
     };
@@ -99,7 +102,9 @@ fn confirms_proposals_with_the_post_record() {
         "X 标记为敏感内容"
     );
     assert_eq!(
-        refused(|value| value["created_at"] = json!(Utc::now() - Duration::days(3))),
+        refused(|value| {
+            value["created_at"] = json!(clock::format_rfc3339(SystemTime::now() - clock::DAY * 3))
+        }),
         "发布时间不在采集窗口内"
     );
     assert_eq!(
@@ -215,7 +220,7 @@ async fn x_and_file_server(
                     "{request}"
                 );
                 let stored = json!({ "direct_link": format!("https://media.example.test/files/{upload}.jpg"),
-                    "expires_at": Utc::now() + Duration::hours(36) });
+                    "expires_at": clock::format_rfc3339(SystemTime::now() + clock::HOUR * 36) });
                 (
                     "200 OK",
                     "application/json",
@@ -239,25 +244,21 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     use axum::{Json, Router, routing::post};
     let database_url =
         std::env::var("NEWS_GALLERY_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_gallery_test"));
-    // A database left by an earlier run starts over; a fresh one has no tables yet.
+    crate::db::assert_disposable(&database_url, "news_gallery_test");
+    let pool = crate::db::connect(&database_url, 1).await.unwrap();
+    // A database left by an earlier run starts over.
     for statement in [
         "DELETE FROM runs WHERE topic_id = 'w'",
         "DELETE FROM items WHERE topic_id = 'w'",
         "UPDATE topics SET enabled = true, last_run_at = NULL, last_status = NULL WHERE owner_user_id IS NULL",
     ] {
-        sqlx::query(statement).execute(&pool).await.ok();
+        pool.run(statement, &[]).await.unwrap();
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let id = |n: u64| (2_105_000_000_000_000_000_u64 + n).to_string();
-    let record = |account: &str, hours: i64, media: Value| {
-        json!({ "__typename": "Tweet", "created_at": now - Duration::hours(hours),
+    let record = |account: &str, hours: u32, media: Value| {
+        json!({ "__typename": "Tweet", "created_at": clock::format_rfc3339(now - clock::HOUR * hours),
             "user": { "name": account.to_uppercase(), "screen_name": account }, "mediaDetails": media })
     };
     let mut posts = HashMap::new();
@@ -334,7 +335,7 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
         json!({
             "title": format!("画面{index}"), "title_en": format!("Picture {index}"),
             "summary": "帖子里的人像。", "summary_en": "A portrait from the post.",
-            "url": url, "source": "Model", "published_at": now - Duration::hours(1),
+            "url": url, "source": "Model", "published_at": clock::format_rfc3339(now - clock::HOUR),
             "tags": tags, "tags_en": tags, "importance": 4,
             "image": { "url": format!("https://pbs.twimg.com/media/{key}.jpg"), "source_url": url,
                 "caption": "人像", "caption_en": "Portrait", "credit": "Model" }
@@ -382,8 +383,9 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     state.http = client();
     state.origin_http = client();
 
-    let topic: Topic = sqlx::query_as("SELECT * FROM topics WHERE id = 'w'")
-        .fetch_one(&state.pool)
+    let topic: Topic = state
+        .pool
+        .one("SELECT * FROM topics WHERE id = 'w'", &[])
         .await
         .unwrap();
     assert!(is_gallery(&topic) && topic.enabled && topic.visible);
@@ -409,13 +411,14 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
         .await
         .unwrap();
     let (status, new, dropped, payload) = loop {
-        let row: (String, i32, i32, Option<Value>) = sqlx::query_as(
-            "SELECT status, new_count, dropped_count, payload FROM runs WHERE id = $1",
-        )
-        .bind(run)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
+        let row: (String, i32, i32, Option<Value>) = state
+            .pool
+            .one(
+                "SELECT status, new_count, dropped_count, payload FROM runs WHERE id = $1",
+                &[&run],
+            )
+            .await
+            .unwrap();
         if row.0 != "running" {
             break row;
         }
@@ -440,7 +443,7 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
         ]
     );
 
-    let today = state.digest.today();
+    let today = Day::today();
     let snapshot = state
         .digest
         .snapshot(&state, TOPIC_ID, today)
@@ -463,8 +466,8 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     let alice = photo(&alice_url);
     assert_eq!(alice.source, "ALICE");
     assert_eq!(
-        alice.published_at.unwrap().timestamp(),
-        (now - Duration::hours(2)).timestamp()
+        clock::unix_seconds(alice.published_at.unwrap()),
+        clock::unix_seconds(now - clock::HOUR * 2)
     );
     let image = alice.image.as_ref().unwrap();
     assert!(
@@ -480,13 +483,14 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     assert_eq!(image["credit"], "ALICE @alice");
     assert!(image.get("origin_url").is_none() && image.get("expires_at").is_none());
     assert_eq!(photo(&erin_url).tags, ["AI", "人像"]);
-    let origin: String = sqlx::query_scalar(
-        "SELECT image->>'origin_url' FROM items WHERE topic_id = 'w' AND url = $1",
-    )
-    .bind(&alice_url)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let origin: String = state
+        .pool
+        .value(
+            "SELECT image->>'origin_url' FROM items WHERE topic_id = 'w' AND url = $1",
+            &[&alice_url],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         origin,
         "https://pbs.twimg.com/media/AliceTwo?format=jpg&name=medium"
@@ -494,22 +498,28 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
 
     // A pinned photograph stays first; then a later run's photograph leads, though its post is
     // the oldest.
-    sqlx::query("UPDATE items SET pinned = true WHERE url = $1")
-        .bind(&alice_url)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET pinned = true WHERE url = $1",
+            &[&alice_url],
+        )
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, published_at, hidden) \
-         VALUES ($1, 'w', $2, $3, 'Later', 'Test', 'https://x.com/later/status/1', $4, true)",
-    )
-    .bind(uuid::Uuid::new_v4())
-    .bind(today)
-    .bind(vec![7_u8; 32])
-    .bind(now - Duration::hours(20))
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, url, published_at, hidden) \
+             VALUES ($1, 'w', $2, $3, 'Later', 'Test', 'https://x.com/later/status/1', $4, true)",
+            &[
+                &uuid::Uuid::new_v4(),
+                &today,
+                &vec![7_u8; 32],
+                &(now - clock::HOUR * 20),
+            ],
+        )
+        .await
+        .unwrap();
     state.digest.refresh(&state, TOPIC_ID, today).await.unwrap();
     let snapshot = state
         .digest
@@ -527,36 +537,38 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     );
 
     // The briefing neither collects nor reads the gallery.
-    sqlx::query("UPDATE topics SET enabled = (id = 'w')")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled = (id = 'w')", &[])
         .await
         .unwrap();
     crate::runner::collect_briefing(&state, window())
         .await
         .unwrap();
-    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE topic_id = 'w'")
-        .fetch_one(&state.pool)
+    let runs: i64 = state
+        .pool
+        .value("SELECT COUNT(*) FROM runs WHERE topic_id = 'w'", &[])
         .await
         .unwrap();
     assert_eq!(runs, 1);
 
-    async fn stored(pool: &sqlx::PgPool, url: &str) -> Option<(NaiveDate, String, DateTime<Utc>)> {
-        sqlx::query_as(
+    async fn stored(pool: &impl Db, url: &str) -> Option<(Day, String, SystemTime)> {
+        pool.optional(
             "SELECT day, image->>'url', (image->>'expires_at')::timestamptz FROM items WHERE url = $1",
+            &[&url],
         )
-        .bind(url)
-        .fetch_optional(pool)
         .await
         .unwrap()
     }
-    async fn expire(pool: &sqlx::PgPool, url: &str, day: NaiveDate) {
-        sqlx::query(
+    async fn expire(pool: &impl Db, url: &str, day: Day) {
+        pool.run(
             "UPDATE items SET day = $2, image = jsonb_set(image, '{expires_at}', $3) WHERE url = $1",
+            &[
+                &url,
+                &day,
+                &json!(clock::format_rfc3339(SystemTime::now() - clock::MINUTE)),
+            ],
         )
-        .bind(url)
-        .bind(day)
-        .bind(json!(Utc::now() - Duration::minutes(1)))
-        .execute(pool)
         .await
         .unwrap();
     }
@@ -568,7 +580,7 @@ async fn postgres_gallery_keeps_confirmed_photographs_until_their_copies_expire(
     crate::media::startup_sync(&state).await.unwrap();
     let (_, renewed, expires_at) = stored(pool, &alice_url).await.unwrap();
     assert!(renewed.starts_with("https://media.example.test/files/") && renewed != lapsed);
-    assert!(expires_at > Utc::now());
+    assert!(expires_at > SystemTime::now());
 
     crate::reading::tests::feed(&state).await;
     crate::bookmarks::tests::kept(&state).await;

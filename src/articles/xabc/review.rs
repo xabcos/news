@@ -12,14 +12,15 @@ use super::{
     listed, log, look, photographed, publish, revise,
 };
 use crate::{
+    clock,
+    db::{Db, row},
     error::{AppError, Result},
     fetch::NewsImage,
     media,
     state::AppState,
 };
-use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, time::SystemTime};
 use uuid::Uuid;
 
 /// A review is brought up to date once this many new reviews and owners' posts came after its
@@ -35,19 +36,20 @@ const OFFICIAL_PICTURES: usize = 3;
 const STORIES: i64 = 24;
 /// An update also reads the stories of this last hour before the previous one was saved: they
 /// came while it was being written.
-const OVERLAP_HOURS: i32 = 1;
+const OVERLAP_HOURS: u32 = 1;
 
-/// A product 数码 collects, as the entry that knows most about it tells: one product may sit in
-/// two of 数码's topics under the same key.
-#[derive(sqlx::FromRow)]
-struct Product {
-    key: String,
-    name: String,
-    name_en: String,
-    creator: String,
-    /// The guide 数码 wrote from the official pages it read, once it has.
-    guide: Option<Value>,
-    images: Value,
+row! {
+    /// A product 数码 collects, as the entry that knows most about it tells: one product may sit in
+    /// two of 数码's topics under the same key.
+    struct Product {
+        key: String,
+        name: String,
+        name_en: String,
+        creator: String,
+        /// The guide 数码 wrote from the official pages it read, once it has.
+        guide: Option<Value>,
+        images: Value,
+    }
 }
 
 impl Product {
@@ -78,23 +80,25 @@ impl Product {
     }
 }
 
-/// What `next` chose: the product's key in 数码, and its review with the revision read, if any.
-#[derive(sqlx::FromRow)]
-struct Next {
-    key: String,
-    article: Option<Uuid>,
-    revision: Option<i32>,
+row! {
+    /// What `next` chose: the product's key in 数码, and its review with the revision read, if any.
+    struct Next {
+        key: String,
+        article: Option<Uuid>,
+        revision: Option<i32>,
+    }
 }
 
-/// A review to bring up to date, as it reads now.
-#[derive(sqlx::FromRow)]
-struct Due {
-    id: Uuid,
-    title: String,
-    body: String,
-    revision: i32,
-    cover: Option<Uuid>,
-    updated_at: DateTime<Utc>,
+row! {
+    /// A review to bring up to date, as it reads now.
+    struct Due {
+        id: Uuid,
+        title: String,
+        body: String,
+        revision: i32,
+        cover: Option<Uuid>,
+        updated_at: SystemTime,
+    }
 }
 
 /// Reviews the product 数码 discusses most, or brings its review up to date; none while 数码
@@ -102,30 +106,30 @@ struct Due {
 pub(super) async fn write(
     state: &AppState,
     author: i64,
-    since: DateTime<Utc>,
+    since: SystemTime,
 ) -> Result<Option<Uuid>> {
     let Some(next) = next(state, author).await? else {
         return Ok(None);
     };
-    let product: Product = sqlx::query_as(
-        "SELECT key, name, name_en, creator, guide, images FROM catalog_entries
-         WHERE key = $1 AND topic_id = ANY($2)
-         ORDER BY guide IS NULL, jsonb_array_length(images) DESC LIMIT 1",
-    )
-    .bind(&next.key)
-    .bind(topics())
-    .fetch_one(&state.pool)
-    .await?;
-    if let (Some(article), Some(revision)) = (next.article, next.revision) {
-        let due: Due = sqlx::query_as(
-            "SELECT id, title, body, revision, cover, updated_at FROM articles
-             WHERE id = $1 AND revision = $2",
+    let product: Product = state
+        .pool
+        .one(
+            "SELECT key, name, name_en, creator, guide, images FROM catalog_entries
+             WHERE key = $1 AND topic_id = ANY($2)
+             ORDER BY guide IS NULL, jsonb_array_length(images) DESC LIMIT 1",
+            &[&next.key, &topics()],
         )
-        .bind(article)
-        .bind(revision)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| AppError::Conflict("评测刚被改过".into()))?;
+        .await?;
+    if let (Some(article), Some(revision)) = (next.article, next.revision) {
+        let due: Due = state
+            .pool
+            .optional(
+                "SELECT id, title, body, revision, cover, updated_at FROM articles
+                 WHERE id = $1 AND revision = $2",
+                &[&article, &revision],
+            )
+            .await?
+            .ok_or_else(|| AppError::Conflict("评测刚被改过".into()))?;
         return revised(state, &product, due).await.map(Some);
     }
     let (stories, linked_stories) = stories(state, &product, None).await?;
@@ -193,8 +197,10 @@ fn topics() -> Vec<&'static str> {
 /// `REVISE_AFTER_DAYS` days ago at least. A story two topics both collected counts once. The
 /// most stories go first, then the most reviews and posts, then the newest.
 async fn next(state: &AppState, author: i64) -> Result<Option<Next>> {
-    Ok(sqlx::query_as(
-        "SELECT e.key, a.id AS article, a.revision FROM catalog_entries e
+    state
+        .pool
+        .optional(
+            "SELECT e.key, a.id AS article, a.revision FROM catalog_entries e
          JOIN catalog_items c ON c.entry_id = e.id
          JOIN items i ON i.id = c.item_id AND NOT i.hidden
          LEFT JOIN articles a ON a.kind = 'product' AND a.subject = e.key
@@ -208,20 +214,21 @@ async fn next(state: &AppState, author: i64) -> Result<Option<Next>> {
                  OR EXISTS (SELECT 1 FROM catalog_entries g
                             WHERE g.key = e.key AND g.topic_id = ANY($1) AND g.guide IS NOT NULL))
             AND count(DISTINCT i.fingerprint) FILTER (WHERE c.role <> 'news')
-                >= CASE WHEN a.id IS NULL THEN $5 ELSE $6 END
+                >= CASE WHEN a.id IS NULL THEN $5::bigint ELSE $6::bigint END
          ORDER BY count(DISTINCT i.fingerprint) DESC,
                   count(DISTINCT i.fingerprint) FILTER (WHERE c.role <> 'news') DESC,
                   max(i.first_seen_at) DESC
          LIMIT 1",
-    )
-    .bind(topics())
-    .bind(WINDOW_DAYS)
-    .bind(author)
-    .bind(REVISE_AFTER_DAYS)
-    .bind(FIRST_STORIES)
-    .bind(FRESH_STORIES)
-    .fetch_optional(&state.pool)
-    .await?)
+            &[
+                &topics(),
+                &WINDOW_DAYS,
+                &author,
+                &REVISE_AFTER_DAYS,
+                &FIRST_STORIES,
+                &FRESH_STORIES,
+            ],
+        )
+        .await
 }
 
 /// The reviews, owners' posts and news 数码 collected about the product in any of its topics,
@@ -232,10 +239,12 @@ async fn next(state: &AppState, author: i64) -> Result<Option<Next>> {
 async fn stories(
     state: &AppState,
     product: &Product,
-    after: Option<DateTime<Utc>>,
+    after: Option<SystemTime>,
 ) -> Result<(String, Vec<String>)> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT role, title, summary, url FROM (
+    let rows: Vec<(String, String, String, String)> = state
+        .pool
+        .all(
+            "SELECT role, title, summary, url FROM (
              SELECT DISTINCT ON (i.fingerprint) c.role, i.title, i.summary, i.url, i.first_seen_at
              FROM items i
              JOIN catalog_items c ON c.item_id = i.id
@@ -244,14 +253,9 @@ async fn stories(
                AND i.first_seen_at > COALESCE($3, now() - make_interval(days => $4))
              ORDER BY i.fingerprint, c.role = 'news', i.first_seen_at DESC) stories
          ORDER BY role = 'news', first_seen_at DESC LIMIT $5",
-    )
-    .bind(&product.key)
-    .bind(topics())
-    .bind(after)
-    .bind(WINDOW_DAYS)
-    .bind(STORIES)
-    .fetch_all(&state.pool)
-    .await?;
+            &[&product.key, &topics(), &after, &WINDOW_DAYS, &STORIES],
+        )
+        .await?;
     let mut listed = String::new();
     for (role, title, summary, url) in &rows {
         let role = match role.as_str() {
@@ -320,12 +324,9 @@ fn placed(article: &mut Finished, official: Vec<Picture>) {
 /// The review brought up to date with what 数码 gathered since and both searches found. Its
 /// figures stay where the writer keeps them; the cover follows the picture it opens with.
 async fn revised(state: &AppState, product: &Product, due: Due) -> Result<Uuid> {
-    let after = due.updated_at - chrono::Duration::hours(OVERLAP_HOURS.into());
+    let after = due.updated_at - clock::HOUR * OVERLAP_HOURS;
     let (stories, linked_stories) = stories(state, product, Some(after)).await?;
-    let last = due
-        .updated_at
-        .with_timezone(&state.config.timezone)
-        .format("%Y-%m-%d");
+    let last = clock::format_beijing(due.updated_at, "%Y-%m-%d");
     let input = format!(
         "{}\n这篇评测上次更新于 {last}，重点找那之后的新评测、长期使用体验、固件更新、价格变化和已知问题。",
         product.describe()

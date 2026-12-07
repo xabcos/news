@@ -1,7 +1,4 @@
 use crate::error::{AppError, Result};
-use chrono::NaiveTime;
-use chrono_tz::Tz;
-use sqlx::postgres::PgConnectOptions;
 use std::{collections::HashSet, env, net::SocketAddr, time::Duration};
 use url::{Host, Url};
 
@@ -39,8 +36,8 @@ pub struct Config {
     pub(crate) ai_image_model: String,
     /// The model asked when a grok request gets no completed answer; none asks no other.
     pub(crate) ai_fallback_model: Option<String>,
-    pub(crate) timezone: Tz,
-    pub(crate) briefing_time: NaiveTime,
+    /// When the morning briefing is due: minutes past midnight in Beijing.
+    pub(crate) briefing_minute: u32,
     pub(crate) fetch_timeout: Duration,
     pub(crate) max_concurrent_runs: usize,
     pub(crate) scheduler_enabled: bool,
@@ -63,9 +60,11 @@ impl Config {
             .parse()
             .map_err(|_| AppError::Config("BIND_ADDR 必须是有效的监听地址".into()))?;
         let database_url = required_env("DATABASE_URL")?;
-        database_url.parse::<PgConnectOptions>().map_err(|_| {
-            AppError::Config("DATABASE_URL 必须是有效的 PostgreSQL 连接地址".into())
-        })?;
+        database_url
+            .parse::<tokio_postgres::Config>()
+            .map_err(|_| {
+                AppError::Config("DATABASE_URL 必须是有效的 PostgreSQL 连接地址".into())
+            })?;
         let database_max_connections = parse_env("DATABASE_MAX_CONNECTIONS", 20_u32)?;
         if !(1..=200).contains(&database_max_connections) {
             return Err(AppError::Config(
@@ -156,12 +155,8 @@ impl Config {
         }
         let ai_base_url = Url::parse(&env_value("AI_BASE_URL", "https://api.xsirouter.com"))
             .map_err(|_| AppError::Config("AI_BASE_URL 必须是有效的 URL".into()))?;
-        let timezone = env_value("NEWS_TIMEZONE", "Asia/Shanghai")
-            .parse::<Tz>()
-            .map_err(|_| AppError::Config("NEWS_TIMEZONE 必须是有效的 IANA 时区".into()))?;
-        let briefing_time =
-            NaiveTime::parse_from_str(&env_value("NEWS_BRIEFING_TIME", "06:00"), "%H:%M")
-                .map_err(|_| AppError::Config("NEWS_BRIEFING_TIME 必须是 HH:MM 格式".into()))?;
+        let briefing_minute = parse_clock(&env_value("NEWS_BRIEFING_TIME", "06:00"))
+            .ok_or_else(|| AppError::Config("NEWS_BRIEFING_TIME 必须是 HH:MM 格式".into()))?;
         let fetch_timeout_secs = parse_env("NEWS_FETCH_TIMEOUT_SECS", 1800_u64)?;
         if !(30..=1800).contains(&fetch_timeout_secs) {
             return Err(AppError::Config(
@@ -225,8 +220,7 @@ impl Config {
             ai_writing_model: env_value("AI_WRITING_MODEL", "gpt-6.1-terra"),
             ai_image_model: env_value("AI_IMAGE_MODEL", "gpt-image-2.6-flare"),
             ai_fallback_model: optional_env("AI_FALLBACK_MODEL"),
-            timezone,
-            briefing_time,
+            briefing_minute,
             fetch_timeout: Duration::from_secs(fetch_timeout_secs),
             max_concurrent_runs,
             scheduler_enabled,
@@ -322,6 +316,18 @@ fn optional_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// `HH:MM` on a 24-hour clock (`6:00` too, as chrono read it), as minutes past midnight.
+fn parse_clock(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    let digits = |part: &str| {
+        ((1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let (hours, minutes) = (digits(hours)?, digits(minutes)?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
 fn env_value(name: &str, default: &str) -> String {
     optional_env(name).unwrap_or_else(|| default.to_string())
 }
@@ -353,7 +359,17 @@ fn bool_env(name: &str, default: bool) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_public_base_url, validate_cookie_name};
+    use super::{parse_clock, parse_public_base_url, validate_cookie_name};
+
+    #[test]
+    fn reads_the_briefing_time_as_minutes() {
+        assert_eq!(parse_clock("06:00"), Some(360));
+        assert_eq!(parse_clock("6:05"), Some(365));
+        assert_eq!(parse_clock("23:59"), Some(1_439));
+        for text in ["24:00", "6", "06:60", "06:0a", "006:00", ":30"] {
+            assert_eq!(parse_clock(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn accepts_only_root_http_urls() {

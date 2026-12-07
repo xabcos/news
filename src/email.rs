@@ -1,6 +1,6 @@
-use crate::{error::Result, site::escape, state::AppState};
-use chrono::Utc;
+use crate::{clock, error::Result, site::escape, state::AppState};
 use serde_json::json;
+use std::time::SystemTime;
 
 const STREAM_SCHEMA: &str = "v1";
 
@@ -27,7 +27,7 @@ async fn enqueue_email(state: &AppState, to: &str, subject: &str, html: String) 
         .arg("payload")
         .arg(serde_json::to_string(&payload)?)
         .arg("enqueued_at")
-        .arg(Utc::now().timestamp_millis().to_string())
+        .arg(clock::unix_millis(SystemTime::now()).to_string())
         .arg("schema")
         .arg(STREAM_SCHEMA)
         .query_async(&mut redis)

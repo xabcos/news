@@ -17,6 +17,8 @@ mod tests;
 pub(crate) use pages::{listed, router};
 
 use crate::{
+    clock::{self, Day},
+    db::Db,
     error::Result,
     fetch::{Fetched, NewItem, NewsImage, NewsWindow},
     media, reads,
@@ -24,10 +26,8 @@ use crate::{
     topics::Topic,
     x::{self, Post},
 };
-use chrono::NaiveDate;
 use place::{Destination, Named, Wikidata};
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::Semaphore,
@@ -84,7 +84,7 @@ pub(crate) fn is_travel(topic: &Topic) -> bool {
 }
 
 fn region(window: NewsWindow) -> &'static str {
-    let slot = window.end.timestamp().div_euclid(2 * 3600);
+    let slot = clock::unix_seconds(window.end).div_euclid(2 * 3600);
     REGIONS[slot.rem_euclid(REGIONS.len() as i64) as usize]
 }
 
@@ -92,8 +92,10 @@ fn region(window: NewsWindow) -> &'static str {
 /// deepen, one of those with the fewest moments and one of the 24 most visited others, so
 /// destination pages fill up over time.
 pub(crate) async fn focus(state: &AppState, window: NewsWindow) -> Result<String> {
-    let places = sqlx::query_as::<_, (String, String, String)>(
-        "WITH counted AS (
+    let places = state
+        .pool
+        .all::<(String, String, String)>(
+            "WITH counted AS (
              SELECT p.id, p.name, p.name_en, p.country,
                     (SELECT COUNT(*) FROM travel_moments m JOIN items i ON i.id = m.item_id
                      WHERE m.place_id = p.id AND NOT i.hidden) AS moments
@@ -107,9 +109,9 @@ pub(crate) async fn focus(state: &AppState, window: NewsWindow) -> Result<String
              UNION ALL
              SELECT 2, name, name_en, country FROM fewest) chosen
          ORDER BY turn",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+            &[],
+        )
+        .await?;
     let places = places
         .into_iter()
         .map(|(name, name_en, country)| {
@@ -185,7 +187,7 @@ pub(crate) async fn select(
     state: &AppState,
     items: Vec<NewItem>,
     window: NewsWindow,
-    day: NaiveDate,
+    day: Day,
     fetched: &mut Fetched,
     deadline: Instant,
 ) -> Result<(Vec<NewItem>, HashMap<Vec<u8>, Moment>)> {
@@ -224,17 +226,17 @@ pub(crate) async fn select(
     drop(checks);
     checked.sort_by_key(|(index, ..)| *index);
 
-    let mut per_destination = sqlx::query_as::<_, (String, i64)>(
-        "SELECT m.place_id, COUNT(*) FROM travel_moments m JOIN items i ON i.id = m.item_id
-         WHERE i.topic_id = $1 AND i.day = $2 GROUP BY m.place_id",
-    )
-    .bind(TOPIC_ID)
-    .bind(day)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|(place, count)| (place, count as usize))
-    .collect::<HashMap<_, _>>();
+    let mut per_destination = state
+        .pool
+        .all::<(String, i64)>(
+            "SELECT m.place_id, COUNT(*) FROM travel_moments m JOIN items i ON i.id = m.item_id
+             WHERE i.topic_id = $1 AND i.day = $2 GROUP BY m.place_id",
+            &[&TOPIC_ID, &day],
+        )
+        .await?
+        .into_iter()
+        .map(|(place, count)| (place, count as usize))
+        .collect::<HashMap<_, _>>();
     let mut per_country = HashMap::<String, usize>::new();
     let mut kept = Vec::new();
     for (_, item, checked) in checked {
@@ -449,25 +451,22 @@ fn confirm(
 
 /// Stores a moment beside its news item, in the item's transaction. The cover is the item's
 /// image; the moment keeps the photographs after it.
-pub(crate) async fn insert(
-    tx: &mut Transaction<'_, Postgres>,
-    item: Uuid,
-    moment: Moment,
-) -> Result<()> {
-    sqlx::query(
+pub(crate) async fn insert(tx: &impl Db, item: Uuid, moment: Moment) -> Result<()> {
+    tx.run(
         "INSERT INTO travel_moments (item_id, place_id, spot_id, spot, spot_en, extra_photos, text, lang, likes)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        &[
+            &item,
+            &moment.destination.id,
+            &moment.spot.id,
+            &moment.spot.name,
+            &moment.spot.name_en,
+            &serde_json::to_value(moment.photos.get(1..).unwrap_or_default())?,
+            &moment.text,
+            &moment.lang,
+            &moment.likes.map(|likes| i64::try_from(likes).unwrap_or(i64::MAX)),
+        ],
     )
-    .bind(item)
-    .bind(&moment.destination.id)
-    .bind(&moment.spot.id)
-    .bind(&moment.spot.name)
-    .bind(&moment.spot.name_en)
-    .bind(serde_json::to_value(moment.photos.get(1..).unwrap_or_default())?)
-    .bind(&moment.text)
-    .bind(&moment.lang)
-    .bind(moment.likes.map(|likes| i64::try_from(likes).unwrap_or(i64::MAX)))
-    .execute(&mut **tx)
     .await?;
     Ok(())
 }

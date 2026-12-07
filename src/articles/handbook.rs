@@ -10,6 +10,8 @@ use super::{
     pages::{Mode, render, twin},
 };
 use crate::{
+    clock,
+    db::{Db, row},
     digest::{Rendered, conditional},
     error::Result,
     reading::{self, Reader},
@@ -23,9 +25,8 @@ use axum::{
     response::Response,
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, time::SystemTime};
 use uuid::Uuid;
 
 /// The topic whose news the chapters are brought up to date from, and whose tab leads here.
@@ -653,20 +654,22 @@ struct Params {
 }
 
 /// The chapters readers can read, by key, with when each was last brought up to date.
-pub(super) async fn shown(state: &AppState) -> Result<HashMap<String, DateTime<Utc>>> {
-    Ok(sqlx::query_as::<_, (String, DateTime<Utc>)>(
-        "SELECT a.subject, a.updated_at FROM articles a JOIN users u ON u.id = a.author_id
-         WHERE a.kind = 'chapter' AND a.status = 'published' AND u.status",
-    )
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .collect())
+pub(super) async fn shown(state: &AppState) -> Result<HashMap<String, SystemTime>> {
+    Ok(state
+        .pool
+        .all::<(String, SystemTime)>(
+            "SELECT a.subject, a.updated_at FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE a.kind = 'chapter' AND a.status = 'published' AND u.status",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// The contents beside a chapter on a wide screen: every chapter readers can read, by group,
 /// `current` marked.
-pub(super) fn contents(shown: &HashMap<String, DateTime<Utc>>, current: &str, en: bool) -> String {
+pub(super) fn contents(shown: &HashMap<String, SystemTime>, current: &str, en: bool) -> String {
     let mut nav = format!(
         "<nav class=handbook-side aria-label=\"{}\"><a class=handbook-home href=\"{}\">{}</a>",
         choose(en, "手册目录", "Contents"),
@@ -702,7 +705,7 @@ pub(super) fn contents(shown: &HashMap<String, DateTime<Utc>>, current: &str, en
 }
 
 /// The links under a chapter: the chapters before and after it that readers can read.
-pub(super) fn steps(shown: &HashMap<String, DateTime<Utc>>, current: &str, en: bool) -> String {
+pub(super) fn steps(shown: &HashMap<String, SystemTime>, current: &str, en: bool) -> String {
     let readable: Vec<&Chapter> = CHAPTERS
         .iter()
         .filter(|chapter| shown.contains_key(chapter.key))
@@ -734,15 +737,16 @@ pub(super) fn steps(shown: &HashMap<String, DateTime<Utc>>, current: &str, en: b
     )
 }
 
-/// A piece of news on the handbook's page.
-#[derive(sqlx::FromRow)]
-struct News {
-    title: String,
-    title_en: String,
-    url: String,
-    tags: Vec<String>,
-    tags_en: Vec<String>,
-    at: DateTime<Utc>,
+row! {
+    /// A piece of news on the handbook's page.
+    struct News {
+        title: String,
+        title_en: String,
+        url: String,
+        tags: Vec<String>,
+        tags_en: Vec<String>,
+        at: SystemTime,
+    }
 }
 
 async fn hub(
@@ -754,16 +758,15 @@ async fn hub(
     reader.check(&state, TOPIC)?;
     let en = params.lang.as_deref() == Some("en");
     let shown = shown(&state).await?;
-    let news: Vec<News> = sqlx::query_as(
-        "SELECT title, title_en, url, tags, tags_en, COALESCE(published_at, first_seen_at) AS at
-         FROM items WHERE topic_id = $1 AND NOT hidden
-         ORDER BY at DESC, id DESC LIMIT $2",
-    )
-    .bind(TOPIC)
-    .bind(NEWS)
-    .fetch_all(&state.pool)
-    .await?;
-    let zone = state.config.timezone;
+    let news: Vec<News> = state
+        .pool
+        .all(
+            "SELECT title, title_en, url, tags, tags_en, COALESCE(published_at, first_seen_at) AS at
+             FROM items WHERE topic_id = $1 AND NOT hidden
+             ORDER BY at DESC, id DESC LIMIT $2",
+            &[&TOPIC, &NEWS],
+        )
+        .await?;
     let mut html = format!(
         "<header class=reads-heading><h1>{}</h1><p>{}</p></header>",
         escape(label(en)),
@@ -796,8 +799,8 @@ async fn hub(
                 "<li><a href=\"{}\">{}</a><time datetime=\"{}\">{}</time><p>{}</p></li>",
                 localized(&chapter.path(), en),
                 escape(chapter.title),
-                updated.to_rfc3339(),
-                updated.with_timezone(&zone).format("%m-%d"),
+                clock::format_rfc3339(*updated),
+                clock::format_beijing(*updated, "%m-%d"),
                 escape(chapter.about)
             );
         }
@@ -827,8 +830,8 @@ async fn hub(
             let _ = write!(
                 html,
                 "<li><time datetime=\"{}\">{}</time><a href=\"{}\" target=_blank rel=\"noopener noreferrer\">{}</a>{}</li>",
-                item.at.to_rfc3339(),
-                item.at.with_timezone(&zone).format("%m-%d"),
+                clock::format_rfc3339(item.at),
+                clock::format_beijing(item.at, "%m-%d"),
                 escape(&item.url),
                 escape(title),
                 tags.first()
@@ -908,12 +911,14 @@ async fn read(
         }
         return markdown(&state, chapter, reader.is_admin(), &headers).await;
     }
-    let id: Uuid =
-        sqlx::query_scalar("SELECT id FROM articles WHERE kind = 'chapter' AND subject = $1")
-            .bind(chapter.key)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(missing)?;
+    let id: Uuid = state
+        .pool
+        .optional_value(
+            "SELECT id FROM articles WHERE kind = 'chapter' AND subject = $1",
+            &[&chapter.key],
+        )
+        .await?
+        .ok_or_else(missing)?;
     let mode = if reader.is_admin() {
         Mode::Review
     } else {
@@ -936,31 +941,30 @@ async fn markdown(
     admin: bool,
     headers: &HeaderMap,
 ) -> Result<Response> {
-    let (id, body, updated_at): (Uuid, String, DateTime<Utc>) = sqlx::query_as(
-        "SELECT a.id, a.body, a.updated_at FROM articles a JOIN users u ON u.id = a.author_id
-         WHERE a.kind = 'chapter' AND a.subject = $1 AND u.status
-           AND (a.status = 'published' OR ($2 AND a.status = 'pending'))",
-    )
-    .bind(chapter.key)
-    .bind(admin)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(missing)?;
-    let images: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, url FROM article_images WHERE article_id = $1 AND expires_at > now()",
-    )
-    .bind(id)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .collect();
+    let (id, body, updated_at): (Uuid, String, SystemTime) = state
+        .pool
+        .optional(
+            "SELECT a.id, a.body, a.updated_at FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE a.kind = 'chapter' AND a.subject = $1 AND u.status
+               AND (a.status = 'published' OR ($2 AND a.status = 'pending'))",
+            &[&chapter.key, &admin],
+        )
+        .await?
+        .ok_or_else(missing)?;
+    let images: HashMap<Uuid, String> = state
+        .pool
+        .all::<(Uuid, String)>(
+            "SELECT id, url FROM article_images WHERE article_id = $1 AND expires_at > now()",
+            &[&id],
+        )
+        .await?
+        .into_iter()
+        .collect();
     let text = format!(
         "# {}\n\n> 来源：{} · 更新于 {}\n\n{}\n",
         chapter.title,
         absolute(state, &chapter.path()),
-        updated_at
-            .with_timezone(&state.config.timezone)
-            .format("%Y-%m-%d"),
+        clock::format_beijing(updated_at, "%Y-%m-%d"),
         with_pictures(&body, &images).trim()
     );
     Ok(twin(headers, text))
@@ -987,7 +991,7 @@ fn with_pictures(body: &str, images: &HashMap<Uuid, String>) -> String {
 
 /// The handbook's addresses for the sitemap while readers can see it, with when each chapter
 /// was last brought up to date.
-pub(super) async fn listed(state: &AppState) -> Result<Vec<(String, Option<DateTime<Utc>>)>> {
+pub(super) async fn listed(state: &AppState) -> Result<Vec<(String, Option<SystemTime>)>> {
     if Reader::Public.check(state, TOPIC).is_err() {
         return Ok(Vec::new());
     }

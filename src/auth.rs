@@ -1,4 +1,6 @@
 use crate::{
+    clock::{self, Day},
+    db::{Db, row},
     email::send_login_email,
     error::{ApiJson, AppError, Result},
     runner::{CLEANUP_BATCH_SIZE, delete_in_batches},
@@ -11,9 +13,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration as ChronoDuration, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 const RESEND_COOLDOWN_SECONDS: i64 = 60;
@@ -26,13 +28,15 @@ const LOGIN_GLOBAL_LOCK_ID: i64 = 0x584e_4557_534c_4f43; // "XNEWSLOC"
 /// which feed the page asks for first; that request is authorized by the session as usual.
 const ROLE_COOKIE_NAME: &str = "news_role";
 
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct User {
-    pub(crate) id: i64,
-    pub(crate) email: String,
-    pub(crate) status: bool,
-    pub(crate) role: String,
-    pub(crate) pro_until: Option<DateTime<Utc>>,
+row! {
+    #[derive(Debug)]
+    pub(crate) struct User {
+        pub(crate) id: i64,
+        pub(crate) email: String,
+        pub(crate) status: bool,
+        pub(crate) role: String,
+        pub(crate) pro_until: Option<SystemTime>,
+    }
 }
 
 /// The deliberately small plan surface used by both the API and scheduler.
@@ -62,7 +66,8 @@ impl User {
     }
 
     pub(crate) fn is_pro(&self) -> bool {
-        self.pro_until.is_some_and(|until| until > Utc::now())
+        self.pro_until
+            .is_some_and(|until| until > SystemTime::now())
     }
 
     /// Creating personal fetch tasks requires Pro; execution follows plan limits.
@@ -112,8 +117,11 @@ struct PublicUser<'a> {
     email: &'a str,
     role: &'a str,
     plan: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pro_until: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::clock::rfc3339::option"
+    )]
+    pro_until: Option<SystemTime>,
     limits: PlanLimits,
 }
 
@@ -154,10 +162,12 @@ pub(crate) async fn key(
     user: User,
 ) -> Result<Json<serde_json::Value>> {
     let key = format!("xabc_{}", new_token());
-    sqlx::query("UPDATE users SET key_hash = $2 WHERE id = $1")
-        .bind(user.id)
-        .bind(hash_token(&key))
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE users SET key_hash = $2 WHERE id = $1",
+            &[&user.id, &hash_token(&key)],
+        )
         .await?;
     Ok(Json(serde_json::json!({ "key": key })))
 }
@@ -186,46 +196,45 @@ pub(crate) async fn consume_email_login(
     }
 
     let session_token = new_token();
-    let session_expires_at = Utc::now()
-        + ChronoDuration::from_std(state.config.session_ttl)
-            .map_err(|_| AppError::Internal("会话有效期无效".into()))?;
-    let mut transaction = state.pool.begin().await?;
+    let session_expires_at = SystemTime::now() + state.config.session_ttl;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
 
-    let email = sqlx::query_scalar::<_, String>(
-        r#"
-        UPDATE email_login_tokens
-        SET used_at = NOW()
-        WHERE token_hash = $1
-          AND used_at IS NULL
-          AND expires_at > NOW()
-        RETURNING email
-        "#,
-    )
-    .bind(hash_token(token))
-    .fetch_optional(&mut *transaction)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("登录链接无效或已失效".into()))?;
+    let email = transaction
+        .optional_value::<String>(
+            r#"
+            UPDATE email_login_tokens
+            SET used_at = NOW()
+            WHERE token_hash = $1
+              AND used_at IS NULL
+              AND expires_at > NOW()
+            RETURNING email
+            "#,
+            &[&hash_token(token)],
+        )
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("登录链接无效或已失效".into()))?;
 
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        INSERT INTO users (email, role, last_login_at)
-        VALUES ($1, $2, NOW())
-        ON CONFLICT (email) DO UPDATE SET
-            role = CASE
-                WHEN users.role = 'admin' OR EXCLUDED.role = 'admin' THEN 'admin'
-                ELSE users.role
-            END
-        RETURNING id, email, status, role, pro_until
-        "#,
-    )
-    .bind(&email)
-    .bind(if state.config.admin_emails.contains(&email) {
+    let role = if state.config.admin_emails.contains(&email) {
         "admin"
     } else {
         "user"
-    })
-    .fetch_one(&mut *transaction)
-    .await?;
+    };
+    let user = transaction
+        .one::<User>(
+            r#"
+            INSERT INTO users (email, role, last_login_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (email) DO UPDATE SET
+                role = CASE
+                    WHEN users.role = 'admin' OR EXCLUDED.role = 'admin' THEN 'admin'
+                    ELSE users.role
+                END
+            RETURNING id, email, status, role, pro_until
+            "#,
+            &[&email, &role],
+        )
+        .await?;
     if !user.status {
         // Commit first: the link was single-use and has now been spent. Returning early
         // without committing would roll the `used_at` write back and leave it replayable.
@@ -235,16 +244,18 @@ pub(crate) async fn consume_email_login(
 
     // Only a login that is allowed to create a session counts as activity.  Keep this
     // separate from the upsert so a disabled account's spent link does not refresh it.
-    sqlx::query("UPDATE users SET last_login_at = NOW() WHERE id = $1")
-        .bind(user.id)
-        .execute(&mut *transaction)
+    transaction
+        .run(
+            "UPDATE users SET last_login_at = NOW() WHERE id = $1",
+            &[&user.id],
+        )
         .await?;
 
-    sqlx::query("INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)")
-        .bind(user.id)
-        .bind(hash_token(&session_token))
-        .bind(session_expires_at)
-        .execute(&mut *transaction)
+    transaction
+        .run(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
+            &[&user.id, &hash_token(&session_token), &session_expires_at],
+        )
         .await?;
     transaction.commit().await?;
 
@@ -263,35 +274,27 @@ pub(crate) async fn consume_email_login(
 }
 
 pub(crate) async fn me(State(state): State<AppState>, user: User) -> Result<Response> {
-    let topic_count =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM topics WHERE owner_user_id = $1")
-            .bind(user.id)
-            .fetch_one(&state.pool)
-            .await?;
-    let since = crate::topics::day_start(&state);
-    let reset_at = crate::topics::to_utc(
-        state.config.timezone,
-        state
-            .digest
-            .today()
-            .succ_opt()
-            .expect("date in range")
-            .and_time(NaiveTime::MIN),
-    );
-    let runs_today = sqlx::query_scalar::<_, i64>(
+    let topic_count = state
+        .pool
+        .value::<i64>(
+            "SELECT COUNT(*) FROM topics WHERE owner_user_id = $1",
+            &[&user.id],
+        )
+        .await?;
+    let since = Day::today().start();
+    let reset_at = Day::today().succ().start();
+    let runs_today = state.pool.value::<i64>(
         "SELECT COUNT(*) FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
+        &[&user.id, &since],
     )
-    .bind(user.id)
-    .bind(since)
-    .fetch_one(&state.pool)
     .await?;
     let mut response = Json(serde_json::json!({
         "user": public_user(&user),
         "usage": {
             "topic_count": topic_count,
             "runs_today": runs_today,
-            "reset_at": reset_at,
-            "timezone": state.config.timezone.name(),
+            "reset_at": clock::format_rfc3339(reset_at),
+            "timezone": clock::ZONE,
         },
     }))
     .into_response();
@@ -339,9 +342,12 @@ pub(crate) fn require_personal(user: &User) -> Result<()> {
 
 pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     if let Some(token) = read_session_token(&headers, &state.config.session_cookie_name) {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-            .bind(hash_token(&token))
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "DELETE FROM sessions WHERE token_hash = $1",
+                &[&hash_token(&token)],
+            )
             .await?;
     }
     let mut response = axum::http::StatusCode::NO_CONTENT.into_response();
@@ -375,9 +381,9 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User> {
             "登录状态已失效",
         ),
     };
-    let user = sqlx::query_as::<_, User>(found)
-        .bind(hash_token(&token))
-        .fetch_optional(&state.pool)
+    let user = state
+        .pool
+        .optional::<User>(found, &[&hash_token(&token)])
         .await?
         .ok_or_else(|| AppError::Unauthorized(lost.into()))?;
     if !user.status {
@@ -406,7 +412,7 @@ pub async fn cleanup(state: &AppState) -> Result<()> {
 /// it back in.
 async fn forget_idle_accounts(state: &AppState) -> Result<()> {
     delete_in_batches("users", || {
-        sqlx::query(
+        state.pool.run(
             r#"
             WITH idle AS (
                 SELECT id
@@ -430,9 +436,8 @@ async fn forget_idle_accounts(state: &AppState) -> Result<()> {
             USING idle
             WHERE users.id = idle.id
             "#,
+            &[&CLEANUP_BATCH_SIZE],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .execute(&state.pool)
     })
     .await?;
     Ok(())
@@ -440,7 +445,7 @@ async fn forget_idle_accounts(state: &AppState) -> Result<()> {
 
 async fn cleanup_expired_sessions(state: &AppState) -> Result<()> {
     delete_in_batches("sessions", || {
-        sqlx::query(
+        state.pool.run(
             r#"
             WITH expired AS (
                 SELECT token_hash
@@ -454,9 +459,8 @@ async fn cleanup_expired_sessions(state: &AppState) -> Result<()> {
             USING expired
             WHERE sessions.token_hash = expired.token_hash
             "#,
+            &[&CLEANUP_BATCH_SIZE],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .execute(&state.pool)
     })
     .await?;
     Ok(())
@@ -465,7 +469,7 @@ async fn cleanup_expired_sessions(state: &AppState) -> Result<()> {
 async fn cleanup_login_tokens(state: &AppState) -> Result<()> {
     // Spent tokens are retained briefly so they still count toward the send-rate windows.
     delete_in_batches("email_login_tokens", || {
-        sqlx::query(
+        state.pool.run(
             r#"
             WITH expired AS (
                 SELECT token_hash
@@ -480,9 +484,8 @@ async fn cleanup_login_tokens(state: &AppState) -> Result<()> {
             USING expired
             WHERE email_login_tokens.token_hash = expired.token_hash
             "#,
+            &[&CLEANUP_BATCH_SIZE],
         )
-        .bind(CLEANUP_BATCH_SIZE)
-        .execute(&state.pool)
     })
     .await?;
     Ok(())
@@ -491,9 +494,7 @@ async fn cleanup_login_tokens(state: &AppState) -> Result<()> {
 async fn create_login_link(state: &AppState, email: &str) -> Result<Option<String>> {
     let token = new_token();
     let token_hash = hash_token(&token);
-    let expires_at = Utc::now()
-        + ChronoDuration::from_std(state.config.email_login_ttl)
-            .map_err(|_| AppError::Internal("登录链接有效期无效".into()))?;
+    let expires_at = SystemTime::now() + state.config.email_login_ttl;
     insert_rate_limited_login_token(state, email, &token_hash, expires_at).await?;
 
     let url = build_login_url(&state.config.public_base_url, &token);
@@ -521,51 +522,52 @@ async fn insert_rate_limited_login_token(
     state: &AppState,
     email: &str,
     token_hash: &[u8],
-    expires_at: DateTime<Utc>,
+    expires_at: SystemTime,
 ) -> Result<()> {
-    let mut transaction = state.pool.begin().await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
     // One short global critical section makes both global and per-address limits atomic.
     // Do not wait while holding a pool connection: callers can safely retry a busy lock.
-    let lock_acquired = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(LOGIN_GLOBAL_LOCK_ID)
-        .fetch_one(&mut *transaction)
+    let lock_acquired = transaction
+        .value::<bool>(
+            "SELECT pg_try_advisory_xact_lock($1)",
+            &[&LOGIN_GLOBAL_LOCK_ID],
+        )
         .await?;
     if !lock_acquired {
         return Err(AppError::TooManyRequests("登录请求较多，请稍后再试".into()));
     }
 
-    let (cooldown_count, window_count) = sqlx::query_as::<_, (i64, i64)>(
-        r#"
-        SELECT
-            COUNT(*) FILTER (
-                WHERE expires_at > NOW()
-                  AND created_at > NOW() - ($2::bigint * INTERVAL '1 second')
-            ),
-            COUNT(*)
-        FROM email_login_tokens
-        WHERE email = $1
-          AND created_at > NOW() - ($3::bigint * INTERVAL '1 second')
-        "#,
-    )
-    .bind(email)
-    .bind(RESEND_COOLDOWN_SECONDS)
-    .bind(RATE_WINDOW_SECONDS)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let (cooldown_count, window_count) = transaction
+        .one::<(i64, i64)>(
+            r#"
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE expires_at > NOW()
+                      AND created_at > NOW() - ($2::bigint * INTERVAL '1 second')
+                ),
+                COUNT(*)
+            FROM email_login_tokens
+            WHERE email = $1
+              AND created_at > NOW() - ($3::bigint * INTERVAL '1 second')
+            "#,
+            &[&email, &RESEND_COOLDOWN_SECONDS, &RATE_WINDOW_SECONDS],
+        )
+        .await?;
 
     // An immediately expired failed attempt does not trigger the short resend
     // cooldown, but still counts in the per-address window and global limit. An
     // unavailable or ambiguously timed-out queue must not enable unbounded retries.
-    let global_count = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT COUNT(*)
-        FROM email_login_tokens
-        WHERE created_at > NOW() - ($1::bigint * INTERVAL '1 second')
-        "#,
-    )
-    .bind(GLOBAL_RATE_WINDOW_SECONDS)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let global_count = transaction
+        .value::<i64>(
+            r#"
+            SELECT COUNT(*)
+            FROM email_login_tokens
+            WHERE created_at > NOW() - ($1::bigint * INTERVAL '1 second')
+            "#,
+            &[&GLOBAL_RATE_WINDOW_SECONDS],
+        )
+        .await?;
 
     if cooldown_count > 0 {
         return Err(AppError::TooManyRequests("请稍候再发送登录邮件".into()));
@@ -580,32 +582,31 @@ async fn insert_rate_limited_login_token(
     }
 
     // Supersede any link still outstanding for this address, so only the newest works.
-    sqlx::query(
-        "UPDATE email_login_tokens SET used_at = NOW(), expires_at = NOW() WHERE email = $1 AND used_at IS NULL",
-    )
-    .bind(email)
-    .execute(&mut *transaction)
-    .await?;
+    transaction
+        .run(
+            "UPDATE email_login_tokens SET used_at = NOW(), expires_at = NOW() WHERE email = $1 AND used_at IS NULL",
+            &[&email],
+        )
+        .await?;
 
-    sqlx::query(
-        "INSERT INTO email_login_tokens (email, token_hash, expires_at) VALUES ($1, $2, $3)",
-    )
-    .bind(email)
-    .bind(token_hash)
-    .bind(expires_at)
-    .execute(&mut *transaction)
-    .await?;
+    transaction
+        .run(
+            "INSERT INTO email_login_tokens (email, token_hash, expires_at) VALUES ($1, $2, $3)",
+            &[&email, &token_hash, &expires_at],
+        )
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
 
 async fn expire_undelivered_login_token(state: &AppState, token_hash: &[u8]) {
-    if let Err(error) = sqlx::query(
-        "UPDATE email_login_tokens SET used_at = NOW(), expires_at = NOW() WHERE token_hash = $1 AND used_at IS NULL",
-    )
-    .bind(token_hash)
-    .execute(&state.pool)
-    .await
+    if let Err(error) = state
+        .pool
+        .run(
+            "UPDATE email_login_tokens SET used_at = NOW(), expires_at = NOW() WHERE token_hash = $1 AND used_at IS NULL",
+            &[&token_hash],
+        )
+        .await
     {
         tracing::warn!(%error, "failed to expire an undelivered login token");
     }

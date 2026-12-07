@@ -4,6 +4,7 @@
 //! agent pages it the same way.
 use crate::{
     auth::User,
+    db::Db,
     error::{ApiQuery, AppError, Result},
     site::{containing, next_page, parse_after, search_words},
     state::AppState,
@@ -14,9 +15,9 @@ use axum::{
     http::StatusCode,
     routing::{get, put},
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 /// The id the list takes among the news page's topics, which no topic may have.
@@ -65,14 +66,10 @@ async fn save(
     user: User,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    let kept = sqlx::query(KEEP)
-        .bind(user.id)
-        .bind(id)
-        .bind(user.is_admin())
-        .bind(LIMIT)
-        .execute(&state.pool)
-        .await?
-        .rows_affected();
+    let kept = state
+        .pool
+        .run(KEEP, &[&user.id, &id, &user.is_admin(), &LIMIT])
+        .await?;
     if kept == 0 {
         // Nothing there to keep, or no room for it.
         return Err(if held(&state, &user).await? < LIMIT {
@@ -89,29 +86,35 @@ async fn remove(
     user: User,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    sqlx::query("DELETE FROM bookmarks WHERE target = $1 AND user_id = $2")
-        .bind(id)
-        .bind(user.id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "DELETE FROM bookmarks WHERE target = $1 AND user_id = $2",
+            &[&id, &user.id],
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// How many the reader keeps.
 async fn held(state: &AppState, user: &User) -> Result<i64> {
-    Ok(
-        sqlx::query_scalar("SELECT count(*) FROM bookmarks WHERE user_id = $1")
-            .bind(user.id)
-            .fetch_one(&state.pool)
-            .await?,
-    )
+    state
+        .pool
+        .value(
+            "SELECT count(*) FROM bookmarks WHERE user_id = $1",
+            &[&user.id],
+        )
+        .await
 }
 
 /// Every story the reader keeps, by id, for a page to mark its cards.
 async fn ids(State(state): State<AppState>, user: User) -> Result<Json<Value>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT target FROM bookmarks WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_all(&state.pool)
+    let ids: Vec<Uuid> = state
+        .pool
+        .values(
+            "SELECT target FROM bookmarks WHERE user_id = $1",
+            &[&user.id],
+        )
         .await?;
     Ok(Json(json!({ "ids": ids })))
 }
@@ -134,27 +137,30 @@ async fn list(
     let after = page.after.as_deref().map(parse_after).transpose()?;
     let words = search_words(page.q.as_deref());
     let patterns: Vec<String> = words.split_whitespace().map(containing).collect();
-    let mut rows: Vec<(Value, DateTime<Utc>, Uuid)> = sqlx::query_as(
-        "SELECT b.card || jsonb_build_object('saved_at', b.saved_at), b.saved_at, b.target
-         FROM bookmarks b
-         LEFT JOIN items i ON i.id = b.target
-         LEFT JOIN articles a ON a.id = b.target
-         LEFT JOIN users u ON u.id = a.author_id
-         WHERE b.user_id = $1
-           AND COALESCE(a.status = 'published' AND u.status, NOT i.hidden, NOT b.card ? 'path')
-           AND ($2::timestamptz IS NULL OR (b.saved_at, b.target) < ($2, $3::uuid))
-           AND concat_ws(' ', b.card->>'title', b.card->>'title_en', b.card->>'summary',
-                   b.card->>'summary_en', b.card->>'source') ILIKE ALL($5)
-         ORDER BY b.saved_at DESC, b.target DESC
-         LIMIT $4",
-    )
-    .bind(user.id)
-    .bind(after.map(|(time, _)| time))
-    .bind(after.map(|(_, id)| id))
-    .bind(PAGE as i64 + 1)
-    .bind(patterns)
-    .fetch_all(&state.pool)
-    .await?;
+    let mut rows: Vec<(Value, SystemTime, Uuid)> = state
+        .pool
+        .all(
+            "SELECT b.card || jsonb_build_object('saved_at', b.saved_at), b.saved_at, b.target
+             FROM bookmarks b
+             LEFT JOIN items i ON i.id = b.target
+             LEFT JOIN articles a ON a.id = b.target
+             LEFT JOIN users u ON u.id = a.author_id
+             WHERE b.user_id = $1
+               AND COALESCE(a.status = 'published' AND u.status, NOT i.hidden, NOT b.card ? 'path')
+               AND ($2::timestamptz IS NULL OR (b.saved_at, b.target) < ($2, $3::uuid))
+               AND concat_ws(' ', b.card->>'title', b.card->>'title_en', b.card->>'summary',
+                       b.card->>'summary_en', b.card->>'source') ILIKE ALL($5)
+             ORDER BY b.saved_at DESC, b.target DESC
+             LIMIT $4",
+            &[
+                &user.id,
+                &after.map(|(time, _)| time),
+                &after.map(|(_, id)| id),
+                &(PAGE as i64 + 1),
+                &patterns,
+            ],
+        )
+        .await?;
     let next = next_page(&mut rows, PAGE, |&(_, saved_at, target)| (saved_at, target));
     let items: Vec<Value> = rows.into_iter().map(|(card, ..)| card).collect();
     Ok(Json(json!({ "topics": [{
@@ -166,7 +172,7 @@ async fn list(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{LIMIT, PAGE, TOPIC};
-    use crate::{reading::tests::session, state::AppState};
+    use crate::{db::Db, reading::tests::session, state::AppState};
     use reqwest::{Client, Method};
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -176,8 +182,9 @@ pub(crate) mod tests {
     /// A signed-in account: its cookie and its id.
     async fn account(state: &AppState, role: &str) -> (String, i64) {
         let cookie = session(state, role).await;
-        let id = sqlx::query_scalar("SELECT max(id) FROM users")
-            .fetch_one(&state.pool)
+        let id = state
+            .pool
+            .value("SELECT max(id) FROM users", &[])
             .await
             .unwrap();
         (cookie, id)
@@ -185,10 +192,10 @@ pub(crate) mod tests {
 
     async fn item(state: &AppState, topic: &str, title: &str, hidden: bool) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden) VALUES($1,$2,CURRENT_DATE,$3,$4,'Test',$5,$6)")
-            .bind(id).bind(topic).bind(Sha256::digest(id.as_bytes()).to_vec())
-            .bind(title).bind(format!("https://example.test/kept/{id}")).bind(hidden)
-            .execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden) VALUES($1,$2,CURRENT_DATE,$3,$4,'Test',$5,$6)",
+            &[&id, &topic, &Sha256::digest(id.as_bytes()).to_vec(),
+              &title, &format!("https://example.test/kept/{id}"), &hidden])
+            .await.unwrap();
         id
     }
 
@@ -202,12 +209,16 @@ pub(crate) mod tests {
             ("kept-mine", true, Some(reader_id)),
             ("kept-theirs", true, Some(other_id)),
         ] {
-            sqlx::query("INSERT INTO topics(id,name,brief,visible,owner_user_id) VALUES($1,$1,'Test',$2,$3)")
-                .bind(id).bind(visible).bind(owner)
-                .execute(&state.pool).await.unwrap();
+            state.pool.run("INSERT INTO topics(id,name,brief,visible,owner_user_id) VALUES($1,$1,'Test',$2,$3)",
+                &[&id, &visible, &owner])
+                .await.unwrap();
         }
-        sqlx::query("UPDATE topics SET enabled=true,visible=true WHERE id='reads'")
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE topics SET enabled=true,visible=true WHERE id='reads'",
+                &[],
+            )
             .await
             .unwrap();
         let shown = item(state, "kept-shown", "Shown", false).await;
@@ -217,12 +228,11 @@ pub(crate) mod tests {
         let theirs = item(state, "kept-theirs", "Theirs", false).await;
         let read = item(state, "reads", "Read", false).await;
         let article = Uuid::new_v4();
-        sqlx::query(
+        state.pool.run(
             "INSERT INTO articles (id, author_id, title, body, excerpt, status, published_at)
              SELECT $1, user_id, 'Article', '', 'Opening', 'published', now() FROM authors WHERE name = 'XABC'",
+            &[&article],
         )
-        .bind(article)
-        .execute(&state.pool)
         .await
         .unwrap();
 
@@ -313,24 +323,30 @@ pub(crate) mod tests {
                 .send()
         };
         assert_eq!(hide(true).await.unwrap().status(), 200);
-        sqlx::query("UPDATE articles SET status='pending' WHERE id=$1")
-            .bind(article)
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE articles SET status='pending' WHERE id=$1",
+                &[&article],
+            )
             .await
             .unwrap();
         assert_eq!(titles(&reader).await, ["Read", "Mine"]);
         assert_eq!(hide(false).await.unwrap().status(), 200);
-        sqlx::query("UPDATE articles SET status='published' WHERE id=$1")
-            .bind(article)
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE articles SET status='published' WHERE id=$1",
+                &[&article],
+            )
             .await
             .unwrap();
         assert_eq!(titles(&reader).await, ["Article", "Read", "Mine", "Shown"]);
         // Pruned news lives on as its card; a page of ours that is gone does not, and an item an
         // administrator deletes takes its bookmarks along.
-        sqlx::query("DELETE FROM items WHERE id = ANY($1)")
-            .bind(vec![mine, read])
-            .execute(&state.pool)
+        state
+            .pool
+            .run("DELETE FROM items WHERE id = ANY($1)", &[&vec![mine, read]])
             .await
             .unwrap();
         let deleted = http
@@ -392,10 +408,12 @@ pub(crate) mod tests {
         let found = found["topics"][0]["items"].as_array().unwrap();
         assert_eq!((found.len(), &found[0]["title"]), (1, &"Story 31".into()));
         let key = format!("xabc_{}", Uuid::new_v4().simple());
-        sqlx::query("UPDATE users SET key_hash=$2 WHERE id=$1")
-            .bind(collector_id)
-            .bind(Sha256::digest(key.as_bytes()).to_vec())
-            .execute(&state.pool)
+        state
+            .pool
+            .run(
+                "UPDATE users SET key_hash=$2 WHERE id=$1",
+                &[&collector_id, &Sha256::digest(key.as_bytes()).to_vec()],
+            )
             .await
             .unwrap();
         let keyed = |method: Method, path: &str| {
@@ -416,9 +434,9 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), 403);
 
         // An account holds so many and no more.
-        sqlx::query("INSERT INTO bookmarks(target,user_id,card) SELECT gen_random_uuid(),$1,'{}' FROM generate_series(1,$2)")
-            .bind(collector_id).bind(LIMIT - PAGE as i64 - 3)
-            .execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO bookmarks(target,user_id,card) SELECT gen_random_uuid(),$1,'{}' FROM generate_series(1,$2::bigint)",
+            &[&collector_id, &(LIMIT - PAGE as i64 - 3)])
+            .await.unwrap();
         let last = item(state, "kept-shown", "Last", false).await;
         let over = item(state, "kept-shown", "Over", false).await;
         assert_eq!(
@@ -467,14 +485,17 @@ pub(crate) mod tests {
                 .contains(&format!("data-bookmark=\"{article}\""))
         );
         // Bookmarks go with their account.
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(collector_id)
-            .execute(&state.pool)
+        state
+            .pool
+            .run("DELETE FROM users WHERE id=$1", &[&collector_id])
             .await
             .unwrap();
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM bookmarks WHERE user_id=$1")
-            .bind(collector_id)
-            .fetch_one(&state.pool)
+        let left: i64 = state
+            .pool
+            .value(
+                "SELECT count(*) FROM bookmarks WHERE user_id=$1",
+                &[&collector_id],
+            )
             .await
             .unwrap();
         assert_eq!(left, 0);

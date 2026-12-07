@@ -1,7 +1,6 @@
 use super::*;
 use axum::{Json, http::StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::TimeZone;
 use std::time::Duration;
 use stories::StoryStatus;
 
@@ -15,11 +14,12 @@ fn analysis() -> InsightAnalysis {
 }
 
 fn source(index: usize, topic: &str, current: bool) -> InsightSource {
+    let now = clock::format_rfc3339(SystemTime::now());
     serde_json::from_value(json!({
         "index": index, "current": current, "topic_id": topic, "topic": topic, "topic_en": topic,
         "title": format!("新闻{index}"), "title_en": "News", "summary": "内容", "summary_en": "Summary",
         "url": format!("https://example.com/{index}"), "source": "来源", "tags": [],
-        "importance": 3, "first_seen_at": Utc::now(), "published_at": Utc::now(),
+        "importance": 3, "first_seen_at": now, "published_at": now,
     })).unwrap()
 }
 
@@ -52,8 +52,8 @@ fn analysis_input_keeps_facts_and_dates_without_storage_metadata() {
         "https://origin.example.com/image.jpg",
     ));
     let window = NewsWindow {
-        start: Utc::now() - ChronoDuration::days(1),
-        end: Utc::now(),
+        start: SystemTime::now() - clock::DAY,
+        end: SystemTime::now(),
     };
     let task = insight_task(window, &[source.clone()], &json!({"current_items":0})).unwrap();
     let line = task
@@ -67,7 +67,10 @@ fn analysis_input_keeps_facts_and_dates_without_storage_metadata() {
     assert_eq!(input[0]["summary"], source.summary);
     assert_eq!(input[0]["url"], source.url);
     assert_eq!(input[0]["published_at"], Value::Null);
-    assert_eq!(input[0]["first_seen_at"], json!(source.first_seen_at));
+    assert_eq!(
+        input[0]["first_seen_at"],
+        clock::format_rfc3339(source.first_seen_at)
+    );
     for key in ["title_en", "summary_en", "topic_en", "image"] {
         assert!(
             input[0].get(key).is_none(),
@@ -79,36 +82,23 @@ fn analysis_input_keeps_facts_and_dates_without_storage_metadata() {
 
 #[test]
 fn closes_editions_at_0600_and_keeps_half_open_windows() {
-    let cutoff = NaiveTime::from_hms_opt(6, 0, 0).unwrap();
-    let end = Utc.with_ymd_and_hms(2026, 9, 20, 22, 0, 0).unwrap();
+    let cutoff = 6 * 60;
+    let end = Day::from_ymd(2026, 9, 21).unwrap().at(cutoff);
     assert_eq!(
-        due_day(
-            end - ChronoDuration::seconds(1),
-            chrono_tz::Asia::Shanghai,
-            cutoff
-        )
-        .to_string(),
+        due_day(end - Duration::from_secs(1), cutoff).to_string(),
         "2026-09-20"
     );
+    assert_eq!(due_day(end, cutoff).to_string(), "2026-09-21");
     assert_eq!(
-        due_day(end, chrono_tz::Asia::Shanghai, cutoff).to_string(),
-        "2026-09-21"
-    );
-    assert_eq!(
-        due_day(
-            end + ChronoDuration::hours(18),
-            chrono_tz::Asia::Shanghai,
-            cutoff
-        )
-        .to_string(),
+        due_day(end + clock::HOUR * 18, cutoff).to_string(),
         "2026-09-21"
     );
     let window = NewsWindow {
-        start: end - ChronoDuration::hours(24),
+        start: end - clock::HOUR * 24,
         end,
     };
     assert!(window.contains(window.start));
-    assert!(!window.contains(window.start - ChronoDuration::seconds(1)));
+    assert!(!window.contains(window.start - Duration::from_secs(1)));
     assert!(!window.contains(end));
 }
 
@@ -412,19 +402,19 @@ fn cache_refuses_renderings_from_before_an_invalidation() {
 }
 
 async fn insert_story(
-    pool: &sqlx::PgPool,
+    pool: &impl Db,
     topic: &str,
     slug: &str,
-    published: Option<DateTime<Utc>>,
-    seen: DateTime<Utc>,
+    published: Option<SystemTime>,
+    seen: SystemTime,
 ) {
     use sha2::{Digest, Sha256};
     let url = format!("https://example.com/{slug}");
-    sqlx::query("INSERT INTO items (id,topic_id,day,fingerprint,title,summary,url,published_at,first_seen_at,tags)
-        VALUES ($1,$2,$3,$4,$5,'事实摘要',$6,$7,$8,ARRAY['AI','AI'])")
-        .bind(Uuid::new_v4()).bind(topic).bind(seen.date_naive())
-        .bind(Sha256::digest(url.as_bytes()).to_vec()).bind(slug).bind(url).bind(published).bind(seen)
-        .execute(pool).await.unwrap();
+    pool.run("INSERT INTO items (id,topic_id,day,fingerprint,title,summary,url,published_at,first_seen_at,tags)
+        VALUES ($1,$2,$3,$4,$5,'事实摘要',$6,$7,$8,ARRAY['AI','AI'])",
+        &[&Uuid::new_v4(), &topic, &Day::of(seen), &Sha256::digest(url.as_bytes()).to_vec(),
+            &slug, &url, &published, &seen])
+        .await.unwrap();
 }
 
 async fn image_origin(state: &mut AppState) -> (String, tokio::task::JoinHandle<()>) {
@@ -491,21 +481,16 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     }
     let database_url =
         std::env::var("NEWS_DAILY_TEST_DATABASE_URL").expect("disposable database URL");
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(database.starts_with("news_daily_test"));
+    crate::db::assert_disposable(&database_url, "news_daily_test");
     let mut config = crate::config::Config::from_env().unwrap();
     config.database_url = database_url;
     config.max_concurrent_runs = 1;
     config.tmpfile_base_url = "https://cdn.example.com".parse().unwrap();
     config.redis_addr = None;
-    let day = due_day(Utc::now(), config.timezone, config.briefing_time);
-    let end = crate::topics::to_utc(config.timezone, day.and_time(config.briefing_time));
+    let day = due_day(SystemTime::now(), config.briefing_minute);
+    let end = day.at(config.briefing_minute);
     let window = NewsWindow {
-        start: end - ChronoDuration::days(1),
+        start: end - clock::DAY,
         end,
     };
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -532,12 +517,12 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": "temporary fixture failure"})));
             }
             let payload = if body["text"]["format"]["name"] == "news_digest" {
-                assert!(body["input"].as_str().unwrap().contains(&window.end.to_rfc3339()));
+                assert!(body["input"].as_str().unwrap().contains(&clock::format_rfc3339(window.end)));
                 let items = if body["input"].as_str().unwrap().contains("栏目方向：x\n") {
-                    [("采集的新事实", end - ChronoDuration::hours(1)), ("截止后新闻", end), ("过期新闻", window.start - ChronoDuration::seconds(1))]
+                    [("采集的新事实", end - clock::HOUR), ("截止后新闻", end), ("过期新闻", window.start - Duration::from_secs(1))]
                     .into_iter().map(|(title, at)| json!({"title": title, "title_en": title,
                         "summary": "这是独立的新事实", "summary_en": "A distinct new fact", "source": "官方", "importance": 4,
-                        "url": format!("https://example.com/collected/{}", at.timestamp()), "published_at": at,
+                        "url": format!("https://example.com/collected/{}", clock::unix_seconds(at)), "published_at": clock::format_rfc3339(at),
                         "tags": ["AI"], "tags_en": ["AI"], "image": null })).collect::<Vec<_>>()
                 } else { vec![] };
                 json!({"items": items, "cover": null})
@@ -652,12 +637,14 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
         .error_for_status()
         .unwrap();
     http_server.abort();
-    let catalog: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id,name FROM topics WHERE owner_user_id IS NULL ORDER BY sort_weight, created_at",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap();
+    let catalog: Vec<(String, String)> = state
+        .pool
+        .all(
+            "SELECT id,name FROM topics WHERE owner_user_id IS NULL ORDER BY sort_weight, created_at",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         catalog
             .iter()
@@ -697,46 +684,47 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
             .1,
         "海外 AI"
     );
-    sqlx::migrate::Migrator::new(std::path::Path::new("migrations"))
-        .await
-        .unwrap()
-        .run(&state.pool)
+    crate::db::connect(&state.config.database_url, 1)
         .await
         .unwrap();
-    let migrations: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
+    let migrations: Vec<i64> = state
+        .pool
+        .values("SELECT version FROM _sqlx_migrations ORDER BY version", &[])
+        .await
+        .unwrap();
     assert_eq!(migrations, [1, 2, 3, 4, 5, 6]);
-    sqlx::query("INSERT INTO topics (id,name,brief,enabled) VALUES ('inactive','Inactive','Inactive',false)")
-        .execute(&state.pool).await.unwrap();
-    sqlx::query("TRUNCATE items, runs, ai_insights CASCADE")
-        .execute(&state.pool)
+    state.pool.run("INSERT INTO topics (id,name,brief,enabled) VALUES ('inactive','Inactive','Inactive',false)", &[])
+        .await.unwrap();
+    state
+        .pool
+        .run("TRUNCATE items, runs, ai_insights CASCADE", &[])
         .await
         .unwrap();
-    sqlx::query("UPDATE topics SET enabled = id IN ('x','p','china-ai','overseas-ai','gossip','github','events','cases','issues'), brief=id, last_run_at=NULL, last_status=NULL, daily_run_cap=24")
-        .execute(&state.pool).await.unwrap();
+    state.pool.run("UPDATE topics SET enabled = id IN ('x','p','china-ai','overseas-ai','gossip','github','events','cases','issues'), brief=id, last_run_at=NULL, last_status=NULL, daily_run_cap=24", &[])
+        .await.unwrap();
     state.digest.reload_topics(&state).await.unwrap();
     let private_topic = format!("audit-{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let owner: i64 = sqlx::query_scalar("INSERT INTO users (email) VALUES ($1) RETURNING id")
-        .bind(format!("{private_topic}@example.com"))
-        .fetch_one(&state.pool)
+    let owner: i64 = state
+        .pool
+        .value(
+            "INSERT INTO users (email) VALUES ($1) RETURNING id",
+            &[&format!("{private_topic}@example.com")],
+        )
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO topics (id,owner_user_id,name,brief) VALUES ($1,$2,'Private','Private')",
-    )
-    .bind(&private_topic)
-    .bind(owner)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO topics (id,owner_user_id,name,brief) VALUES ($1,$2,'Private','Private')",
+            &[&private_topic, &owner],
+        )
+        .await
+        .unwrap();
     insert_story(
         &state.pool,
         &private_topic,
         "private-story",
-        Some(end - ChronoDuration::hours(1)),
+        Some(end - clock::HOUR),
         end,
     )
     .await;
@@ -744,73 +732,60 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
         &state.pool,
         "x",
         "hidden-story",
-        Some(end - ChronoDuration::hours(1)),
+        Some(end - clock::HOUR),
         end,
     )
     .await;
-    sqlx::query("UPDATE items SET hidden=true WHERE title='hidden-story'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET hidden=true WHERE title='hidden-story'",
+            &[],
+        )
         .await
         .unwrap();
     for (topic, slug, at) in [
-        ("x", "today", end - ChronoDuration::hours(1)),
-        ("github", "today", end - ChronoDuration::hours(1)),
-        (
-            "overseas-ai",
-            "zero-baseline",
-            end - ChronoDuration::hours(2),
-        ),
+        ("x", "today", end - clock::HOUR),
+        ("github", "today", end - clock::HOUR),
+        ("overseas-ai", "zero-baseline", end - clock::HOUR * 2),
         ("x", "start", window.start),
-        ("x", "earlier", end - ChronoDuration::days(2)),
-        ("x", "seven-day-start", end - ChronoDuration::days(7)),
+        ("x", "earlier", end - clock::DAY * 2),
+        ("x", "seven-day-start", end - clock::DAY * 7),
         (
             "x",
             "too-old",
-            end - ChronoDuration::days(7) - ChronoDuration::seconds(1),
+            end - clock::DAY * 7 - Duration::from_secs(1),
         ),
         ("x", "future", end),
-        ("gossip", "rumour", end - ChronoDuration::hours(3)),
-        ("p", "picture", end - ChronoDuration::hours(4)),
-        ("china-ai", "china-release", end - ChronoDuration::hours(4)),
-        ("cases", "case-study", end - ChronoDuration::hours(4)),
-        ("inactive", "disabled", end - ChronoDuration::hours(5)),
-        ("events", "world-event", end - ChronoDuration::hours(1)),
-        ("events", "past-world-event", end - ChronoDuration::days(2)),
-        ("issues", "feedback", end - ChronoDuration::hours(1)),
-        ("issues", "past-feedback", end - ChronoDuration::days(2)),
-        ("issues", "today", end - ChronoDuration::hours(1)),
+        ("gossip", "rumour", end - clock::HOUR * 3),
+        ("p", "picture", end - clock::HOUR * 4),
+        ("china-ai", "china-release", end - clock::HOUR * 4),
+        ("cases", "case-study", end - clock::HOUR * 4),
+        ("inactive", "disabled", end - clock::HOUR * 5),
+        ("events", "world-event", end - clock::HOUR),
+        ("events", "past-world-event", end - clock::DAY * 2),
+        ("issues", "feedback", end - clock::HOUR),
+        ("issues", "past-feedback", end - clock::DAY * 2),
+        ("issues", "today", end - clock::HOUR),
     ] {
         insert_story(&state.pool, topic, slug, Some(at), at).await;
     }
-    insert_story(
-        &state.pool,
-        "x",
-        "undated",
-        None,
-        end - ChronoDuration::hours(2),
-    )
-    .await;
+    insert_story(&state.pool, "x", "undated", None, end - clock::HOUR * 2).await;
     // An undated duplicate cannot displace the dated Gossip source.
-    insert_story(
-        &state.pool,
-        "x",
-        "rumour",
-        None,
-        end - ChronoDuration::hours(2),
-    )
-    .await;
-    sqlx::query("UPDATE items SET image = $1 WHERE topic_id = 'p'")
-        .bind(json!({"url": original.url, "origin_url": original.origin_url, "source_url": "https://example.com/picture",
+    insert_story(&state.pool, "x", "rumour", None, end - clock::HOUR * 2).await;
+    state.pool.run("UPDATE items SET image = $1 WHERE topic_id = 'p'",
+        &[&json!({"url": original.url, "origin_url": original.origin_url, "source_url": "https://example.com/picture",
             "caption": "机器人演示（测试图）", "caption_en": "Robot demo (fixture)", "credit": "演示团队",
-            "expires_at": Utc::now() + ChronoDuration::days(1)}))
-        .execute(&state.pool).await.unwrap();
+            "expires_at": clock::format_rfc3339(SystemTime::now() + clock::DAY)})])
+        .await.unwrap();
     // Even a higher-ranked copy outside the scope must not displace an eligible source.
-    sqlx::query("UPDATE items SET importance=5 WHERE topic_id='issues'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE items SET importance=5 WHERE topic_id='issues'", &[])
         .await
         .unwrap();
-    sqlx::query("UPDATE items SET tags=tags || ARRAY['Agent','agent','AI Agent','智能体','AI代理'] WHERE title IN ('today','earlier')")
-        .execute(&state.pool).await.unwrap();
+    state.pool.run("UPDATE items SET tags=tags || ARRAY['Agent','agent','AI Agent','智能体','AI代理'] WHERE title IN ('today','earlier')", &[])
+        .await.unwrap();
     let stats = collect_stats(&state, window).await.unwrap();
     assert_eq!(
         stats["topic_ids"],
@@ -896,9 +871,9 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
         Err(AppError::Conflict(_))
     ));
     wait_for_generation(&state).await;
-    let status: String = sqlx::query_scalar("SELECT status FROM ai_insights WHERE id=$1")
-        .bind(id)
-        .fetch_one(&state.pool)
+    let status: String = state
+        .pool
+        .value("SELECT status FROM ai_insights WHERE id=$1", &[&id])
         .await
         .unwrap();
     assert_eq!(status, "ok");
@@ -906,10 +881,10 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     assert_eq!(call_count() - before, 1); // Manual regeneration reuses the same collection.
     let rendered = render_latest(&state).await.unwrap();
     let public: Value = serde_json::from_slice(&rendered.body).unwrap();
-    assert_eq!(public["insight"]["window_end"], json!(end));
+    assert_eq!(public["insight"]["window_end"], clock::format_rfc3339(end));
     assert_eq!(
         public["insight"]["trend_window_start"],
-        json!(end - ChronoDuration::days(7))
+        clock::format_rfc3339(end - clock::DAY * 7)
     );
     assert_eq!(public["insight"]["hotspots"].as_array().unwrap().len(), 1);
     assert_eq!(public["insight"]["images"].as_array().unwrap().len(), 1);
@@ -927,9 +902,9 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     fail_analysis.store(true, Ordering::Relaxed);
     let failed_id = start_generation(&state, day, end).await.unwrap();
     wait_for_generation(&state).await;
-    let failed: String = sqlx::query_scalar("SELECT status FROM ai_insights WHERE id=$1")
-        .bind(failed_id)
-        .fetch_one(&state.pool)
+    let failed: String = state
+        .pool
+        .value("SELECT status FROM ai_insights WHERE id=$1", &[&failed_id])
         .await
         .unwrap();
     assert_eq!(failed, "failed");
@@ -938,41 +913,48 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
 
     // Scheduler retries only after the cooldown and uses the original cutoff.
     let before = call_count();
-    sqlx::query("DELETE FROM ai_insights WHERE status='ok'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("DELETE FROM ai_insights WHERE status='ok'", &[])
         .await
         .unwrap();
     tick(&state).await.unwrap();
     assert!(!is_running(&state));
     assert_eq!(call_count() - before, 0);
-    sqlx::query("UPDATE ai_insights SET finished_at=NOW()-INTERVAL '11 minutes' WHERE id=$1")
-        .bind(failed_id)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE ai_insights SET finished_at=NOW()-INTERVAL '11 minutes' WHERE id=$1",
+            &[&failed_id],
+        )
         .await
         .unwrap();
     // Three failures of one edition end the automatic retries.
     let earlier = [Uuid::new_v4(), Uuid::new_v4()];
     for id in earlier {
-        sqlx::query("INSERT INTO ai_insights (id,status,briefing_day,window_start,window_end,started_at,finished_at,model,error) SELECT $1,status,briefing_day,window_start,window_end,started_at,finished_at,model,'earlier failure' FROM ai_insights WHERE id=$2")
-            .bind(id).bind(failed_id).execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO ai_insights (id,status,briefing_day,window_start,window_end,started_at,finished_at,model,error) SELECT $1,status,briefing_day,window_start,window_end,started_at,finished_at,model,'earlier failure' FROM ai_insights WHERE id=$2",
+            &[&id, &failed_id]).await.unwrap();
     }
     tick(&state).await.unwrap();
     assert!(!is_running(&state));
     assert_eq!(call_count() - before, 0);
-    sqlx::query("DELETE FROM ai_insights WHERE id=ANY($1)")
-        .bind(&earlier[..])
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "DELETE FROM ai_insights WHERE id=ANY($1)",
+            &[&earlier.as_slice()],
+        )
         .await
         .unwrap();
     fail_analysis.store(false, Ordering::Relaxed);
     tick(&state).await.unwrap();
     wait_for_generation(&state).await;
     assert_eq!(call_count() - before, 1);
-    let recovered_end: DateTime<Utc> =
-        sqlx::query_scalar("SELECT window_end FROM ai_insights WHERE status='ok'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let recovered_end: SystemTime = state
+        .pool
+        .value("SELECT window_end FROM ai_insights WHERE status='ok'", &[])
+        .await
+        .unwrap();
     assert_eq!(recovered_end, end);
 
     // Bad optional images and figures must publish valid prose without an extra AI request.
@@ -1007,12 +989,14 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     *citation_mode.lock().unwrap() = CitationReply::AlwaysInvalid;
     let invalid_id = start_generation(&state, day, end).await.unwrap();
     wait_for_generation(&state).await;
-    let (status, error): (String, String) =
-        sqlx::query_as("SELECT status,error FROM ai_insights WHERE id=$1")
-            .bind(invalid_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (status, error): (String, String) = state
+        .pool
+        .one(
+            "SELECT status,error FROM ai_insights WHERE id=$1",
+            &[&invalid_id],
+        )
+        .await
+        .unwrap();
     assert_eq!(status, "failed");
     assert!(error.contains("changes_source_indexes"));
     assert!(error.contains("9999"));
@@ -1022,26 +1006,30 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
 
     // Fail the first completion write after the model has returned. The sequence
     // increment survives rollback, so the next write can persist the same result.
-    sqlx::raw_sql(
-        "CREATE SEQUENCE test_insight_finish_attempt; \
+    state
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "CREATE SEQUENCE test_insight_finish_attempt; \
         CREATE FUNCTION test_insight_finish_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
         BEGIN IF NEW.status='ok' AND nextval('test_insight_finish_attempt')=1 THEN \
         RAISE EXCEPTION 'injected completion write failure'; END IF; RETURN NEW; END $$; \
         CREATE TRIGGER test_insight_finish_fault BEFORE UPDATE ON ai_insights \
         FOR EACH ROW EXECUTE FUNCTION test_insight_finish_fault();",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
     let before = call_count();
     let retry_id = start_generation(&state, day, end).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let failed_once: bool =
-                sqlx::query_scalar("SELECT is_called FROM test_insight_finish_attempt")
-                    .fetch_one(&state.pool)
-                    .await
-                    .unwrap();
+            let failed_once: bool = state
+                .pool
+                .value("SELECT is_called FROM test_insight_finish_attempt", &[])
+                .await
+                .unwrap();
             if failed_once {
                 break;
             }
@@ -1053,29 +1041,38 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     assert!(is_running(&state));
     tick(&state).await.unwrap();
     wait_for_generation(&state).await;
-    let recovered: String = sqlx::query_scalar("SELECT status FROM ai_insights WHERE id=$1")
-        .bind(retry_id)
-        .fetch_one(&state.pool)
+    let recovered: String = state
+        .pool
+        .value("SELECT status FROM ai_insights WHERE id=$1", &[&retry_id])
         .await
         .unwrap();
     assert_eq!(recovered, "ok");
     assert_eq!(call_count() - before, 1);
-    sqlx::raw_sql(
-        "DROP TRIGGER test_insight_finish_fault ON ai_insights; \
+    state
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "DROP TRIGGER test_insight_finish_fault ON ai_insights; \
         DROP FUNCTION test_insight_finish_fault(); DROP SEQUENCE test_insight_finish_attempt;",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
 
     // Daily collection must continue to respect the editor's configured cost cap.
     let before = call_count();
-    sqlx::query("UPDATE topics SET daily_run_cap=1 WHERE id='github'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET daily_run_cap=1 WHERE id='github'", &[])
         .await
         .unwrap();
-    sqlx::query("UPDATE runs SET triggered_by='manual', window_end=NULL WHERE topic_id='github'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE runs SET triggered_by='manual', window_end=NULL WHERE topic_id='github'",
+            &[],
+        )
         .await
         .unwrap();
     assert!(
@@ -1088,13 +1085,18 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
     assert_eq!(call_count() - before, 0);
 
     // A small input budget reproduces the same pressure as many full public columns.
-    let sampled = sqlx::query_as::<_, SourceRow>(include_str!("sources.sql"))
-        .bind(end - ChronoDuration::days(7))
-        .bind(window.start)
-        .bind(end)
-        .bind(4_i64)
-        .bind(super::outside_briefing())
-        .fetch_all(&state.pool)
+    let sampled = state
+        .pool
+        .all::<SourceRow>(
+            include_str!("sources.sql"),
+            &[
+                &(end - clock::DAY * 7),
+                &window.start,
+                &end,
+                &4_i64,
+                &super::outside_briefing(),
+            ],
+        )
         .await
         .unwrap();
     assert!(
@@ -1109,81 +1111,101 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
             .any(|s| s.published_at.is_some_and(|at| window.contains(at)))
     );
     // A repeated URL outside the 80-item prefilter must not count as an insert.
-    sqlx::query(
-        "INSERT INTO items (id,topic_id,day,fingerprint,title,summary,url,first_seen_at) \
+    state
+        .pool
+        .run(
+            "INSERT INTO items (id,topic_id,day,fingerprint,title,summary,url,first_seen_at) \
         SELECT gen_random_uuid(),'x',$1,decode(lpad(i::text,64,'0'),'hex'), \
         'fixture-'||md5(i::text),'prefilter fixture','https://example.com/prefilter/'||i, \
         NOW()+INTERVAL '1 hour'+i*INTERVAL '1 second' FROM generate_series(1,81) i",
-    )
-    .bind(state.digest.today())
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE topics SET daily_run_cap=24 WHERE id='github'")
-        .execute(&state.pool)
+            &[&Day::today()],
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE runs SET triggered_by='briefing',window_end=$1 WHERE topic_id='github' AND status='ok'")
-        .bind(end).execute(&state.pool).await.unwrap();
-    sqlx::query("DELETE FROM runs WHERE topic_id='x'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET daily_run_cap=24 WHERE id='github'", &[])
         .await
         .unwrap();
-    let count_before: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
-        .fetch_one(&state.pool)
+    state.pool.run("UPDATE runs SET triggered_by='briefing',window_end=$1 WHERE topic_id='github' AND status='ok'", &[&end])
+        .await.unwrap();
+    state
+        .pool
+        .run("DELETE FROM runs WHERE topic_id='x'", &[])
         .await
         .unwrap();
-    let revision_before: i64 = sqlx::query_scalar("SELECT feed_revision FROM topics WHERE id='x'")
-        .fetch_one(&state.pool)
+    let count_before: i64 = state
+        .pool
+        .value("SELECT count(*) FROM items", &[])
+        .await
+        .unwrap();
+    let revision_before: i64 = state
+        .pool
+        .value("SELECT feed_revision FROM topics WHERE id='x'", &[])
         .await
         .unwrap();
     runner::collect_briefing(&state, window).await.unwrap();
-    let counts: (i32, i32, i32) =
-        sqlx::query_as("SELECT new_count,dup_count,dropped_count FROM runs WHERE topic_id='x'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let counts: (i32, i32, i32) = state
+        .pool
+        .one(
+            "SELECT new_count,dup_count,dropped_count FROM runs WHERE topic_id='x'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(counts, (0, 1, 2));
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM items")
-            .fetch_one(&state.pool)
+        state
+            .pool
+            .value::<i64>("SELECT count(*) FROM items", &[])
             .await
             .unwrap(),
         count_before
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT feed_revision FROM topics WHERE id='x'")
-            .fetch_one(&state.pool)
+        state
+            .pool
+            .value::<i64>("SELECT feed_revision FROM topics WHERE id='x'", &[])
             .await
             .unwrap(),
         revision_before
     );
     // Fashion stays outside the briefing even once readers see it; business is collected.
-    sqlx::query(
-        "UPDATE topics SET enabled = (id IN ('fashion', 'biz')),
+    state
+        .pool
+        .run(
+            "UPDATE topics SET enabled = (id IN ('fashion', 'biz')),
          visible = visible OR id IN ('fashion', 'biz')",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+            &[],
+        )
+        .await
+        .unwrap();
     runner::collect_briefing(&state, window).await.unwrap();
-    let collected: Vec<String> =
-        sqlx::query_scalar("SELECT topic_id FROM runs WHERE topic_id IN ('fashion', 'biz')")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
+    let collected: Vec<String> = state
+        .pool
+        .values(
+            "SELECT topic_id FROM runs WHERE topic_id IN ('fashion', 'biz')",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(collected, ["biz"]);
     // And read, while fashion stories are not.
-    let at = window.end - ChronoDuration::hours(1);
+    let at = window.end - clock::HOUR;
     insert_story(&state.pool, "biz", "biz-story", Some(at), at).await;
     insert_story(&state.pool, "fashion", "fashion-story", Some(at), at).await;
-    let read = sqlx::query_as::<_, SourceRow>(include_str!("sources.sql"))
-        .bind(window.end - ChronoDuration::days(7))
-        .bind(window.start)
-        .bind(window.end)
-        .bind(1000_i64)
-        .bind(super::outside_briefing())
-        .fetch_all(&state.pool)
+    let read = state
+        .pool
+        .all::<SourceRow>(
+            include_str!("sources.sql"),
+            &[
+                &(window.end - clock::DAY * 7),
+                &window.start,
+                &window.end,
+                &1000_i64,
+                &super::outside_briefing(),
+            ],
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1212,61 +1234,71 @@ async fn check_retention(state: &AppState) {
         ("running", 40, true),
     ] {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO ai_insights (id,status,briefing_day,window_start,window_end,started_at,finished_at,model,payload) VALUES ($1,$2,CURRENT_DATE,NOW(),NOW(),NOW()-$3*INTERVAL '1 day',CASE WHEN $2='running' THEN NULL ELSE NOW() END,'test','{}')")
-            .bind(id).bind(status).bind(days)
-            .execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO ai_insights (id,status,briefing_day,window_start,window_end,started_at,finished_at,model,payload) VALUES ($1,$2,CURRENT_DATE,NOW(),NOW(),NOW()-$3::int*INTERVAL '1 day',CASE WHEN $2='running' THEN NULL ELSE NOW() END,'test','{}')",
+            &[&id, &status, &days]).await.unwrap();
         if stays {
             kept.push(id);
         }
     }
     runner::cleanup_insights(state).await.unwrap();
-    let left: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM ai_insights WHERE started_at < NOW() - INTERVAL '30 days' ORDER BY started_at DESC",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap();
+    let left: Vec<Uuid> = state
+        .pool
+        .values(
+            "SELECT id FROM ai_insights WHERE started_at < NOW() - INTERVAL '30 days' ORDER BY started_at DESC",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(left, kept);
 }
 
 async fn check_media_renewal(state: &mut AppState) {
     Arc::get_mut(&mut state.config).unwrap().tmpfile_base_url =
         "https://mirror.example.com".parse().unwrap();
-    let (id, mut payload): (Uuid, Value) =
-        sqlx::query_as("SELECT id,payload FROM ai_insights WHERE status='ok'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (id, mut payload): (Uuid, Value) = state
+        .pool
+        .one("SELECT id,payload FROM ai_insights WHERE status='ok'", &[])
+        .await
+        .unwrap();
     let index = payload["analysis"]["cover_source_index"].as_u64().unwrap() as usize;
     let mut old = media::stored_image(&payload["sources"][index]["image"]).unwrap();
     old.origin_url = Some(old.url.clone());
     old.url = "https://mirror.example.com/expired.jpg".into();
-    old.expires_at = Some(Utc::now() - ChronoDuration::hours(1));
+    old.expires_at = Some(SystemTime::now() - clock::HOUR);
     let mut fresh = old.clone();
     fresh.url = "https://mirror.example.com/renewed.jpg".into();
-    fresh.expires_at = Some(Utc::now() + ChronoDuration::days(1));
+    fresh.expires_at = Some(SystemTime::now() + clock::DAY);
     fresh.caption = "Different story's caption".into();
     fresh.credit = "Different publisher".into();
     fresh.content_hash = Some("same-photo".into());
     payload["sources"][index]["image"] = json!(old);
-    sqlx::query("UPDATE ai_insights SET payload=$2 WHERE id=$1")
-        .bind(id)
-        .bind(payload)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE ai_insights SET payload=$2 WHERE id=$1",
+            &[&id, &payload],
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE items SET image=$1 WHERE topic_id='p'")
-        .bind(json!(old))
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET image=$1 WHERE topic_id='p'",
+            &[&json!(old)],
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE runs SET payload=jsonb_set(payload,'{cover}',$1) WHERE topic_id='p'")
-        .bind(json!(fresh))
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE runs SET payload=jsonb_set(payload,'{cover}',$1) WHERE topic_id='p'",
+            &[&json!(fresh)],
+        )
         .await
         .unwrap();
-    let day: NaiveDate = sqlx::query_scalar("SELECT day FROM items WHERE topic_id='p'")
-        .fetch_one(&state.pool)
+    let day: Day = state
+        .pool
+        .value("SELECT day FROM items WHERE topic_id='p'", &[])
         .await
         .unwrap();
     state.digest.refresh(state, "p", day).await.unwrap();
@@ -1295,9 +1327,9 @@ async fn check_media_renewal(state: &mut AppState) {
     assert_eq!(after["insight"]["images"][0]["url"], fresh.url);
     assert_eq!(after["insight"]["images"][0]["caption"], old.caption);
     assert_eq!(after["insight"]["images"][0]["credit"], old.credit);
-    let stored: Value = sqlx::query_scalar("SELECT payload FROM ai_insights WHERE id=$1")
-        .bind(id)
-        .fetch_one(&state.pool)
+    let stored: Value = state
+        .pool
+        .value("SELECT payload FROM ai_insights WHERE id=$1", &[&id])
         .await
         .unwrap();
     assert!(stored.get("articles").is_none());

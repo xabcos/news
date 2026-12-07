@@ -1,5 +1,5 @@
 use super::PREFIX;
-use crate::state::AppState;
+use crate::{clock::Day, db::Db, state::AppState};
 use reqwest::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -7,20 +7,22 @@ use uuid::Uuid;
 
 pub(crate) async fn session(state: &AppState, role: &str) -> String {
     let token = Uuid::new_v4().to_string();
-    let user: i64 = sqlx::query_scalar("INSERT INTO users(email,role) VALUES($1,$2) RETURNING id")
-        .bind(format!("{token}@preview.example.test"))
-        .bind(role)
-        .fetch_one(&state.pool)
+    let user: i64 = state
+        .pool
+        .value(
+            "INSERT INTO users(email,role) VALUES($1,$2) RETURNING id",
+            &[&format!("{token}@preview.example.test"), &role],
+        )
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 day')",
-    )
-    .bind(Sha256::digest(token.as_bytes()).to_vec())
-    .bind(user)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 day')",
+            &[&Sha256::digest(token.as_bytes()).to_vec(), &user],
+        )
+        .await
+        .unwrap();
     format!(
         "{}={token}; news_role={role}",
         state.config.session_cookie_name
@@ -41,14 +43,17 @@ pub(crate) async fn pages(
         .unwrap();
     let admin = session(state, "admin").await;
     let user = session(state, "user").await;
-    let previous: (bool, bool) = sqlx::query_as("SELECT enabled,visible FROM topics WHERE id=$1")
-        .bind(topic)
-        .fetch_one(&state.pool)
+    let previous: (bool, bool) = state
+        .pool
+        .one("SELECT enabled,visible FROM topics WHERE id=$1", &[&topic])
         .await
         .unwrap();
-    sqlx::query("UPDATE topics SET enabled=true,visible=false WHERE id=$1")
-        .bind(topic)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE topics SET enabled=true,visible=false WHERE id=$1",
+            &[&topic],
+        )
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -114,9 +119,9 @@ pub(crate) async fn pages(
         .unwrap();
     assert_eq!(response.status(), 404);
     // Once readers can see it, the administrator reads it at its own address, as they do.
-    sqlx::query("UPDATE topics SET visible=true WHERE id=$1")
-        .bind(topic)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET visible=true WHERE id=$1", &[&topic])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -128,9 +133,9 @@ pub(crate) async fn pages(
             .unwrap()
             .starts_with("public,")
     );
-    sqlx::query("UPDATE topics SET enabled=false WHERE id=$1")
-        .bind(topic)
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET enabled=false WHERE id=$1", &[&topic])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -145,11 +150,12 @@ pub(crate) async fn pages(
             404
         );
     }
-    sqlx::query("UPDATE topics SET enabled=$2,visible=$3 WHERE id=$1")
-        .bind(topic)
-        .bind(previous.0)
-        .bind(previous.1)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE topics SET enabled=$2,visible=$3 WHERE id=$1",
+            &[&topic, &previous.0, &previous.1],
+        )
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -160,46 +166,42 @@ pub(crate) async fn pages(
 pub(crate) async fn feed(state: &AppState) {
     let admin = session(state, "admin").await;
     let user = session(state, "user").await;
-    sqlx::query(
-        "INSERT INTO topics(id,name,brief,visible) VALUES('preview-shared','Shared','Test',true)",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "INSERT INTO topics(id,name,brief,visible) VALUES('preview-shared','Shared','Test',true)",
+            &[],
+        )
+        .await
+        .unwrap();
     // The reader just signed in owns it.
-    sqlx::query("INSERT INTO topics(id,name,brief,owner_user_id) SELECT 'preview-personal','Personal','Test',id FROM users WHERE role='user' ORDER BY id DESC LIMIT 1")
-        .execute(&state.pool).await.unwrap();
-    sqlx::query("UPDATE topics SET visible=false WHERE id='w'")
-        .execute(&state.pool)
+    state.pool.run("INSERT INTO topics(id,name,brief,owner_user_id) SELECT 'preview-personal','Personal','Test',id FROM users WHERE role='user' ORDER BY id DESC LIMIT 1", &[])
+        .await.unwrap();
+    state
+        .pool
+        .run("UPDATE topics SET visible=false WHERE id='w'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
-    sqlx::query("DELETE FROM items WHERE topic_id='w'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("DELETE FROM items WHERE topic_id='w'", &[])
         .await
         .unwrap();
-    let today = state.digest.today();
+    let today = Day::today();
     // Each photograph arrives after the one before but was posted earlier, so pages only line
     // up when they follow 𝑾's order.
     for n in 0..29 {
         let (topic, day, hidden) = if n == 0 {
             ("preview-shared", today, false)
         } else {
-            (
-                "w",
-                if n <= 25 {
-                    today
-                } else {
-                    today.pred_opt().unwrap()
-                },
-                n == 28,
-            )
+            ("w", if n <= 25 { today } else { today.pred() }, n == 28)
         };
-        sqlx::query("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden,published_at) VALUES($1,$2,$3,$4,$5,'Test',$6,$7,NOW()-make_interval(hours => $8))")
-            .bind(Uuid::new_v4()).bind(topic).bind(day).bind(Sha256::digest([n]).to_vec())
-            .bind(format!("Preview {n}")).bind(format!("https://example.test/preview/{n}")).bind(hidden)
-            .bind(i32::from(n))
-            .execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden,published_at) VALUES($1,$2,$3,$4,$5,'Test',$6,$7,NOW()-make_interval(hours => $8))",
+            &[&Uuid::new_v4(), &topic, &day, &Sha256::digest([n]).to_vec(),
+              &format!("Preview {n}"), &format!("https://example.test/preview/{n}"), &hidden,
+              &i32::from(n)])
+            .await.unwrap();
     }
     state.digest.reload_topics(state).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,12 +238,14 @@ pub(crate) async fn feed(state: &AppState) {
     );
     let warmed = response.json::<Value>().await.unwrap();
     // A change made behind the cache's back shows that the public read reuses the snapshot.
-    sqlx::query(
-        "UPDATE items SET title='Changed behind the cache' WHERE topic_id='preview-shared'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE items SET title='Changed behind the cache' WHERE topic_id='preview-shared'",
+            &[],
+        )
+        .await
+        .unwrap();
     let response = http
         .get(format!("{base}/digest?topic=preview-shared"))
         .send()
@@ -288,9 +292,12 @@ pub(crate) async fn feed(state: &AppState) {
         }
     }
     assert_eq!(ids.len(), 28);
-    sqlx::query("UPDATE items SET title='Updated private photo' WHERE topic_id='w' AND day=$1")
-        .bind(today)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET title='Updated private photo' WHERE topic_id='w' AND day=$1",
+            &[&today],
+        )
         .await
         .unwrap();
     state.digest.refresh(state, "w", today).await.unwrap();
@@ -480,8 +487,9 @@ pub(crate) async fn feed(state: &AppState) {
         .collect::<Vec<_>>();
     assert_eq!(own, ["preview-personal"]);
     // A visibility change takes effect with the same invalidation used by the workspace.
-    sqlx::query("UPDATE topics SET visible=true WHERE id='w'")
-        .execute(&state.pool)
+    state
+        .pool
+        .run("UPDATE topics SET visible=true WHERE id='w'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -527,7 +535,7 @@ pub(crate) async fn feed(state: &AppState) {
     }
     assert_eq!(seen.len(), 25);
     // Readers don't see the waiting photograph until an administrator gives it a ❤️.
-    let yesterday = today.pred_opt().unwrap();
+    let yesterday = today.pred();
     let public = |path: String| http.get(format!("{base}{path}")).send();
     let photos = public(format!("/digest?topic=w&day={yesterday}"))
         .await
@@ -543,8 +551,9 @@ pub(crate) async fn feed(state: &AppState) {
         .await
         .unwrap();
     assert_eq!(counts["days"][1]["count"], 2);
-    let waiting: Uuid = sqlx::query_scalar("SELECT id FROM items WHERE title='Preview 28'")
-        .fetch_one(&state.pool)
+    let waiting: Uuid = state
+        .pool
+        .value("SELECT id FROM items WHERE title='Preview 28'", &[])
         .await
         .unwrap();
     let mark = |hidden: bool| {
@@ -567,9 +576,12 @@ pub(crate) async fn feed(state: &AppState) {
     }
     // With today's photographs all hidden, readers fall back to yesterday while the
     // administrator stays on today.
-    sqlx::query("UPDATE items SET hidden=true WHERE topic_id='w' AND day=$1")
-        .bind(today)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "UPDATE items SET hidden=true WHERE topic_id='w' AND day=$1",
+            &[&today],
+        )
         .await
         .unwrap();
     state.digest.refresh(state, "w", today).await.unwrap();
@@ -598,16 +610,19 @@ pub(crate) async fn feed(state: &AppState) {
         (&25.into(), &today.to_string().into())
     );
     // Older days come from PostgreSQL, answered apart for readers and the administrator.
-    sqlx::query("DELETE FROM items WHERE topic_id='w' AND day >= $1")
-        .bind(yesterday)
-        .execute(&state.pool)
+    state
+        .pool
+        .run(
+            "DELETE FROM items WHERE topic_id='w' AND day >= $1",
+            &[&yesterday],
+        )
         .await
         .unwrap();
     for (n, ago, hidden) in [(30_u8, 3, false), (31, 2, true)] {
-        sqlx::query("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden) VALUES($1,'w',$2,$3,$4,'Test',$5,$6)")
-            .bind(Uuid::new_v4()).bind(today - chrono::Duration::days(ago)).bind(Sha256::digest([n]).to_vec())
-            .bind(format!("Preview {n}")).bind(format!("https://example.test/preview/{n}")).bind(hidden)
-            .execute(&state.pool).await.unwrap();
+        state.pool.run("INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,hidden) VALUES($1,'w',$2,$3,$4,'Test',$5,$6)",
+            &[&Uuid::new_v4(), &(today - ago), &Sha256::digest([n]).to_vec(),
+              &format!("Preview {n}"), &format!("https://example.test/preview/{n}"), &hidden])
+            .await.unwrap();
     }
     for day in [today, yesterday] {
         state.digest.refresh(state, "w", day).await.unwrap();
@@ -624,16 +639,11 @@ pub(crate) async fn feed(state: &AppState) {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(
-        readers["day"],
-        (today - chrono::Duration::days(3)).to_string()
-    );
-    assert_eq!(
-        admins["day"],
-        (today - chrono::Duration::days(2)).to_string()
-    );
-    sqlx::query("UPDATE topics SET visible=false WHERE id='w'")
-        .execute(&state.pool)
+    assert_eq!(readers["day"], (today - 3).to_string());
+    assert_eq!(admins["day"], (today - 2).to_string());
+    state
+        .pool
+        .run("UPDATE topics SET visible=false WHERE id='w'", &[])
         .await
         .unwrap();
     state.digest.reload_topics(state).await.unwrap();
@@ -697,10 +707,7 @@ pub(crate) async fn feed(state: &AppState) {
             .unwrap();
         assert_eq!(private.status().is_success(), shown);
     }
-    sqlx::query("DELETE FROM sessions")
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    state.pool.run("DELETE FROM sessions", &[]).await.unwrap();
     assert_eq!(preview("/digest?topic=w").await.unwrap().status(), 401);
     server.abort();
 }

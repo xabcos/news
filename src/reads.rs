@@ -15,18 +15,22 @@ pub(crate) use source::{Content, download, x_status};
 pub(crate) use stats::{TRACK_URL, refresh_loop};
 
 use crate::{
+    clock::{self, Day},
+    db::Db,
     error::{AppError, Result},
     fetch::{NewItem, Usage},
     state::AppState,
     topics::Topic,
 };
-use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime},
+};
 use tokio::time::{Instant, timeout_at};
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 pub(crate) const DAILY_LIMIT: i64 = 32;
@@ -41,13 +45,14 @@ pub(crate) struct Article {
     full_text: Option<full_text::Document>,
 }
 
-pub(crate) async fn daily_count(state: &AppState, day: NaiveDate) -> Result<i64> {
-    Ok(
-        sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE topic_id = 'reads' AND day = $1")
-            .bind(day)
-            .fetch_one(&state.pool)
-            .await?,
-    )
+pub(crate) async fn daily_count(state: &AppState, day: Day) -> Result<i64> {
+    state
+        .pool
+        .value(
+            "SELECT COUNT(*) FROM items WHERE topic_id = 'reads' AND day = $1",
+            &[&day],
+        )
+        .await
 }
 
 pub(crate) async fn prepare(
@@ -58,21 +63,21 @@ pub(crate) async fn prepare(
     deadline: Instant,
 ) -> Result<Option<Article>> {
     let candidate = item.fingerprint.clone();
-    sqlx::query("UPDATE read_candidates SET attempts = attempts + 1, next_attempt_at = NOW() + INTERVAL '6 hours' WHERE fingerprint = $1 AND attempts < 3")
-        .bind(&candidate).execute(&state.pool).await?;
+    state.pool.run("UPDATE read_candidates SET attempts = attempts + 1, next_attempt_at = NOW() + INTERVAL '6 hours' WHERE fingerprint = $1 AND attempts < 3",
+        &[&candidate]).await?;
     let result = async {
         let source = source::fetch(state, &item.url).await?;
         prepare_source(state, topic, item, usage, source, deadline).await
     }
     .await;
     if !matches!(result, Ok(Some(_))) {
-        sqlx::query(
-            "UPDATE read_candidates SET finished = $2 OR attempts >= 3 WHERE fingerprint = $1",
-        )
-        .bind(candidate)
-        .bind(result.is_ok())
-        .execute(&state.pool)
-        .await?;
+        state
+            .pool
+            .run(
+                "UPDATE read_candidates SET finished = $2 OR attempts >= 3 WHERE fingerprint = $1",
+                &[&candidate, &result.is_ok()],
+            )
+            .await?;
     }
     result
 }
@@ -91,21 +96,22 @@ async fn prepare_source(
         return Ok(None);
     }
     item.published_at = source.published_at.or(item.published_at);
-    let now = Utc::now();
+    let now = SystemTime::now();
     if item
         .published_at
-        .is_none_or(|at| at > now || at < now - chrono::Duration::days(30))
+        .is_none_or(|at| at > now || at < now - clock::DAY * 30)
     {
         return Ok(None);
     }
     item.url = source.url.to_string();
     item.fingerprint = fingerprint(&source.url);
-    if sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM items WHERE topic_id = 'reads' AND fingerprint = $1)",
-    )
-    .bind(&item.fingerprint)
-    .fetch_one(&state.pool)
-    .await?
+    if state
+        .pool
+        .value::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE topic_id = 'reads' AND fingerprint = $1)",
+            &[&item.fingerprint],
+        )
+        .await?
     {
         return Ok(None);
     }
@@ -185,29 +191,31 @@ async fn prepare_source(
 }
 
 pub(crate) async fn insert(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &impl Db,
     id: Uuid,
     fingerprint: &[u8],
     article: Article,
 ) -> Result<()> {
-    sqlx::query(
+    tx.run(
         "INSERT INTO read_articles (item_id, author, source_title, source_language, body, body_en, full_text, images_renew_at) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        &[
+            &id,
+            &article.author,
+            &article.source_title,
+            &article.source_language,
+            &article.body,
+            &article.body_en,
+            &article.full_text.as_ref().map(Json),
+            &article.full_text.as_ref().and_then(full_text::Document::renew_at),
+        ],
     )
-    .bind(id)
-    .bind(article.author)
-    .bind(article.source_title)
-    .bind(article.source_language)
-    .bind(article.body)
-    .bind(article.body_en)
-    .bind(article.full_text.as_ref().map(sqlx::types::Json))
-    .bind(article.full_text.as_ref().and_then(full_text::Document::renew_at))
-    .execute(&mut **tx)
     .await?;
-    sqlx::query("UPDATE read_candidates SET finished = true WHERE fingerprint = $1")
-        .bind(fingerprint)
-        .execute(&mut **tx)
-        .await?;
+    tx.run(
+        "UPDATE read_candidates SET finished = true WHERE fingerprint = $1",
+        &[&fingerprint],
+    )
+    .await?;
     Ok(())
 }
 

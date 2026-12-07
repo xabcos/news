@@ -8,6 +8,8 @@ use super::{
 };
 use crate::{
     auth::User,
+    clock,
+    db::{Db, QueryBuilder, row},
     digest::{Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
@@ -24,11 +26,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{FromRow, Postgres, QueryBuilder};
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, time::SystemTime};
 use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 24;
@@ -185,17 +185,16 @@ pub(super) fn router() -> Router<AppState> {
 /// language, and its English page only translates the site around it.
 async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     // A chapter has an address of its own, under the handbook's.
-    let rows: Vec<(Uuid, DateTime<Utc>)> = QueryBuilder::<Postgres>::new(
-        "SELECT a.id, a.updated_at",
-    )
-    .push(FROM)
-    .push(
-        " AND a.status = 'published' AND a.kind <> 'chapter' ORDER BY a.published_at, a.id LIMIT ",
-    )
-    .push_bind(SITEMAP_SIZE)
-    .build_query_as()
-    .fetch_all(&state.pool)
-    .await?;
+    let rows: Vec<(Uuid, SystemTime)> = state
+        .pool
+        .all(
+            &format!(
+                "SELECT a.id, a.updated_at{FROM}
+                 AND a.status = 'published' AND a.kind <> 'chapter' ORDER BY a.published_at, a.id LIMIT $1"
+            ),
+            &[&SITEMAP_SIZE],
+        )
+        .await?;
     let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">".to_owned();
     for list in [
         "/articles",
@@ -217,7 +216,7 @@ async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
             "<url><loc>{}</loc>{}</url>",
             escape(&absolute(&state, &path)),
             updated_at
-                .map(|at| format!("<lastmod>{}</lastmod>", at.to_rfc3339()))
+                .map(|at| format!("<lastmod>{}</lastmod>", clock::format_rfc3339(at)))
                 .unwrap_or_default()
         );
     }
@@ -226,7 +225,7 @@ async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
             xml,
             "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
             escape(&absolute(&state, &format!("/articles/{id}"))),
-            updated_at.to_rfc3339()
+            clock::format_rfc3339(updated_at)
         );
     }
     xml.push_str("</urlset>");
@@ -252,21 +251,22 @@ impl Params {
     }
 }
 
-/// A public article on a list: the cover while tmpfile keeps it, and its author, title, dates,
-/// reads and opening.
-#[derive(FromRow)]
-struct Card {
-    id: Uuid,
-    author_id: i64,
-    author: String,
-    title: String,
-    excerpt: String,
-    views: i64,
-    published_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    cover: Option<String>,
-    width: Option<i32>,
-    height: Option<i32>,
+row! {
+    /// A public article on a list: the cover while tmpfile keeps it, and its author, title, dates,
+    /// reads and opening.
+    struct Card {
+        id: Uuid,
+        author_id: i64,
+        author: String,
+        title: String,
+        excerpt: String,
+        views: i64,
+        published_at: SystemTime,
+        updated_at: SystemTime,
+        cover: Option<String>,
+        width: Option<i32>,
+        height: Option<i32>,
+    }
 }
 
 const CARD: &str =
@@ -275,7 +275,7 @@ const CARD: &str =
 
 /// The public articles of `kind` holding the words searched; `select` names what to take of
 /// them.
-fn listed(select: &str, kind: Kind, by: Option<i64>, search: &Search) -> QueryBuilder<Postgres> {
+fn listed(select: &str, kind: Kind, by: Option<i64>, search: &Search) -> QueryBuilder<'static> {
     let mut query = QueryBuilder::new(select);
     query
         .push(
@@ -291,32 +291,34 @@ fn listed(select: &str, kind: Kind, by: Option<i64>, search: &Search) -> QueryBu
     query
 }
 
-#[derive(FromRow)]
-struct Article {
-    id: Uuid,
-    author_id: i64,
-    author: String,
-    title: String,
-    body: String,
-    excerpt: String,
-    cover: Option<Uuid>,
-    status: String,
-    revision: i32,
-    views: i64,
-    updated_at: DateTime<Utc>,
-    published_at: Option<DateTime<Utc>>,
-    kind: Kind,
-    /// What it is about: for 调研 the reader's question, for the handbook the chapter's key.
-    subject: Option<String>,
+row! {
+    struct Article {
+        id: Uuid,
+        author_id: i64,
+        author: String,
+        title: String,
+        body: String,
+        excerpt: String,
+        cover: Option<Uuid>,
+        status: String,
+        revision: i32,
+        views: i64,
+        updated_at: SystemTime,
+        published_at: Option<SystemTime>,
+        kind: Kind,
+        /// What it is about: for 调研 the reader's question, for the handbook the chapter's key.
+        subject: Option<String>,
+    }
 }
 
-#[derive(FromRow)]
-struct Image {
-    id: Uuid,
-    url: String,
-    width: i32,
-    height: i32,
-    expires_at: DateTime<Utc>,
+row! {
+    struct Image {
+        id: Uuid,
+        url: String,
+        width: i32,
+        height: i32,
+        expires_at: SystemTime,
+    }
 }
 
 /// Who reads the page, which decides what it shows and where its pictures load from.
@@ -378,13 +380,14 @@ async fn readers(
     }
     let author = match params.by {
         Some(id) => Some(
-            sqlx::query_scalar::<_, String>(
-                "SELECT w.name FROM authors w JOIN users u ON u.id = w.user_id WHERE w.user_id = $1 AND u.status",
-            )
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| AppError::NotFound("作者不存在".into()))?,
+            state
+                .pool
+                .optional_value::<String>(
+                    "SELECT w.name FROM authors w JOIN users u ON u.id = w.user_id WHERE w.user_id = $1 AND u.status",
+                    &[&id],
+                )
+                .await?
+                .ok_or_else(|| AppError::NotFound("作者不存在".into()))?,
         ),
         None => None,
     };
@@ -443,7 +446,7 @@ async fn readers(
             .push(" OFFSET ")
             .push_bind(i64::from(page - 1) * PAGE_SIZE);
     }
-    let mut rows: Vec<Card> = query.build_query_as().fetch_all(&state.pool).await?;
+    let mut rows: Vec<Card> = state.pool.all(query.sql(), &query.params()).await?;
     if page > 1 && rows.is_empty() {
         return Err(AppError::NotFound("页面不存在".into()));
     }
@@ -462,7 +465,7 @@ async fn readers(
         &search,
         page,
         en,
-        listed("SELECT count(*)", kind, params.by, &search).build_query_scalar(),
+        listed("SELECT count(*)", kind, params.by, &search),
         state,
     )
     .await?;
@@ -501,13 +504,7 @@ async fn readers(
         ),
     );
     for (index, row) in rows.iter().enumerate() {
-        content.push_str(&card(
-            row,
-            en,
-            hot.then_some(index + 1),
-            kind,
-            state.config.timezone,
-        ));
+        content.push_str(&card(row, en, hot.then_some(index + 1), kind));
     }
     content.push_str("</div>");
     let latest = escape(&localized(path, en));
@@ -613,7 +610,7 @@ async fn found(
     search: &Search,
     page: u32,
     en: bool,
-    count: sqlx::query::QueryScalar<'_, Postgres, i64, sqlx::postgres::PgArguments>,
+    count: QueryBuilder<'_>,
     state: &AppState,
 ) -> Result<Option<String>> {
     if search.is_empty() {
@@ -628,7 +625,7 @@ async fn found(
         )
         .to_owned()
     } else {
-        let found = count.fetch_one(&state.pool).await?;
+        let found: i64 = state.pool.value(count.sql(), &count.params()).await?;
         choose(
             en,
             &format!("「{words}」找到 {found} 篇"),
@@ -650,18 +647,20 @@ fn listed_page(headers: &HeaderMap, html: String, search: &Search) -> Response {
     response
 }
 
-/// One of 精选's articles, as the home page script lays it out.
-#[derive(FromRow, Serialize)]
-struct Worth {
-    id: Uuid,
-    title: String,
-    /// The opening, which fills a card without a cover.
-    excerpt: String,
-    views: i64,
-    kind: Kind,
-    cover: Option<String>,
-    width: Option<i32>,
-    height: Option<i32>,
+row! {
+    /// One of 精选's articles, as the home page script lays it out.
+    #[derive(Serialize)]
+    struct Worth {
+        id: Uuid,
+        title: String,
+        /// The opening, which fills a card without a cover.
+        excerpt: String,
+        views: i64,
+        kind: Kind,
+        cover: Option<String>,
+        width: Option<i32>,
+        height: Option<i32>,
+    }
 }
 
 /// 精选, which opens ALL, in twelve cards: the two articles at the top of 分享's list, whoever
@@ -685,7 +684,7 @@ async fn worth(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
         .topics()
         .iter()
         .any(|topic| topic.id == "movie");
-    let mut query = QueryBuilder::<Postgres>::new("WITH heads AS (");
+    let mut query = QueryBuilder::new("WITH heads AS (");
     for (i, (kind, part)) in HEADS.into_iter().enumerate() {
         query
             .push(if i == 0 { "(" } else { " UNION ALL (" })
@@ -698,7 +697,7 @@ async fn worth(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
             .push_bind(kind)
             .push(" ORDER BY dated DESC, a.id DESC LIMIT 2)");
     }
-    let articles: Vec<Worth> = query
+    query
         .push(
             ") SELECT p.id, p.title, p.excerpt, p.views, p.kind,
                       CASE WHEN i.expires_at > now() THEN i.url END AS cover, i.width, i.height
@@ -722,10 +721,8 @@ async fn worth(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
         .push(
             ") p LEFT JOIN article_images i ON i.id = p.cover
                WHERE p.place <= 12 ORDER BY p.part, p.place",
-        )
-        .build_query_as()
-        .fetch_all(&state.pool)
-        .await?;
+        );
+    let articles: Vec<Worth> = state.pool.all(query.sql(), &query.params()).await?;
     Ok(conditional(
         &headers,
         &Rendered::new(json!({ "articles": articles, "commentary": commentary }).to_string()),
@@ -743,14 +740,12 @@ async fn shelved(
 ) -> Result<(Vec<Card>, bool)> {
     let mut query = listed(CARD, kind, None, search);
     search.order(&mut query, kind.dated());
-    let mut rows: Vec<Card> = query
+    query
         .push(" LIMIT ")
         .push_bind(PAGE_SIZE + 1)
         .push(" OFFSET ")
-        .push_bind(i64::from(page - 1) * PAGE_SIZE)
-        .build_query_as()
-        .fetch_all(&state.pool)
-        .await?;
+        .push_bind(i64::from(page - 1) * PAGE_SIZE);
+    let mut rows: Vec<Card> = state.pool.all(query.sql(), &query.params()).await?;
     if page > 1 && rows.is_empty() {
         return Err(AppError::NotFound("页面不存在".into()));
     }
@@ -910,7 +905,7 @@ async fn list(
         &search,
         page,
         en,
-        listed("SELECT count(*)", list.kind, None, &search).build_query_scalar(),
+        listed("SELECT count(*)", list.kind, None, &search),
         state,
     )
     .await?;
@@ -938,7 +933,7 @@ async fn list(
         ),
     };
     for row in &rows {
-        content.push_str(&card(row, en, None, list.kind, state.config.timezone));
+        content.push_str(&card(row, en, None, list.kind));
     }
     content.push_str("</div>");
     if rows.is_empty() {
@@ -990,7 +985,7 @@ fn reads(id: Uuid, views: i64, en: bool) -> String {
 
 /// An article's card: its cover, then 热读's place, the author on readers' lists (the others are
 /// all XABC's), the date, the reads, the title and the opening.
-fn card(item: &Card, en: bool, rank: Option<usize>, kind: Kind, timezone: chrono_tz::Tz) -> String {
+fn card(item: &Card, en: bool, rank: Option<usize>, kind: Kind) -> String {
     let href = localized(&format!("/articles/{}", item.id), en);
     let cover = item
         .cover
@@ -1026,8 +1021,8 @@ fn card(item: &Card, en: bool, rank: Option<usize>, kind: Kind, timezone: chrono
     };
     format!(
         "<article class=\"item image-news-card catalog-card\">{cover}<div class=catalog-card-body><p class=item-meta>{rank}{author}<time datetime=\"{}\">{}</time>{}</p><h2 class=item-title><a href=\"{href}\">{}</a></h2><p class=item-summary>{}</p></div></article>",
-        date.to_rfc3339(),
-        date.with_timezone(&timezone).format(kind.stamp()),
+        clock::format_rfc3339(date),
+        clock::format_beijing(date, kind.stamp()),
         reads(item.id, item.views, en),
         escape(&item.title),
         escape(&item.excerpt)
@@ -1062,15 +1057,17 @@ async fn detail(
 /// as it was written, `image:<id>` where its pictures are, so an agent about to write one reads
 /// how one is written. A chapter has its own at the handbook's address.
 async fn written(state: &AppState, id: Uuid, headers: &HeaderMap) -> Result<Response> {
-    let (title, author, body): (String, String, String) =
-        QueryBuilder::<Postgres>::new("SELECT a.title, w.name, a.body")
-            .push(FROM)
-            .push(" AND a.status = 'published' AND a.kind <> 'chapter' AND a.id = ")
-            .push_bind(id)
-            .build_query_as()
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(missing)?;
+    let (title, author, body): (String, String, String) = state
+        .pool
+        .optional(
+            &format!(
+                "SELECT a.title, w.name, a.body{FROM}
+                 AND a.status = 'published' AND a.kind <> 'chapter' AND a.id = $1"
+            ),
+            &[&id],
+        )
+        .await?
+        .ok_or_else(missing)?;
     let page = absolute(state, &format!("/articles/{id}"));
     Ok(twin(
         headers,
@@ -1115,7 +1112,7 @@ async fn preview(
 }
 
 pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> Result<String> {
-    let mut query = QueryBuilder::<Postgres>::new(
+    let mut query = QueryBuilder::new(
         "SELECT a.id, a.author_id, w.name AS author, a.title, a.body, a.excerpt, a.cover, a.status, a.revision, a.views, a.updated_at, a.published_at, a.kind, a.subject",
     );
     query.push(FROM).push(" AND a.id = ").push_bind(id);
@@ -1125,21 +1122,22 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
         Mode::Author(Some(author)) => query.push(" AND a.author_id = ").push_bind(author),
         Mode::Author(None) => &mut query,
     };
-    let article: Article = query
-        .build_query_as()
-        .fetch_optional(&state.pool)
+    let article: Article = state
+        .pool
+        .optional(query.sql(), &query.params())
         .await?
         .ok_or_else(missing)?;
-    let images: HashMap<Uuid, Image> = sqlx::query_as::<_, Image>(
-        "SELECT id, url, width, height, expires_at FROM article_images WHERE article_id = $1",
-    )
-    .bind(article.id)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|image| (image.id, image))
-    .collect();
-    let now = Utc::now();
+    let images: HashMap<Uuid, Image> = state
+        .pool
+        .all::<Image>(
+            "SELECT id, url, width, height, expires_at FROM article_images WHERE article_id = $1",
+            &[&article.id],
+        )
+        .await?
+        .into_iter()
+        .map(|image| (image.id, image))
+        .collect();
+    let now = SystemTime::now();
     let picture = |id: Uuid| {
         let image = images.get(&id)?;
         let src = match mode {
@@ -1308,8 +1306,8 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
         crate::site::headline(title),
         escape(&by),
         escape(&article.author),
-        date.to_rfc3339(),
-        date.with_timezone(&state.config.timezone).format(kind.stamp()),
+        clock::format_rfc3339(date),
+        clock::format_beijing(date, kind.stamp()),
     );
     let shown = match chapter {
         Some(_) => handbook::shown(state).await?,
@@ -1339,8 +1337,8 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
     let mut structured = json!({
         "@context": "https://schema.org", "@type": "Article", "headline": title,
         "description": article.excerpt, "url": canonical, "mainEntityOfPage": canonical,
-        "datePublished": article.published_at.unwrap_or(article.updated_at).to_rfc3339(),
-        "dateModified": article.updated_at.to_rfc3339(),
+        "datePublished": clock::format_rfc3339(article.published_at.unwrap_or(article.updated_at)),
+        "dateModified": clock::format_rfc3339(article.updated_at),
         "author": {"@type": "Person", "name": article.author, "url": absolute(state, &by)},
         "publisher": {"@type": "Organization", "name": "News", "url": state.config.public_base_url},
     });
