@@ -358,6 +358,7 @@ fn parse_feed(
             let published_at = entry
                 .published
                 .or(entry.updated)
+                .and_then(|at| DateTime::from_timestamp_millis(at.timestamp().as_millisecond()))
                 .filter(|at| window.contains(*at))?;
             let link = entry.links.iter().find(|link| {
                 link.rel.as_deref().is_none_or(|rel| rel == "alternate")
