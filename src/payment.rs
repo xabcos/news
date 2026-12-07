@@ -811,9 +811,8 @@ fn verify_webhook_signature(state: &AppState, headers: &HeaderMap, body: &[u8]) 
         .payment_webhook_secret
         .as_deref()
         .ok_or_else(|| AppError::ServiceUnavailable("支付回调未配置".into()))?;
-    let signature = ["x-ypay-signature", "x-xabcimg-signature"]
-        .iter()
-        .find_map(|name| headers.get(*name))
+    let signature = headers
+        .get("x-ypay-signature")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
