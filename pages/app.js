@@ -47,6 +47,7 @@ const TEXT = {
   zh: {
     locale: "zh-CN", articles: "分享", research: "调研", commentary: "解说", people: "时代", tracker: "追踪", reviews: "评测", worth: "精选", today: "今天", top: "重要",
     fresh: "NEW", failed: "加载失败", retry: "重试",
+    moreFeatured: (n) => `展开其余 ${n} 篇`, lessFeatured: "收起精选",
     empty: "这一天还没有内容", latest: "查看最近有内容的一天",
     personalEmpty: "还没有可阅读的内容", manageTopics: "管理我的主题",
     savedSearch: "搜索收藏", savedNone: "收藏里没有找到",
@@ -61,6 +62,7 @@ const TEXT = {
   en: {
     locale: "en", articles: "𝑨𝒓𝒕𝒊𝒄𝒍𝒆𝒔", research: "𝑹𝒆𝒔𝒆𝒂𝒓𝒄𝒉", commentary: "𝑬𝒙𝒑𝒍𝒂𝒊𝒏𝒆𝒅", people: "𝑷𝒆𝒐𝒑𝒍𝒆", tracker: "𝑻𝒓𝒂𝒄𝒌𝒆𝒓", reviews: "𝑹𝒆𝒗𝒊𝒆𝒘𝒔", worth: "Featured", today: "Today", top: "Top",
     fresh: "NEW", failed: "Failed to load", retry: "Retry",
+    moreFeatured: (n) => `Show ${n} more`, lessFeatured: "Show fewer",
     empty: "Nothing collected for this day yet", latest: "Go to the latest day with content",
     personalEmpty: "Nothing to read yet", manageTopics: "Manage my topics",
     savedSearch: "Search saved", savedNone: "Nothing saved matches",
@@ -86,12 +88,9 @@ const state = {
   archiveError: false,
   // One digest per loaded day; navigation/reload starts a fresh, bounded timeline.
   timeline: [],
-  insight: null,
   insightEtag: null,
-  // 精选's articles and whether it links 解说, kept so a refresh that brings the same leaves the
-  // cards alone.
-  worth: [],
-  commentary: false,
+  worthEtag: null,
+  worthExpanded: false,
   personal: false,
   historyLoading: false,
   historyError: false,
@@ -371,12 +370,12 @@ function loadPublic() {
 }
 
 async function load(silent = false) {
-  loadWorth();
-  if (state.topic === INSIGHT_ID) return loadInsight(silent);
   // 收藏 changes only by its reader's hand, so nothing refreshes it behind them.
   if (state.topic === SAVED_ID && silent) return;
   const { signal } = startLoad();
+  loadWorth(signal);
   if (!silent) resetTimeline();
+  if (state.topic === INSIGHT_ID) return loadInsight(signal, silent);
   try {
     let digest;
     if (state.topic === SAVED_ID) {
@@ -447,13 +446,11 @@ async function load(silent = false) {
   }
 }
 
-async function loadInsight(silent = false) {
-  const { signal } = startLoad();
+async function loadInsight(signal, silent) {
   if (state.day) {
     state.day = "";
     history.replaceState({}, "", address());
   }
-  if (!silent) resetTimeline();
   try {
     const needCatalog = state.personal && !state.topics.length;
     const [{ data: payload, etag }, catalog] = await Promise.all([
@@ -469,20 +466,13 @@ async function loadInsight(silent = false) {
       state.topics = catalog.topics;
       renderTabs();
     }
-    if (silent && etag && etag === state.insightEtag) {
-      state.historyLoading = false;
-      state.historyError = false;
-      state.historyDone = true;
-      setStatus("");
-      return;
-    }
-    state.insightEtag = etag;
-    state.insight = payload.insight;
     state.historyLoading = false;
     state.historyError = false;
     state.historyDone = true;
     setStatus("");
-    renderInsight(state.insight, silent);
+    if (silent && etag && etag === state.insightEtag) return;
+    state.insightEtag = etag;
+    renderInsight(payload.insight, silent);
   } catch (error) {
     if (error.name === "AbortError") return;
     if (!signal.aborted && !silent) setStatus(t().failed);
@@ -521,7 +511,6 @@ async function loadOlder() {
   // the loader stuck in its "loading" state.
   const timeline = state.timeline;
   state.historyLoading = true;
-  state.historyError = false;
   updateHistoryLoader();
   try {
     const payload = await fetchJson(pagePath(day), { signal: activeLoadController?.signal });
@@ -615,10 +604,9 @@ async function loadMoreItems(sentinel) {
 // already scrolled past; the page must not jump under them.
 function insertBefore(sentinel, nodes) {
   if (!nodes.length) return;
-  const before = sentinel.getBoundingClientRect().top;
+  const before = NATIVE_SCROLL_ANCHORING ? 0 : sentinel.getBoundingClientRect().top;
   sentinel.before(...nodes);
-  if (NATIVE_SCROLL_ANCHORING || before >= 0) return;
-  window.scrollBy(0, sentinel.getBoundingClientRect().top - before);
+  if (before < 0) window.scrollBy(0, sentinel.getBoundingClientRect().top - before);
 }
 
 function updateHistoryLoader() {
@@ -662,9 +650,7 @@ function renderTabs() {
   document.body.classList.toggle("travel-topic", state.topic === TRAVEL_TOPIC);
   document.body.classList.toggle("fun-topic", state.topic === FUN_TOPIC);
   renderTravelMap();
-  document.title = state.topic === INSIGHT_ID
-    ? `𝑵𝒆𝒘𝒔 · ${state.lang === "en" ? "XAI Daily" : "XAI 日报"}`
-    : TITLE;
+  document.title = state.topic === INSIGHT_ID ? `𝑵𝒆𝒘𝒔 · ${t().insightLabel}` : TITLE;
   // The bar comes with the page. Its switch opens this address in the other language, as the
   // server writes it (a page cached from before has none), and a signed-in reader's own topics
   // follow the site's tabs.
@@ -997,78 +983,99 @@ function sourceList(sources) {
   return list;
 }
 
-// 精选 opens ALL's latest day: the two articles at the top of 分享's list and of 调研's, then the
-// hottest of all the lists, ranked by the server as 热读, then the two at the top of 追踪's and 时代's.
-async function loadWorth() {
-  if (!worthShown()) {
+// Only ALL's latest day shows 精选. Like the daily, an unchanged response keeps its DOM.
+const worthWide = window.matchMedia("(min-width: 76rem)");
+
+async function loadWorth(signal) {
+  if (state.topic || state.day) {
     el.worth.hidden = true;
     return;
   }
   try {
-    const { articles, commentary } = await fetchJson("/articles/worth.json");
-    // A refresh that brings the same articles and lists leaves the cards as they are.
-    const same = el.worth.childElementCount && commentary === state.commentary
-      && JSON.stringify(articles) === JSON.stringify(state.worth);
-    state.worth = articles;
-    state.commentary = commentary;
-    if (same) el.worth.hidden = !worthShown() || !articles.length;
-    else renderWorth();
+    const { data, etag } = await fetchJson("/articles/worth.json", { signal, withEtag: true });
+    if (signal.aborted) return;
+    if (!etag || etag !== state.worthEtag) renderWorth(data);
+    state.worthEtag = etag;
+    el.worth.hidden = !data.articles.length;
   } catch { /* The feed reads the same without it. */ }
 }
 
-const worthShown = () => !state.topic && !state.day;
 // The name, among the page's words, of the list each kind of article is on.
 const WORTH_LISTS = { share: "articles", question: "research", film: "commentary", person: "people", event: "tracker", product: "reviews" };
 
-function renderWorth() {
-  el.worth.hidden = !worthShown() || !state.worth.length;
-  if (el.worth.hidden) return;
-  const lang = state.lang === "en" ? "?lang=en" : "";
-  const link = (text, path) => Object.assign(document.createElement("a"), { textContent: text, href: `${path}${lang}` });
+function worthLink(text, path) {
+  const href = state.lang === "en" ? `${path}?lang=en` : path;
+  return Object.assign(document.createElement("a"), { textContent: text, href });
+}
+
+function renderWorth({ articles, commentary }) {
   const heading = document.createElement("div");
   heading.className = "group-title";
   const title = document.createElement("h2");
   title.textContent = t().worth;
   const lists = document.createElement("p");
   lists.className = "muted small";
-  lists.append(link(t().articles, "/articles"), " · ", link(t().research, "/research"));
+  lists.append(worthLink(t().articles, "/articles"), " · ", worthLink(t().research, "/research"));
   // 解说's list is open while 影视 is.
-  if (state.commentary) lists.append(" · ", link(t().commentary, "/culture/commentary"));
-  lists.append(" · ", link(t().people, "/people"), " · ", link(t().tracker, "/tracker"), " · ", link(t().reviews, "/gadgets/reviews"));
+  if (commentary) lists.append(" · ", worthLink(t().commentary, "/culture/commentary"));
+  lists.append(" · ", worthLink(t().people, "/people"), " · ", worthLink(t().tracker, "/tracker"), " · ", worthLink(t().reviews, "/gadgets/reviews"));
   heading.append(title, lists);
   const cards = document.createElement("div");
   cards.className = "worth-cards";
-  cards.append(...state.worth.map((article) => {
-    const href = `/articles/${article.id}${lang}`;
-    const card = document.createElement("article");
-    card.className = "image-news-card worth-card";
-    // Without a cover the card is words alone, as the server-drawn cards are.
-    if (article.cover) {
-      const media = Object.assign(document.createElement("a"), { className: "image-news-media", href, tabIndex: -1 });
-      media.setAttribute("aria-hidden", "true");
-      media.append(Object.assign(new Image(article.width || undefined, article.height || undefined), {
-        src: article.cover, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer",
-      }));
-      card.append(media);
-    }
-    const meta = document.createElement("p");
-    meta.className = "item-meta";
-    meta.textContent = t()[WORTH_LISTS[article.kind]];
-    if (article.views > 0) {
-      const views = document.createElement("span");
-      views.className = "read-views";
-      views.innerHTML = EYE;
-      views.append(String(article.views));
-      meta.append(" · ", views);
-    }
-    const name = document.createElement("h3");
-    name.className = "item-title";
-    name.append(link(article.title, `/articles/${article.id}`));
-    card.append(meta, name);
-    if (!article.cover) card.append(Object.assign(document.createElement("p"), { className: "item-summary", textContent: article.excerpt }));
-    return card;
-  }));
-  el.worth.replaceChildren(heading, cards);
+  cards.id = "worthCards";
+  const more = button("", (event) => {
+    const firstNew = cards.childElementCount;
+    state.worthExpanded = !state.worthExpanded;
+    update();
+    if (!state.worthExpanded) more.scrollIntoView({ block: "nearest", behavior: "instant" });
+    else if (!event.detail) cards.children[firstNew]?.querySelector(".item-title a").focus();
+  }, "worth-more");
+  more.setAttribute("aria-controls", cards.id);
+
+  // Only create visible cards, so an unopened selection never requests its covers.
+  function update() {
+    const limit = worthWide.matches ? 6 : 4;
+    const count = state.worthExpanded ? articles.length : Math.min(limit, articles.length);
+    while (cards.childElementCount > count) cards.lastElementChild.remove();
+    for (let i = cards.childElementCount; i < count; i++) cards.append(worthCard(articles[i]));
+    more.hidden = articles.length <= limit;
+    if (more.hidden) return;
+    more.setAttribute("aria-expanded", String(state.worthExpanded));
+    more.textContent = state.worthExpanded ? t().lessFeatured : t().moreFeatured(articles.length - limit);
+  }
+  worthWide.onchange = update;
+  update();
+  el.worth.replaceChildren(heading, cards, more);
+}
+
+function worthCard(article) {
+  const link = worthLink(article.title, `/articles/${article.id}`);
+  const card = document.createElement("article");
+  card.className = "worth-card";
+  if (article.cover) {
+    const media = Object.assign(document.createElement("a"), { className: "image-news-media", href: link.href, tabIndex: -1 });
+    media.setAttribute("aria-hidden", "true");
+    media.append(Object.assign(new Image(article.width || undefined, article.height || undefined), {
+      alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", src: article.cover,
+    }));
+    card.append(media);
+  }
+  const meta = document.createElement("p");
+  meta.className = "item-meta";
+  meta.textContent = t()[WORTH_LISTS[article.kind]];
+  if (article.views > 0) {
+    const views = document.createElement("span");
+    views.className = "read-views";
+    views.innerHTML = EYE;
+    views.append(String(article.views));
+    meta.append(" · ", views);
+  }
+  const name = document.createElement("h3");
+  name.className = "item-title";
+  name.append(link);
+  card.append(meta, name);
+  if (!article.cover) card.append(Object.assign(document.createElement("p"), { className: "item-summary", textContent: article.excerpt }));
+  return card;
 }
 
 // The read counter's eye, as the server-rendered lists draw it.

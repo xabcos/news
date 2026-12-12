@@ -265,15 +265,14 @@ pub(crate) async fn limits_for_topic(state: &AppState, topic: &Topic) -> Result<
 /// fit the current plan remain runnable. Deleting one naturally promotes the
 /// next topic without another subscription-state column.
 pub(crate) async fn personal_topic_allowed(
-    state: &AppState,
+    db: &impl Db,
     topic: &Topic,
     max_topics: i64,
 ) -> Result<bool> {
     let Some(owner_user_id) = topic.owner_user_id else {
         return Ok(true);
     };
-    let position = state
-        .pool
+    let position = db
         .value::<i64>(
             "SELECT COUNT(*) FROM topics
              WHERE owner_user_id = $1

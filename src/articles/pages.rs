@@ -1250,7 +1250,7 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
     // The handbook's contents stand beside a chapter, whose address is its own.
     if let Some(chapter) = chapter {
         content = format!(
-            "<div class=handbook-layout>{}<div class=handbook-main>{content}</div></div>",
+            "<div class=handbook-layout>{}<div>{content}</div></div>",
             handbook::contents(&shown, chapter.key, en)
         );
     }

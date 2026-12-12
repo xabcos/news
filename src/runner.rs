@@ -159,9 +159,7 @@ async fn recover(state: &AppState) -> Result<()> {
 /// unscheduled.
 async fn reschedule(state: &AppState, topic: &Topic) -> Result<Topic> {
     let limits = topics::limits_for_topic(state, topic).await?;
-    if topic.owner_user_id.is_some()
-        && !topics::personal_topic_allowed(state, topic, limits.max_topics).await?
-    {
+    if !topics::personal_topic_allowed(&state.pool, topic, limits.max_topics).await? {
         // Keep the topic visible for a later upgrade, but remove its due slot
         // so the scheduler does not repeatedly attempt a downgraded topic.
         return state
@@ -186,7 +184,7 @@ async fn reschedule(state: &AppState, topic: &Topic) -> Result<Topic> {
             &schedule_topic,
             SystemTime::now(),
             topic.last_run_at,
-            today_runs(state, topic).await?,
+            today_runs(&state.pool, topic).await?,
             limits.min_interval_minutes,
         )),
         false => None,
@@ -230,22 +228,20 @@ pub(crate) async fn reschedule_or_defer(state: &AppState, topic: &Topic) -> Resu
     }
 }
 
-async fn today_runs(state: &AppState, topic: &Topic) -> Result<i64> {
+async fn today_runs(db: &impl Db, topic: &Topic) -> Result<i64> {
     let since = Day::today().start();
     if let Some(owner_user_id) = topic.owner_user_id {
-        state.pool.value(
+        db.value(
             "SELECT COUNT(*) FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
             &[&owner_user_id, &since],
         )
         .await
     } else {
-        state
-            .pool
-            .value(
-                "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
-                &[&topic.id, &since],
-            )
-            .await
+        db.value(
+            "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
+            &[&topic.id, &since],
+        )
+        .await
     }
 }
 
@@ -448,20 +444,10 @@ async fn register_run(
             daily_run_cap: topic.daily_run_cap.max(1),
         }
     };
-    if let Some(owner_user_id) = topic.owner_user_id {
-        let position = transaction
-            .value::<i64>(
-                "SELECT COUNT(*) FROM topics
-                 WHERE owner_user_id = $1
-                   AND (created_at < $2 OR (created_at = $2 AND id <= $3))",
-                &[&owner_user_id, &topic.created_at, &topic.id],
-            )
-            .await?;
-        if position > limits.max_topics {
-            return Err(AppError::Conflict(
-                "当前套餐只支持部分主题，请升级 Pro 或删除多余主题".into(),
-            ));
-        }
+    if !topics::personal_topic_allowed(&transaction, &topic, limits.max_topics).await? {
+        return Err(AppError::Conflict(
+            "当前套餐只支持部分主题，请升级 Pro 或删除多余主题".into(),
+        ));
     }
     let interval = topics::effective_run_delay_minutes(
         topic.interval_minutes,
@@ -482,22 +468,7 @@ async fn register_run(
             ));
         }
     }
-    let since = Day::today().start();
-    let runs_today = if let Some(owner_user_id) = topic.owner_user_id {
-        transaction.value::<i64>(
-            "SELECT COUNT(*) FROM runs JOIN topics ON topics.id = runs.topic_id WHERE topics.owner_user_id = $1 AND runs.started_at >= $2",
-            &[&owner_user_id, &since],
-        )
-        .await?
-    } else {
-        transaction
-            .value::<i64>(
-                "SELECT COUNT(*) FROM runs WHERE topic_id = $1 AND started_at >= $2",
-                &[&topic.id, &since],
-            )
-            .await?
-    };
-    if runs_today >= i64::from(limits.daily_run_cap) {
+    if today_runs(&transaction, &topic).await? >= i64::from(limits.daily_run_cap) {
         return Err(AppError::TooManyRequests("今日运行次数已达到上限".into()));
     }
     transaction.run(

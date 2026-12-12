@@ -559,14 +559,7 @@ async fn sitemap_page(
         }
     }
     for (id, time) in rows {
-        for en in [false, true] {
-            let _ = write!(
-                xml,
-                "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
-                escape(&absolute(&state, &localized(&format!("/reads/{id}"), en))),
-                clock::format_rfc3339(time)
-            );
-        }
+        crate::site::sitemap_entry(&mut xml, &state, &format!("/reads/{id}"), time);
     }
     xml.push_str("</urlset>");
     Ok(conditional(

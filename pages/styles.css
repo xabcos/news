@@ -167,6 +167,12 @@ p { margin-top: 0; }
 /* The source on GitHub, right of the language switch; phones keep the room for the tabs. */
 .tools :is(.source-link, .saved-link) { padding: .25rem .4rem; }
 .saved-link[aria-current="true"] { color: var(--primary-strong); }
+@media (max-width: 768px) {
+  .public .topbar { gap: .42rem; }
+  .topbar .brand span { display: none; }
+  .tab { padding-inline: .58rem; }
+  .topbar .tabs { mask-image: linear-gradient(to right, #000 calc(100% - 13px), transparent); }
+}
 @media (max-width: 560px) { .tools .source-link { display: none; } }
 
 .public .shell { max-width: 46rem; margin: 0 auto; padding: .75rem 1.25rem 3rem; }
@@ -303,26 +309,56 @@ p { margin-top: 0; }
 .day-divider h2 { margin: 0; font-size: 1rem; font-weight: 750; letter-spacing: .01em; }
 .day-block.day-heading-hidden > .group:first-of-type .group-title { margin-top: .5rem; }
 .day-block:not(:first-child) > .group:first-of-type .group-title { margin-top: .8rem; }
-/* 精选 opens ALL: picture cards four to a row, two on phones. */
-.worth-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; margin: 1rem 0 1.6rem; }
-.worth .group-title a { color: inherit; text-decoration: none; }
-.worth-card .item-meta { margin-top: .6rem; font-size: .75rem; }
-.worth-card .item-title { margin-top: .3rem; font-size: .95rem; line-height: 1.5; }
-.worth-card .item-title a { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-/* A card without a picture gives the picture's room to its title, four lines at most, and its
-   opening, which fills the row's height and fades where it ends. */
-.worth-card { display: flex; flex-direction: column; }
-.worth-card:not(:has(.image-news-media)) .item-title a { -webkit-line-clamp: 4; }
-.worth-card .item-summary { flex: 1 1 0; min-height: 0; overflow: hidden; margin-top: .45rem; color: var(--muted); font-size: .82rem; line-height: 1.65; mask-image: linear-gradient(#000 calc(100% - 2.5em), transparent); }
-@media (max-width: 768px) {
-  .worth-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
-  .worth-card .item-title a { -webkit-line-clamp: 3; }
+/* 精选 opens ALL with a single row on desktop and a short list on phones. */
+.worth .group-title { flex-wrap: wrap; gap: .25rem .75rem; }
+.worth .group-title a { color: inherit; text-decoration: none; white-space: nowrap; }
+.worth .group-title a:hover { color: var(--primary-strong); }
+.worth-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.2rem; margin: 1rem 0 .75rem; }
+.worth-card { min-width: 0; overflow-wrap: anywhere; }
+.worth-card .image-news-media { border-radius: .5rem; }
+.worth-card .item-meta { margin: .65rem 0 .25rem; font-size: .75rem; }
+.worth-card .item-title { margin: 0; font-size: .98rem; line-height: 1.43; }
+.worth-card .item-title a,
+.worth-card .item-summary { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.worth-card .item-summary { margin-top: .45rem; color: var(--muted); font-size: .82rem; }
+.worth-more:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  margin: 0 auto;
+  padding: .65rem 1rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: .8rem;
+  cursor: pointer;
 }
-/* On a wide screen 精选 opens the page as a band across the margins, six cards to a row. */
+.worth-more:hover { color: var(--primary-strong); }
+.worth-more::after {
+  content: "";
+  width: .4rem;
+  height: .4rem;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-.1rem) rotate(45deg);
+}
+.worth-more[aria-expanded="true"]::after { transform: translateY(.1rem) rotate(225deg); }
+@media (max-width: 768px) {
+  .worth-cards { display: block; margin: 0; }
+  .worth-card { padding: .77rem 0; border-bottom: 1px solid var(--line); }
+  .worth-card:has(.image-news-media) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 5.5rem;
+    column-gap: .88rem;
+  }
+  .worth-card .image-news-media { grid-area: 1 / 2 / 3; align-self: center; aspect-ratio: 1.45; }
+  .worth-card .item-meta { align-self: end; margin-top: 0; font-size: .73rem; }
+  .worth-card .item-summary { -webkit-line-clamp: 2; }
+}
 @media (min-width: 76rem) {
   .worth { --band: min(86rem, 100vw - 6rem); width: var(--band); margin-left: calc((100% - var(--band)) / 2); }
   .worth-cards { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .worth-card .item-title a { -webkit-line-clamp: 3; }
 }
 /* Read counts and list pages, shared by Reads, 分享 and 解说. */
 .read-views { display: inline-flex; align-items: center; vertical-align: middle; gap: .3rem; white-space: nowrap; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
@@ -377,6 +413,8 @@ p { margin-top: 0; }
 .item-title a { text-decoration: none; }
 .item-title a:hover { color: var(--primary); text-decoration: underline; text-underline-offset: .15em; }
 .item-summary { margin: 0; color: color-mix(in srgb, var(--text) 82%, var(--muted)); font-size: .95rem; line-height: 1.65; }
+.day-block .item:not(.image-news-card) > .item-title { margin-bottom: .45rem; line-height: 1.45; }
+.day-block .item:not(.image-news-card) > .item-summary { color: color-mix(in srgb, var(--text) 72%, var(--muted)); }
 .item-tags { display: flex; flex-wrap: wrap; gap: .25rem .65rem; margin-top: .55rem; }
 .tag { color: var(--muted); font-size: .72rem; }
 /* On a wide screen a story's source and time hang in the left margin and its tags in the
@@ -465,23 +503,21 @@ p { margin-top: 0; }
 /* ---------- visual news (𝐏) ---------- */
 
 .image-news-card { padding: 0 0 .85rem; overflow: hidden; }
-.image-news-card .image-news-media {
+.image-news-media {
   display: block;
   overflow: hidden;
   aspect-ratio: 16 / 10;
   background: var(--surface-soft);
 }
-.image-news-card .image-news-media img {
+.image-news-media img, .photo-media img, .postcard-media img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition: transform .25s ease;
+  transition: transform .35s ease;
 }
-.image-news-card .image-news-media:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: -2px;
-}
+.image-news-media img { transition-duration: .25s; }
+:is(.image-news-media, .photo-media, .postcard-media):focus-visible { outline-offset: -2px; }
 .image-news-card .item-meta,
 .image-news-card .item-title,
 .image-news-card .item-summary,
@@ -504,9 +540,9 @@ p { margin-top: 0; }
 .fun-card .image-news-media img { height: auto; }
 
 @media (hover: hover) {
-  .image-news-card { transition: transform .2s ease, box-shadow .2s ease; }
-  .image-news-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-small), 0 0 0 1px var(--line-strong); }
-  .image-news-card .image-news-media:hover img { transform: scale(1.03); }
+  .image-news-card, .postcard { transition: transform .2s ease, box-shadow .2s ease; }
+  .image-news-card:hover, .postcard:hover { transform: translateY(-2px); box-shadow: var(--shadow-small), 0 0 0 1px var(--line-strong); }
+  :is(.image-news-media, .photo-media, .postcard-media):hover img { transform: scale(1.03); }
   .fun-card .image-news-media:hover img { transform: none; }
 }
 
@@ -553,14 +589,6 @@ p { margin-top: 0; }
   background: var(--surface-soft);
 }
 .photo-media { display: block; aspect-ratio: var(--ratio); }
-.photo-media img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  transition: transform .35s ease;
-}
-.photo-media:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .photo-badge {
   position: absolute;
   top: .45rem;
@@ -600,7 +628,6 @@ p { margin-top: 0; }
 }
 .photo-publish[aria-pressed="true"] { opacity: .1; }
 .photo:focus-within .photo-publish { opacity: 1; }
-.photo-publish:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 @media (hover: hover) {
   .photo:hover .photo-publish { opacity: 1; }
 }
@@ -628,7 +655,6 @@ p { margin-top: 0; }
 .photo:focus-within .photo-caption { opacity: 1; }
 @media (hover: hover) {
   .photo:hover .photo-caption { opacity: 1; }
-  .photo-media:hover img { transform: scale(1.03); }
 }
 @media (max-width: 560px) {
   .photo-group,
@@ -669,14 +695,6 @@ p { margin-top: 0; }
   aspect-ratio: var(--ratio, 1.333);
   background: var(--surface-soft);
 }
-.postcard-media img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  transition: transform .35s ease;
-}
-.postcard-media:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .postcard-count {
   position: absolute;
   top: .5rem;
@@ -734,11 +752,6 @@ p { margin-top: 0; }
 .postcard-place:hover,
 .postcard-meta a:hover,
 .postcard-more:hover { color: var(--primary-strong); text-decoration: underline; text-underline-offset: .15em; }
-@media (hover: hover) {
-  .postcard { transition: transform .2s ease, box-shadow .2s ease; }
-  .postcard:hover { transform: translateY(-2px); box-shadow: var(--shadow-small), 0 0 0 1px var(--line-strong); }
-  .postcard-media:hover img { transform: scale(1.03); }
-}
 /* In ALL the postcards share the reading column with the news, so they stay small. */
 .public:not(.travel-topic) .postcard-group > .postcards { --tile: 13rem; --postcard-gap: .75rem; }
 @media (min-width: 769px) {
@@ -839,7 +852,7 @@ p { margin-top: 0; }
 .travel-pin:focus-visible .travel-pin-label { opacity: 1; transform: translate(-50%, 0); }
 @media (max-width: 560px) {
   .travel-pin { width: .55rem; height: .55rem; margin: -.275rem 0 0 -.275rem; border-width: 1.5px; }
-  .travel-pin.is-past { width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; border-width: 1px; }
+  .travel-pin.is-past { width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; }
 }
 
 /* The viewer: the photograph beside its story; stacked on narrow screens. */

@@ -27,7 +27,7 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// What every public page loads, with the versions that refresh caches.
-const STYLES: &str = "/styles.css?v=found";
+const STYLES: &str = "/styles.css?v=featured";
 const PUBLIC_SCRIPT: &str = "/public.js?v=14";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
@@ -119,7 +119,7 @@ async fn home(
   <script src="{STATS_SCRIPT}" data-track-url="{track_url}" defer></script>
   <script src="{PUBLIC_SCRIPT}" defer></script>
   <script src="/travel.js?v=13" defer></script>
-  <script src="/app.js?v=64" defer></script>
+  <script src="/app.js?v=65" defer></script>
   <!-- async: a slow third-party banner must not hold back DOMContentLoaded, which starts app.js. -->
   <script src="https://broadcast.xairouter.com/embed.js" async></script>
 </body>
@@ -439,6 +439,19 @@ pub(crate) fn absolute(state: &AppState, path: &str) -> String {
         state.config.public_base_url.as_str().trim_end_matches('/'),
         path
     )
+}
+
+/// Both language versions of a public detail page share its last modification time.
+pub(crate) fn sitemap_entry(xml: &mut String, state: &AppState, path: &str, at: SystemTime) {
+    let url = absolute(state, path);
+    let changed = clock::format_rfc3339(at);
+    for location in [&url, &localized(&url, true)] {
+        let _ = write!(
+            xml,
+            "<url><loc>{}</loc><lastmod>{changed}</lastmod></url>",
+            escape(location)
+        );
+    }
 }
 
 pub(crate) fn escape(value: &str) -> String {

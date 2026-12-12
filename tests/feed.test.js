@@ -8,30 +8,45 @@ const script = readFileSync(require.resolve("../pages/app.js"), "utf8");
 const digest = { day: "2026-09-02", topics: [] };
 const archive = { days: [{ day: digest.day }, { day: "2026-09-01" }] };
 
+function element() {
+  return {
+    children: [],
+    get childElementCount() { return this.children.length; },
+    get lastElementChild() { return { remove: () => this.children.pop() }; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    setAttribute(name, value) { this[name] = value; },
+    addEventListener(name, listener) { this[name] = listener; },
+    querySelector() {},
+    scrollIntoView() {},
+  };
+}
+
 // Control the order of the network replies, including one that finishes after navigation.
 function page(role = "") {
   const requests = [];
   const loader = {
     replaceChildren() { this.retry = null; },
-    append(message, space, retry) { this.retry = retry; },
+    append(message, space, retry) { this.retry = retry.click; },
   };
   const document = {
     cookie: role,
-    querySelector: (name) => name === "#loadMore" ? loader : { querySelector() {}, append() {} },
+    querySelector: (name) => name === "#loadMore" ? loader : element(),
+    createElement: element,
     addEventListener() {},
     documentElement: { scrollHeight: 2000 },
   };
   const app = runInNewContext(`${script}
+    const featured = loadWorth;
     loadWorth = clearDigest = renderTabs = renderDayBlock = () => {};
     setStatus = (text) => { if (text) throw new Error(text); };
-    button = (_, click) => click;
     render = () => { drawn.push(state.timeline[0].day); updateHistoryLoader(); };
     fetchJson = request;
-    ({ state, load, loadOlder, pagePath, drawn })
+    ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide })
   `, {
     document, AbortController, URLSearchParams, IntersectionObserver: class {},
     location: { search: "", pathname: "/" }, history: { replaceState() {} },
-    window: { innerHeight: 500, scrollY: 0, setTimeout() {} }, drawn: [],
+    window: { innerHeight: 500, scrollY: 0, setTimeout() {}, matchMedia: () => ({ matches: false }) }, drawn: [],
     PublicPage: {
       role: () => document.cookie,
       readPath: (path) => document.cookie === "admin" ? "/api/admin/preview" + path : path,
@@ -42,6 +57,55 @@ function page(role = "") {
   });
   return { ...app, requests, loader };
 }
+
+test("featured articles expand locally, keep their DOM on refresh and adapt to the viewport", async () => {
+  const { requests, featured, worth, worthWide } = page();
+  const articles = Array.from({ length: 12 }, (_, id) => ({ id, title: String(id), kind: "share" }));
+  const refresh = async () => {
+    const ready = featured(new AbortController().signal);
+    requests.at(-1).resolve({ data: { articles }, etag: "same" });
+    await ready;
+  };
+  await refresh();
+  const [, cards, more] = worth.children;
+  assert.equal(cards.childElementCount, 4);
+  assert.equal(more.textContent, "展开其余 8 篇");
+  more.click({ detail: 1 });
+  assert.equal(cards.childElementCount, 12);
+  assert.equal(more["aria-expanded"], "true");
+  assert.equal(requests.length, 1);
+  await refresh();
+  assert.equal(worth.children[1], cards);
+  worthWide.matches = true;
+  worthWide.onchange();
+  assert.equal(cards.childElementCount, 12);
+  more.click({ detail: 1 });
+  assert.equal(cards.childElementCount, 6);
+  assert.equal(more.textContent, "展开其余 6 篇");
+  assert.equal(more["aria-expanded"], "false");
+  worthWide.matches = false;
+  worthWide.onchange();
+  assert.equal(cards.childElementCount, 4);
+});
+
+test("late featured replies stay hidden after navigation and short lists need no toggle", async () => {
+  const { state, requests, featured, worth } = page();
+  const previous = new AbortController();
+  const ready = featured(previous.signal);
+  previous.abort();
+  state.topic = "x";
+  await featured(new AbortController().signal);
+  const reply = { data: { articles: [{ id: "one", kind: "share" }] }, etag: "v1" };
+  requests[0].resolve(reply);
+  await ready;
+  assert.equal(worth.hidden, true);
+  state.topic = "";
+  const back = featured(new AbortController().signal);
+  requests[1].resolve(reply);
+  await back;
+  assert.equal(worth.hidden, false);
+  assert.equal(worth.children[2].hidden, true);
+});
 
 test("news renders before the archive, and retry only fetches the archive", async () => {
   const { load, state, requests, drawn, loader } = page();

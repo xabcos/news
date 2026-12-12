@@ -9,7 +9,7 @@ use super::{
     guide::{Entry, Guide},
 };
 use crate::{
-    clock::{self, Day},
+    clock::Day,
     db::{Db, QueryBuilder, row},
     digest::{Rendered, conditional},
     error::{AppError, Result},
@@ -596,17 +596,7 @@ async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     };
     let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">".to_owned();
     for (slug, time) in rows {
-        for en in [false, true] {
-            let _ = write!(
-                xml,
-                "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
-                escape(&absolute(
-                    &state,
-                    &localized(&format!("/travel/{slug}"), en)
-                )),
-                clock::format_rfc3339(time)
-            );
-        }
+        crate::site::sitemap_entry(&mut xml, &state, &format!("/travel/{slug}"), time);
     }
     xml.push_str("</urlset>");
     Ok(conditional(

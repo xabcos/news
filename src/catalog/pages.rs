@@ -1210,17 +1210,12 @@ async fn sitemap(
         &[&section.topics()]).await?;
     let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">".to_owned();
     for (topic, slug, at) in rows {
-        for en in [false, true] {
-            let _ = write!(
-                xml,
-                "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
-                escape(&absolute(
-                    &state,
-                    &localized(&format!("/{}/{topic}/{slug}", section.path()), en)
-                )),
-                clock::format_rfc3339(at)
-            );
-        }
+        crate::site::sitemap_entry(
+            &mut xml,
+            &state,
+            &format!("/{}/{topic}/{slug}", section.path()),
+            at,
+        );
     }
     xml.push_str("</urlset>");
     Ok(conditional(
