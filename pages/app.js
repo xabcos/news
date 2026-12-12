@@ -83,6 +83,7 @@ const state = {
   q: initial.get("q") || "",
   topics: [],
   days: [],
+  archiveError: false,
   // One digest per loaded day; navigation/reload starts a fresh, bounded timeline.
   timeline: [],
   insight: null,
@@ -97,7 +98,6 @@ const state = {
   historyDone: false,
   // Items first collected after the previous visit get a NEW mark.
   lastVisit: lastVisit || Date.now(),
-  epoch: 0,
 };
 
 const el = {
@@ -253,8 +253,8 @@ function search(extra = {}) {
   return query ? `?${query}` : "";
 }
 
-function firstPageLimit() {
-  return state.topic ? PAGE_LIMIT : ALL_PAGE_LIMIT;
+function pageLimit(topic = state.topic) {
+  return topic ? PAGE_LIMIT : ALL_PAGE_LIMIT;
 }
 
 function catalogPath() {
@@ -264,16 +264,20 @@ function catalogPath() {
   return PublicPage.readPath(`/days?${params}`);
 }
 
-function dayPath(day) {
-  const params = new URLSearchParams({ day, limit: String(firstPageLimit()) });
-  if (state.topic) params.set("topic", state.topic);
-  return `${state.personal ? "/api/me/feed" : PublicPage.readPath("/digest")}?${params}`;
-}
-
-function pagePath(day, topic, after) {
+// History and group continuations need only the digest. Only topics the account's
+// catalogue explicitly marks public can use the shared cache.
+function pagePath(day, topic = state.topic, after) {
   if (topic === SAVED_ID) return `/api/me/bookmarks?${new URLSearchParams({ after, q: state.q })}`;
-  const params = new URLSearchParams({ topic, day, limit: String(PAGE_LIMIT), after });
-  return `${state.personal ? "/api/me/feed" : PublicPage.readPath("/digest")}?${params}`;
+  const params = new URLSearchParams();
+  if (topic) params.set("topic", topic);
+  params.set("day", day);
+  params.set("limit", String(pageLimit(topic)));
+  if (after) params.set("after", after);
+  if (state.personal && !state.topics.some((entry) => entry.id === topic && entry.own === false)) {
+    params.set("compact", "true");
+    return `/api/me/feed?${params}`;
+  }
+  return PublicPage.readPath(`/digest?${params}`);
 }
 
 // A background refresh trusts the server's feed revision. An unchanged group keeps its
@@ -318,56 +322,91 @@ function clearDigest() {
   el.shell.classList.add("is-loading");
 }
 
+function resetTimeline() {
+  state.timeline = [];
+  state.days = [];
+  state.archiveError = false;
+  state.historyLoading = false;
+  state.historyError = false;
+  state.historyDone = true;
+  clearDigest();
+  updateHistoryLoader();
+  setStatus("");
+}
+
+// The archive only controls scrolling to earlier days. It can arrive before the
+// first digest or after it has been drawn. A refresh can keep a usable archive.
+async function loadArchive(signal) {
+  try {
+    const archive = await fetchJson(catalogPath(), { signal });
+    if (signal.aborted) return;
+    state.days = archive.days.map((entry) => entry.day);
+    state.archiveError = false;
+  } catch (error) {
+    if (signal.aborted || error.name === "AbortError") return;
+    if (expiredSession(error)) return loadPublic();
+    if (state.days.length) return;
+    state.archiveError = true;
+  }
+  if (state.timeline.length) {
+    updateHistoryBoundary();
+    updateHistoryLoader();
+    maybeLoadOlder();
+  }
+}
+
+function expiredSession(error) {
+  return (state.personal || viewerRole() === "admin") && [401, 403].includes(error.status);
+}
+
+function loadPublic() {
+  clearViewerRole();
+  state.personal = false;
+  state.topic = "";
+  state.day = "";
+  state.topics = [];
+  history.replaceState({}, "", address());
+  renderTabs();
+  return load();
+}
+
 async function load(silent = false) {
   loadWorth();
   if (state.topic === INSIGHT_ID) return loadInsight(silent);
   // 收藏 changes only by its reader's hand, so nothing refreshes it behind them.
   if (state.topic === SAVED_ID && silent) return;
-  const controller = startLoad();
-  const { signal } = controller;
-  const epoch = ++state.epoch;
-  if (!silent) {
-    state.timeline = [];
-    state.historyLoading = false;
-    state.historyError = false;
-    state.historyDone = false;
-    clearDigest();
-    updateHistoryLoader();
-    setStatus("");
-  }
+  const { signal } = startLoad();
+  if (!silent) resetTimeline();
   try {
     let digest;
-    let days;
     if (state.topic === SAVED_ID) {
       // Nobody signed in keeps none. What waited in this browser is kept first, and a reader
       // who arrives here brings their own tabs, as on the daily.
       await PublicPage.bookmarksKnown;
+      if (signal.aborted) return;
       const [kept, catalog] = await Promise.all([
         viewerRole() ? fetchJson(`/api/me/bookmarks?${new URLSearchParams({ q: state.q })}`, { signal }) : { topics: [] },
         state.personal && !state.topics.length ? personalCatalog(signal) : null,
       ]);
-      if (catalog?.topics && epoch === state.epoch) state.topics = catalog.topics;
+      if (signal.aborted) return;
+      if (catalog?.topics) state.topics = catalog.topics;
       digest = kept;
-      days = [];
     } else if (state.personal) {
-      const payload = await fetchJson(`/api/me/feed${search({ limit: firstPageLimit() })}`, { signal });
+      const payload = await fetchJson(`/api/me/feed${search({ limit: pageLimit() })}`, { signal });
+      if (signal.aborted) return;
       digest = payload.digest;
-      days = payload.days;
-      if (epoch === state.epoch) state.topics = payload.topics;
+      state.days = payload.days.map((entry) => entry.day);
+      state.topics = payload.topics;
     } else {
-      const [data, archive] = await Promise.all([
-        fetchJson(PublicPage.readPath(`/digest${search({ limit: firstPageLimit() })}`), { signal }),
-        fetchJson(catalogPath(), { signal }),
-      ]);
-      digest = data;
-      days = archive.days;
+      const news = fetchJson(PublicPage.readPath(`/digest${search({ limit: pageLimit() })}`), { signal });
+      loadArchive(signal);
+      digest = await news;
+      if (signal.aborted) return;
     }
-    if (epoch !== state.epoch) return;
     const current = state.timeline[0];
     if (silent && current && digest.day === current.day) {
       digest = refreshGroups(digest, current);
     }
-    state.days = days.map((entry) => entry.day);
     if (state.personal) renderTabs();
     // A background refresh only repaints when something actually changed.
     if (silent
@@ -391,25 +430,12 @@ async function load(silent = false) {
     setStatus("");
     render(silent, window.scrollY, { latestOnly: silent && current?.day === digest.day });
   } catch (error) {
-    if (error.name === "AbortError") return;
-    // If a session expires while the page is open, switch back to the public feed
-    // instead of leaving a private page permanently stuck on an auth error.
-    if ((state.personal || viewerRole() === "admin") && [401, 403].includes(error.status) && epoch === state.epoch) {
-      clearViewerRole();
-      state.personal = false;
-      state.topic = "";
-      state.day = "";
-      state.topics = [];
-      state.days = [];
-      history.replaceState({}, "", address());
-      renderTabs();
-      await load();
-      return;
-    }
+    if (signal.aborted || error.name === "AbortError") return;
+    if (expiredSession(error)) return loadPublic();
     // A link can still contain a topic outside this account's visible catalogue (for
     // example, another user's private topic). Drop that selector instead of leaving the
     // page on a confusing 404.
-    if (state.personal && error.status === 404 && state.topic && epoch === state.epoch) {
+    if (state.personal && error.status === 404 && state.topic) {
       state.topic = "";
       state.day = "";
       history.replaceState({}, "", address());
@@ -417,35 +443,24 @@ async function load(silent = false) {
       await load();
       return;
     }
-    if (epoch === state.epoch && !silent) setStatus(t().failed);
+    if (!silent) setStatus(t().failed);
   }
 }
 
 async function loadInsight(silent = false) {
-  const controller = startLoad();
-  const { signal } = controller;
-  const epoch = ++state.epoch;
+  const { signal } = startLoad();
   if (state.day) {
     state.day = "";
     history.replaceState({}, "", address());
   }
-  if (!silent) {
-    state.timeline = [];
-    state.days = [];
-    state.historyLoading = false;
-    state.historyError = false;
-    state.historyDone = true;
-    clearDigest();
-    updateHistoryLoader();
-    setStatus("");
-  }
+  if (!silent) resetTimeline();
   try {
     const needCatalog = state.personal && !state.topics.length;
     const [{ data: payload, etag }, catalog] = await Promise.all([
       fetchJson("/insight", { signal, withEtag: true }),
       needCatalog ? personalCatalog(signal) : null,
     ]);
-    if (epoch !== state.epoch) return;
+    if (signal.aborted) return;
     if (catalog?.expired) {
       clearViewerRole();
       state.personal = false;
@@ -470,7 +485,7 @@ async function loadInsight(silent = false) {
     renderInsight(state.insight, silent);
   } catch (error) {
     if (error.name === "AbortError") return;
-    if (epoch === state.epoch && !silent) setStatus(t().failed);
+    if (!signal.aborted && !silent) setStatus(t().failed);
   }
 }
 
@@ -502,17 +517,16 @@ async function loadOlder() {
     return;
   }
   // A five-minute refresh may replace today's digest while this request is in flight.
-  // Keep the request attached to this timeline, rather than the main-load epoch, so a
-  // harmless refresh cannot leave the loader stuck in its "loading" state.
+  // Keep the request attached to this timeline so a harmless refresh cannot leave
+  // the loader stuck in its "loading" state.
   const timeline = state.timeline;
-  const personal = state.personal;
   state.historyLoading = true;
   state.historyError = false;
   updateHistoryLoader();
   try {
-    const payload = await fetchJson(dayPath(day), { signal: activeLoadController?.signal });
+    const payload = await fetchJson(pagePath(day), { signal: activeLoadController?.signal });
     if (timeline !== state.timeline) return;
-    const digest = personal ? payload.digest : payload;
+    const digest = payload.digest || payload;
     if (!digest?.day || state.timeline.some((entry) => entry.day === digest.day)) {
       state.historyDone = true;
       return;
@@ -609,8 +623,13 @@ function insertBefore(sentinel, nodes) {
 
 function updateHistoryLoader() {
   el.loadMore.replaceChildren();
-  if (state.historyError) {
+  if (state.archiveError || state.historyError) {
     el.loadMore.append(t().failed, " ", button(t().retry, () => {
+      if (state.archiveError) {
+        state.archiveError = false;
+        updateHistoryLoader();
+        return loadArchive(activeLoadController.signal);
+      }
       state.historyError = false;
       loadOlder();
     }, "button button-quiet button-small"));

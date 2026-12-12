@@ -30,6 +30,7 @@ audit:
 	cargo audit
 
 js-check:
+	@node --test tests/feed.test.js
 	@for file in pages/*.js pages/me/*.js; do node --check "$$file" || exit; done
 
 compose-check:

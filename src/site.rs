@@ -3,7 +3,7 @@
 use crate::{
     catalog::Section,
     clock,
-    db::QueryBuilder,
+    db::{Db, FromRow, QueryBuilder},
     digest::{Rendered, TopicMeta, conditional},
     error::{AppError, Result},
     reading::Reader,
@@ -119,7 +119,7 @@ async fn home(
   <script src="{STATS_SCRIPT}" data-track-url="{track_url}" defer></script>
   <script src="{PUBLIC_SCRIPT}" defer></script>
   <script src="/travel.js?v=13" defer></script>
-  <script src="/app.js?v=63" defer></script>
+  <script src="/app.js?v=64" defer></script>
   <!-- async: a slow third-party banner must not hold back DOMContentLoaded, which starts app.js. -->
   <script src="https://broadcast.xairouter.com/embed.js" async></script>
 </body>
@@ -272,6 +272,68 @@ pub(crate) fn containing(words: &str) -> String {
     )
 }
 
+pub(crate) fn page_number(page: Option<u32>) -> Result<u32> {
+    match page.unwrap_or(1) {
+        page @ 1..=100_000 => Ok(page),
+        _ => Err(AppError::NotFound("页面不存在".into())),
+    }
+}
+
+/// Articles and Reads use the same 24-card pages. One extra row tells the scrolling
+/// list whether to ask for another page. Popular cards only have a first page.
+pub(crate) async fn card_page<T: FromRow>(
+    state: &AppState,
+    mut query: QueryBuilder<'_>,
+    page: u32,
+    hot: bool,
+) -> Result<(Vec<T>, bool)> {
+    const SIZE: i64 = 24;
+    if hot && page != 1 {
+        return Err(AppError::NotFound("页面不存在".into()));
+    }
+    query
+        .push(" LIMIT ")
+        .push_bind(if hot { SIZE } else { SIZE + 1 })
+        .push(" OFFSET ")
+        .push_bind(i64::from(page - 1) * SIZE);
+    let mut rows = state.pool.all(query.sql(), &query.params()).await?;
+    if page > 1 && rows.is_empty() {
+        return Err(AppError::NotFound("页面不存在".into()));
+    }
+    let more = rows.len() > SIZE as usize;
+    rows.truncate(SIZE as usize);
+    Ok((rows, more))
+}
+
+/// Only a search spanning more than one page needs a separate count on its first page.
+pub(crate) async fn search_heading(
+    words: &str,
+    en: bool,
+    page: u32,
+    rows: usize,
+    more: bool,
+    count: impl Future<Output = Result<i64>>,
+) -> Result<Option<String>> {
+    if words.is_empty() {
+        return Ok(None);
+    }
+    let words = escape(words);
+    Ok(Some(if page > 1 {
+        if en {
+            format!("Results for “{words}”")
+        } else {
+            format!("「{words}」的搜索结果")
+        }
+    } else {
+        let found = if more { count.await? } else { rows as i64 };
+        if en {
+            format!("Results for “{words}”: {found}")
+        } else {
+            format!("「{words}」找到 {found} 篇")
+        }
+    }))
+}
+
 /// A search box sending its words to `action` as `q`, in the page's language.
 pub(crate) fn search_box(class: &str, action: &str, words: &str, hint: &str, en: bool) -> String {
     format!(
@@ -318,7 +380,8 @@ pub(crate) fn listing(path: &str, page: u32, en: bool, by: Option<i64>, words: &
         &if query.is_empty() {
             path.into()
         } else {
-            format!("{path}?{query}")
+            let separator = if path.contains('?') { '&' } else { '?' };
+            format!("{path}{separator}{query}")
         },
         en,
     )
@@ -335,21 +398,35 @@ pub(crate) fn pagination(
     words: &str,
     older: &str,
 ) -> String {
+    page_links(
+        page,
+        more,
+        |page| listing(path, page, en, by, words),
+        choose(en, "上一页", "Newer"),
+        choose(en, "继续阅读", older),
+    )
+}
+
+pub(crate) fn page_links(
+    page: u32,
+    more: bool,
+    address: impl Fn(u32) -> String,
+    previous: &str,
+    next: &str,
+) -> String {
     let mut nav = "<nav class=reads-pagination aria-label=Pagination>".to_owned();
     if page > 1 {
         let _ = write!(
             nav,
-            "<a rel=prev href=\"{}\">{}</a>",
-            escape(&listing(path, page - 1, en, by, words)),
-            choose(en, "上一页", "Newer")
+            "<a rel=prev href=\"{}\">{previous}</a>",
+            escape(&address(page - 1)),
         );
     }
     if more {
         let _ = write!(
             nav,
-            "<a rel=next href=\"{}\">{}</a>",
-            escape(&listing(path, page + 1, en, by, words)),
-            choose(en, "继续阅读", older)
+            "<a rel=next href=\"{}\">{next}</a>",
+            escape(&address(page + 1)),
         );
     }
     nav.push_str("</nav>");
@@ -929,8 +1006,39 @@ fn back_to_top(en: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TopicMeta, headline, markdown, parsed, preloads, tabs};
+    use super::{TopicMeta, headline, markdown, parsed, preloads, search_heading, tabs};
     use pulldown_cmark::{Options, Parser};
+
+    #[tokio::test]
+    async fn only_the_first_page_of_a_long_search_asks_for_a_count() {
+        let unexpected = || async { panic!("unnecessary COUNT") };
+        for rows in [0, 1, 24] {
+            let heading = search_heading("A&B", false, 1, rows, false, unexpected())
+                .await
+                .unwrap();
+            assert_eq!(heading, Some(format!("「A&amp;B」找到 {rows} 篇")));
+        }
+        assert_eq!(
+            search_heading("test", true, 1, 24, true, async { Ok(50) })
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Results for “test”: 50"),
+        );
+        assert_eq!(
+            search_heading("test", true, 2, 24, true, unexpected())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Results for “test”"),
+        );
+        assert_eq!(
+            search_heading("", true, 1, 24, true, unexpected())
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     fn topic(id: &str, name: &str, name_en: &str, sort_weight: i32) -> TopicMeta {
         TopicMeta {

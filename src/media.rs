@@ -38,7 +38,7 @@ pub(crate) const RENEW_BEFORE: Duration = Duration::from_hours(6);
 const RENEW_DAYS: i32 = 7;
 /// How long one batch of image jobs may take: an image model draws a picture in half a minute,
 /// and a slow origin still gets room.
-const IMAGE_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const IMAGE_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Image transfers under way at once, across every job. Each holds at most
 /// `NEWS_IMAGE_MAX_BYTES` (8 MB by default), so even a full burst stays near half a gigabyte,
 /// and a batch of slow drawings leaves the news pictures room.
@@ -86,7 +86,20 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let deadline = Instant::now() + IMAGE_BATCH_TIMEOUT;
+    batch_until(state, jobs, Instant::now() + IMAGE_BATCH_TIMEOUT).await
+}
+
+/// Successive rounds of the same job share their deadline and keep any completed results.
+pub(crate) async fn batch_until<J, F, T>(
+    state: &AppState,
+    jobs: impl IntoIterator<Item = J>,
+    deadline: Instant,
+) -> Vec<T>
+where
+    J: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let mut tasks = JoinSet::new();
     for job in jobs {
         let slots = Arc::clone(&state.image_slots);
@@ -113,6 +126,10 @@ where
     done
 }
 
+fn original(image: &NewsImage) -> &str {
+    image.origin_url.as_deref().unwrap_or(&image.url)
+}
+
 /// One transfer per origin, preserving each story's caption and attribution. Images still
 /// unfinished at the batch deadline become None.
 pub(crate) async fn mirror_images(state: &AppState, images: &mut [Option<NewsImage>]) {
@@ -122,11 +139,12 @@ pub(crate) async fn mirror_images(state: &AppState, images: &mut [Option<NewsIma
         let Some(image) = slot.take().and_then(NewsImage::validated) else {
             continue;
         };
-        let origin = image.origin_url.as_ref().unwrap_or(&image.url).clone();
-        let group = *origins.entry(origin).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
+        let group = *origins
+            .entry(original(&image).to_owned())
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
         groups[group].push((index, image));
     }
     let mut jobs = Vec::new();
@@ -173,10 +191,7 @@ fn share(images: &mut [Option<NewsImage>], group: Vec<(usize, NewsImage)>, mirro
 }
 
 async fn transfer_image(state: &AppState, mut image: NewsImage) -> Option<NewsImage> {
-    let origin = image
-        .origin_url
-        .clone()
-        .unwrap_or_else(|| image.url.clone());
+    let origin = original(&image).to_owned();
     let (bytes, content_type) = download_image(
         state,
         &origin,
@@ -198,13 +213,15 @@ async fn transfer_image(state: &AppState, mut image: NewsImage) -> Option<NewsIm
 /// Shared storage transport. Callers validate source bytes for their own use case.
 pub(crate) async fn upload_image(
     state: &AppState,
-    bytes: Vec<u8>,
+    bytes: impl Into<bytes::Bytes>,
     content_type: &str,
 ) -> Option<UploadResponse> {
     let base_url = &state.config.tmpfile_base_url;
     let extension = extension_for(content_type);
     let filename = format!("news-{}.{}", Uuid::new_v4(), extension);
-    let part = match Part::bytes(bytes)
+    let bytes = bytes.into();
+    let length = bytes.len() as u64;
+    let part = match Part::stream_with_length(bytes, length)
         .file_name(filename)
         .mime_str(content_type)
     {
@@ -643,30 +660,75 @@ fn extension_for(content_type: &str) -> &'static str {
     }
 }
 
+/// A fresh story image can supply a copy for an expiring card, cover or briefing. Only
+/// fetch matching copies, one per origin, outside the limit on images due for renewal.
+async fn renew_images(
+    state: &AppState,
+    images: &mut Vec<Option<NewsImage>>,
+    keep_from: Day,
+    renew_at: SystemTime,
+    prefix: &str,
+) -> Result<()> {
+    let origins = images
+        .iter()
+        .flatten()
+        .filter(|image| !is_fresh_tmpfile_url(state, image))
+        .map(original)
+        .collect::<Vec<_>>();
+    if origins.is_empty() {
+        return Ok(());
+    }
+    let copies = state.pool.values::<Value>(
+        "SELECT DISTINCT ON (COALESCE(i.image->>'origin_url', i.image->>'url')) i.image
+         FROM items i JOIN topics t ON t.id = i.topic_id
+         WHERE i.image IS NOT NULL AND i.day >= $1 AND t.owner_user_id IS NULL
+           AND COALESCE(i.image->>'origin_url', i.image->>'url') = ANY($2)
+           AND starts_with(i.image->>'url', $3) AND (i.image->>'expires_at')::timestamptz > $4
+         ORDER BY COALESCE(i.image->>'origin_url', i.image->>'url'), (i.image->>'expires_at')::timestamptz DESC",
+        &[&keep_from, &origins, &prefix, &renew_at],
+    ).await?;
+    let count = images.len();
+    images.extend(
+        copies
+            .into_iter()
+            .map(|value| serde_json::from_value(value).ok()),
+    );
+    mirror_images(state, images).await;
+    images.truncate(count);
+    Ok(())
+}
+
 /// Renews one week's media in one batch so stored copies of the same photograph
 /// reuse a transfer. Published daily images enter the batch before archive cards. What a
 /// catalogue keeps, 𝑮𝒂𝒅𝒈𝒆𝒕𝒔' reviews and shares and every entry's pictures, joins once a copy
 /// is due, ahead of the recent days, until a week past expiry.
 pub async fn startup_sync(state: &AppState) -> Result<()> {
     let keep_from = Day::today() - RENEW_DAYS;
-    let renew_before = RENEW_BEFORE.as_secs() as i64;
+    let renew_at = SystemTime::now() + RENEW_BEFORE;
+    // Stored URLs have been normalized by Url. The slash also checks the host boundary.
+    let prefix = format!(
+        "{}/",
+        state.config.tmpfile_base_url.origin().ascii_serialization()
+    );
     let rows = state.pool.all::<StoredImageRow>(
         "SELECT items.id, items.topic_id, items.day, items.image FROM items JOIN topics ON topics.id = items.topic_id
          WHERE items.image IS NOT NULL AND topics.owner_user_id IS NULL
-           AND (items.day >= $1 OR (items.image->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + ($2::bigint * INTERVAL '1 second')
+           AND (items.day >= $1 AND (starts_with(items.image->>'url', $4)
+                                     AND (items.image->>'expires_at')::timestamptz > $2) IS NOT TRUE
+             OR (items.image->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND $2
                AND items.topic_id = ANY($3)
                AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.item_id = items.id AND c.role <> 'news'))
-         ORDER BY items.day >= $1, items.day DESC LIMIT 500",
-        &[&keep_from, &renew_before, &crate::catalog::KEPT_TOPICS.as_slice()],
+         ORDER BY items.day >= $1, (items.image->>'expires_at')::timestamptz NULLS FIRST, items.id LIMIT 500",
+        &[&keep_from, &renew_at, &crate::catalog::KEPT_TOPICS.as_slice(), &prefix],
     )
     .await?;
     // An entry's cover, then its official pictures.
     let entries = state.pool.all::<(Uuid, Value)>(
         "SELECT id, jsonb_build_array(image) || images FROM catalog_entries
          WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_build_array(image) || images) picture
-             WHERE (picture->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND NOW() + ($1::bigint * INTERVAL '1 second'))
+             WHERE (picture->>'expires_at')::timestamptz BETWEEN NOW() - INTERVAL '7 days' AND $1)
          LIMIT 100",
-        &[&renew_before],
+        &[&renew_at],
     )
     .await?;
     let covers = state.pool.all::<StoredPayloadRow>(
@@ -698,7 +760,7 @@ pub async fn startup_sync(state: &AppState) -> Result<()> {
                 pictures.as_array().into_iter().flatten().map(stored_image)
             }))
             .collect::<Vec<_>>();
-    mirror_images(state, &mut images).await;
+    renew_images(state, &mut images, keep_from, renew_at, &prefix).await?;
     let mut images = images.into_iter();
     let mut changed_topics = std::collections::HashSet::new();
     let mut insight_changed = false;

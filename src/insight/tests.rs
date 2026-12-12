@@ -1347,6 +1347,53 @@ async fn check_media_renewal(state: &mut AppState) {
             .revision,
         after_feed.revision
     );
+
+    // A full batch of newer, fresh stories must leave room for older cards. The cards
+    // can reuse a fresh story's copy even when they need a different host or lack an expiry.
+    let mut donor = image(
+        "https://mirror.example.com/group.jpg",
+        "https://original.example.com/group.jpg",
+    );
+    donor.expires_at = Some(SystemTime::now() + clock::DAY);
+    let mut expired = donor.clone();
+    expired.url = "https://mirror.example.com/old.jpg".into();
+    expired.expires_at = Some(SystemTime::now() + clock::HOUR);
+    let mut unknown = expired.clone();
+    unknown.expires_at = None;
+    let mut moved = donor.clone();
+    moved.url = "https://mirror.example.com.other.example.com/old.jpg".into();
+    let today = Day::today();
+    state
+        .pool
+        .run(
+            "INSERT INTO items(id,topic_id,day,fingerprint,title,summary,url,image)
+         SELECT gen_random_uuid(),'x',CASE WHEN n <= 500 THEN $1::date ELSE $1::date - 2 END,
+                sha256(('photo-' || n)::bytea),'renewal test','','https://example.com/' || n,
+                CASE n WHEN 501 THEN $2::jsonb WHEN 502 THEN $3 WHEN 503 THEN $4 ELSE $5 END
+         FROM generate_series(1,503) n",
+            &[
+                &today,
+                &json!(expired),
+                &json!(unknown),
+                &json!(moved),
+                &json!(donor),
+            ],
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), media::startup_sync(state))
+        .await
+        .unwrap()
+        .unwrap();
+    let renewed: i64 = state
+        .pool
+        .value(
+            "SELECT count(*) FROM items WHERE title='renewal test' AND image->>'url' = $1",
+            &[&donor.url],
+        )
+        .await
+        .unwrap();
+    assert_eq!(renewed, 503);
 }
 
 async fn check_media_limits(mut state: AppState) {

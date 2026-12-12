@@ -1079,6 +1079,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .snapshot(&state, TOPIC_ID, today)
         .await
         .unwrap();
+    crate::digest::tests::check_stored_page(&state, TOPIC_ID).await;
     assert_eq!(snapshot.items.len(), 10);
     let alice = snapshot
         .items

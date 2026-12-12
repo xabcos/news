@@ -639,7 +639,7 @@ async fn upload(
         true => None,
         false => Some(take(&state.pool, user.id, Day::today(), Quota::Images).await?),
     };
-    let Some(stored) = crate::media::upload_image(&state, bytes.into(), content_type).await else {
+    let Some(stored) = crate::media::upload_image(&state, bytes, content_type).await else {
         if let Some(day) = day {
             give_back(&state.pool, user.id, day).await;
         }

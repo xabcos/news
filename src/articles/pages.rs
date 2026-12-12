@@ -14,8 +14,8 @@ use crate::{
     error::{AppError, Result},
     reading::{self, Reader},
     site::{
-        Chrome, EYE, Picture, absolute, choose, escape, listing, localized, markdown, pagination,
-        parsed, search_box,
+        Chrome, EYE, Picture, absolute, card_page, choose, escape, listing, localized, markdown,
+        page_number, pagination, parsed, search_box, search_heading,
     },
     state::AppState,
 };
@@ -31,7 +31,6 @@ use serde_json::json;
 use std::{collections::HashMap, fmt::Write, time::SystemTime};
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 24;
 /// The icon of a handbook chapter's 「复制页面」.
 const COPY: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"#;
 /// How 热读 and 精选 rank articles: by reads, halving with each week since publication.
@@ -334,14 +333,6 @@ pub(super) enum Mode {
     Author(Option<i64>),
 }
 
-/// The page of a list asked for.
-fn page(params: &Params) -> Result<u32> {
-    match params.page.unwrap_or(1) {
-        page @ 1..=100000 => Ok(page),
-        _ => Err(AppError::NotFound("页面不存在".into())),
-    }
-}
-
 async fn index(
     State(state): State<AppState>,
     // The page is the same for everyone, but a preview of it still needs an administrator.
@@ -371,13 +362,10 @@ async fn readers(
     headers: &HeaderMap,
 ) -> Result<Response> {
     let en = params.english();
-    let page = page(params)?;
+    let page = page_number(params.page)?;
     let search = Search::new(params.q.as_deref());
     // 热读 ranks the section's last 30 days as Reads ranks its own: reads, fading by half a week.
     let hot = params.view.as_deref() == Some("hot") && params.by.is_none() && search.is_empty();
-    if hot && page != 1 {
-        return Err(AppError::NotFound("页面不存在".into()));
-    }
     let author = match params.by {
         Some(id) => Some(
             state
@@ -432,26 +420,7 @@ async fn readers(
             ),
         )
     };
-    let mut query = listed(CARD, kind, params.by, &search);
-    if hot {
-        query
-            .push(" AND a.views > 0 AND a.published_at >= NOW() - INTERVAL '30 days' ORDER BY ")
-            .push(HOT)
-            .push(" DESC, a.published_at DESC, a.id DESC LIMIT 24");
-    } else {
-        search.order(&mut query, kind.dated());
-        query
-            .push(" LIMIT ")
-            .push_bind(PAGE_SIZE + 1)
-            .push(" OFFSET ")
-            .push_bind(i64::from(page - 1) * PAGE_SIZE);
-    }
-    let mut rows: Vec<Card> = state.pool.all(query.sql(), &query.params()).await?;
-    if page > 1 && rows.is_empty() {
-        return Err(AppError::NotFound("页面不存在".into()));
-    }
-    let more = !hot && rows.len() > PAGE_SIZE as usize;
-    rows.truncate(PAGE_SIZE as usize);
+    let (rows, more, found) = shelved(state, kind, params.by, &search, page, hot, en).await?;
     let description = match &author {
         Some(author) => choose(
             en,
@@ -461,14 +430,6 @@ async fn readers(
         .to_owned(),
         None => about.to_owned(),
     };
-    let found = found(
-        &search,
-        page,
-        en,
-        listed("SELECT count(*)", kind, params.by, &search),
-        state,
-    )
-    .await?;
     // One author's page keeps to their articles in order.
     let views = if author.is_none() {
         format!(
@@ -604,37 +565,6 @@ fn ask_box(en: bool) -> String {
     )
 }
 
-/// What a search found, for the line under a list's title: on its first page how many articles
-/// hold the words, on the pages scrolling loads only the words.
-async fn found(
-    search: &Search,
-    page: u32,
-    en: bool,
-    count: QueryBuilder<'_>,
-    state: &AppState,
-) -> Result<Option<String>> {
-    if search.is_empty() {
-        return Ok(None);
-    }
-    let words = escape(&search.words);
-    Ok(Some(if page > 1 {
-        choose(
-            en,
-            &format!("「{words}」的搜索结果"),
-            &format!("Results for “{words}”"),
-        )
-        .to_owned()
-    } else {
-        let found: i64 = state.pool.value(count.sql(), &count.params()).await?;
-        choose(
-            en,
-            &format!("「{words}」找到 {found} 篇"),
-            &format!("Results for “{words}”: {found}"),
-        )
-        .to_owned()
-    }))
-}
-
 /// A list page as cached; pages for words stay out of search engines, as Reads' do.
 fn listed_page(headers: &HeaderMap, html: String, search: &Search) -> Response {
     let mut response = conditional(headers, &Rendered::new(html), "text/html; charset=utf-8");
@@ -730,28 +660,32 @@ async fn worth(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
     ))
 }
 
-/// A page of `kind`'s public articles holding the words searched, newest first, and whether
-/// more follow; a page past the last is not found.
+/// One page, and the heading for searches, shared by the reader and XABC lists.
 async fn shelved(
     state: &AppState,
     kind: Kind,
+    by: Option<i64>,
     search: &Search,
     page: u32,
-) -> Result<(Vec<Card>, bool)> {
-    let mut query = listed(CARD, kind, None, search);
-    search.order(&mut query, kind.dated());
-    query
-        .push(" LIMIT ")
-        .push_bind(PAGE_SIZE + 1)
-        .push(" OFFSET ")
-        .push_bind(i64::from(page - 1) * PAGE_SIZE);
-    let mut rows: Vec<Card> = state.pool.all(query.sql(), &query.params()).await?;
-    if page > 1 && rows.is_empty() {
-        return Err(AppError::NotFound("页面不存在".into()));
+    hot: bool,
+    en: bool,
+) -> Result<(Vec<Card>, bool, Option<String>)> {
+    let mut query = listed(CARD, kind, by, search);
+    if hot {
+        query
+            .push(" AND a.views > 0 AND a.published_at >= NOW() - INTERVAL '30 days' ORDER BY ")
+            .push(HOT)
+            .push(" DESC, a.published_at DESC, a.id DESC");
+    } else {
+        search.order(&mut query, kind.dated());
     }
-    let more = rows.len() > PAGE_SIZE as usize;
-    rows.truncate(PAGE_SIZE as usize);
-    Ok((rows, more))
+    let (rows, more) = card_page(state, query, page, hot).await?;
+    let found = search_heading(&search.words, en, page, rows.len(), more, async {
+        let query = listed("SELECT count(*)", kind, by, search);
+        state.pool.value(query.sql(), &query.params()).await
+    })
+    .await?;
+    Ok((rows, more, found))
 }
 
 /// A list of XABC's articles on one of its lines, as picture cards: under a catalogue section's
@@ -896,19 +830,11 @@ async fn list(
 ) -> Result<Response> {
     let en = params.english();
     let say = |(zh, english): (&'static str, &'static str)| choose(en, zh, english);
-    let page = page(params)?;
+    let page = page_number(params.page)?;
     let search = Search::new(params.q.as_deref());
-    let (rows, more) = shelved(state, list.kind, &search, page).await?;
+    let (rows, more, found) = shelved(state, list.kind, None, &search, page, false, en).await?;
     let name = (list.name)(en);
     let description = say(list.description);
-    let found = found(
-        &search,
-        page,
-        en,
-        listed("SELECT count(*)", list.kind, None, &search),
-        state,
-    )
-    .await?;
     let search_form = |class| search_box(class, list.path, &search.words, say(list.search), en);
     // Under a catalogue section the list follows the section's tabs and is titled after it;
     // otherwise it heads a page of its own.

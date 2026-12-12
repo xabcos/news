@@ -14,6 +14,8 @@ use std::{
 /// The edition the official pages on hooks are at, which the handbook's test moves on; the
 /// others stay as they are.
 static HOOKS_EDITION: AtomicU8 = AtomicU8::new(0);
+/// Only the many-page selection test reads from the mock albums.
+static ALBUM_DOWNLOADS: AtomicU8 = AtomicU8::new(0);
 
 /// A JPEG of noise, which compresses badly: at 400×300 it is larger than the 64 KiB that other
 /// requests may carry.
@@ -313,6 +315,14 @@ async fn tmpfile(picture: Vec<u8>) -> (String, reqwest::Client, Arc<AtomicBool>)
                     ("image/jpeg", jpeg(300, 300))
                 } else if path == "/files/scene.jpg" {
                     ("image/jpeg", jpeg(640, 400))
+                } else if let Some(album) = path.strip_prefix("/album/") {
+                    let page = format!(
+                        "<article><img src='/photos/{album}/1.jpg'><img src='/photos/{album}/2.jpg'><img src='/photos/{album}/3.jpg'></article>"
+                    );
+                    ("text/html", page.into_bytes())
+                } else if path.starts_with("/photos/") {
+                    ALBUM_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+                    ("image/jpeg", jpeg(320, 320))
                 } else if path.starts_with("/shown/") {
                     // A page whose own text shows a logo and a photograph, which it also shares.
                     let page = "<html><head><meta property=\"og:image\" content=\"https://media.example/files/scene.jpg\"></head>\
@@ -1951,10 +1961,12 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
                                 _ => {}
                             }
                             let asked = request["input"][0]["content"].as_str().unwrap_or_default();
-                            let pictures: &[&str] = if asked.contains("看图") {
-                                &["https://media.example/shown/demo"]
+                            let pictures = if asked.contains("分轮看图") {
+                                (1..=12).map(|n| format!("https://media.example/album/{n}")).collect()
+                            } else if asked.contains("看图") {
+                                vec!["https://media.example/shown/demo".to_owned()]
                             } else {
-                                &[]
+                                Vec::new()
                             };
                             let mut finds = vec![json!({
                                 "title": "一个好玩的工具", "why": "好玩", "points": "能做很多事",
@@ -2016,6 +2028,8 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
                 }
             }),
         );
+    // Sixteen base64-encoded photographs exceed the default 2 MiB JSON limit.
+    let ai = ai.layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ai_base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, ai).await.unwrap() });
@@ -4787,6 +4801,30 @@ async fn postgres_xabc_shares_explains_profiles_and_tracks() {
         body.contains("*看得见的图（图：[media.example](<https://media.example/shown/demo>)）*"),
         "{body}"
     );
+
+    Box::pin(check_album_selection(&state, own, &asked_log)).await;
+}
+
+/// Twelve pages with three usable pictures apiece. Take one from every page and
+/// just four more, in page order regardless of the order the transfers finished.
+async fn check_album_selection(
+    state: &AppState,
+    article: Uuid,
+    asked_log: &std::sync::Mutex<Vec<Value>>,
+) {
+    xabc::updated(state, article, "分轮看图").await.unwrap();
+    let requests = asked_log.lock().unwrap();
+    let parts = requests.last().unwrap()["input"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts.len(), 1 + 16 * 2);
+    for (n, page) in (1..).zip((1..=12).chain(1..=4)) {
+        assert_eq!(
+            parts[n * 2 - 1]["text"],
+            format!("候选图 {n}，来自 https://media.example/album/{page}")
+        );
+    }
+    assert_eq!(ALBUM_DOWNLOADS.load(Ordering::Relaxed), 16);
 }
 
 /// The Codex & Claude handbook from start to finish against stand-ins for the AI service and the

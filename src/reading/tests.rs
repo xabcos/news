@@ -641,6 +641,16 @@ pub(crate) async fn feed(state: &AppState) {
         .unwrap();
     assert_eq!(readers["day"], (today - 3).to_string());
     assert_eq!(admins["day"], (today - 2).to_string());
+    assert_eq!(admins["topics"][0]["items"][0]["hidden"], true);
+    let hidden_day = public(format!("/digest?topic=w&day={}", today - 2))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(hidden_day["topics"][0]["total"], 0);
+    assert_eq!(hidden_day["topics"][0]["items"], serde_json::json!([]));
+    archive_pages(state, &http, &base, &user, today - 5).await;
     state
         .pool
         .run("UPDATE topics SET visible=false WHERE id='w'", &[])
@@ -710,4 +720,87 @@ pub(crate) async fn feed(state: &AppState) {
     state.pool.run("DELETE FROM sessions", &[]).await.unwrap();
     assert_eq!(preview("/digest?topic=w").await.unwrap().status(), 401);
     server.abort();
+}
+
+// The public archive, private feed and its compact continuation must agree on keys,
+// totals and the next cursor, even for hidden, pinned and undated stories.
+async fn archive_pages(state: &AppState, http: &Client, base: &str, user: &str, day: Day) {
+    let other = session(state, "user").await;
+    for topic in ["preview-shared", "preview-personal", "w"] {
+        state
+            .pool
+            .run(
+                "INSERT INTO items(id, topic_id, day, fingerprint, title, summary, url, pinned,
+                               hidden, first_seen_at, published_at, image)
+             SELECT gen_random_uuid(), $1, $2, sha256(n::text::bytea), n::text, 'Summary',
+                    'https://example.test', n=1, n=5, NOW()+n*interval '1 minute',
+                    CASE WHEN n<>4 THEN NOW()-n*interval '1 minute' END,
+                    jsonb_build_object('url','https://example.test/image','origin_url','private')
+             FROM generate_series(1,5) n",
+                &[&topic, &day],
+            )
+            .await
+            .unwrap();
+        state.digest.refresh(state, topic, day).await.unwrap();
+        let mut after = String::new();
+        let mut titles = Vec::new();
+        for _ in 0..2 {
+            let params = format!("topic={topic}&day={day}&limit=2{after}");
+            let url = format!("{base}/api/me/feed?{params}");
+            let full = http
+                .get(&url)
+                .header("cookie", user)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let compact = http
+                .get(format!("{url}&compact=true"))
+                .header("cookie", user)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(compact.headers()["cache-control"], "no-store");
+            let compact = compact.json::<Value>().await.unwrap();
+            assert_eq!(compact.as_object().unwrap().len(), 1);
+            assert_eq!(compact["digest"], full["digest"]);
+            let public = http
+                .get(format!("{base}/digest?{params}"))
+                .send()
+                .await
+                .unwrap();
+            if topic == "preview-personal" {
+                assert_eq!(public.status(), 404);
+                assert_eq!(
+                    http.get(format!("{url}&compact=true"))
+                        .header("cookie", &other)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    404
+                );
+            } else {
+                assert_eq!(public.json::<Value>().await.unwrap(), full["digest"]);
+            }
+            let group = &full["digest"]["topics"][0];
+            assert_eq!(group["total"], 4);
+            for item in group["items"].as_array().unwrap() {
+                assert!(item["image"].get("origin_url").is_none());
+                titles.push(item["title"].as_str().unwrap().to_owned());
+            }
+            if let Some(next) = group["next"].as_str() {
+                after = format!("&after={next}");
+            } else {
+                break;
+            }
+        }
+        if topic == "w" {
+            assert_eq!(titles, ["1", "4", "3", "2"]);
+        } else {
+            assert_eq!(titles, ["1", "2", "3", "4"]);
+        }
+    }
 }

@@ -33,6 +33,7 @@ use crate::{
     state::AppState,
 };
 use base64::Engine;
+use bytes::Bytes;
 use deadpool_postgres::Transaction;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -429,8 +430,7 @@ async fn share(state: &AppState, line: Line, author: i64, since: SystemTime) -> 
         ));
     }
     let material = format!("{context}\n线索：\n{}", listed(&found.finds));
-    let pictures = showing(state, &found.finds).await;
-    let drafted = draft(state, writing, &material, &pictures).await?;
+    let drafted = draft(state, writing, &material, &found.finds).await?;
     found.usage += drafted.usage;
     found.known.extend(drafted.cited);
     let article = finish(state, drafted.article, found.known, &[], true).await?;
@@ -465,8 +465,7 @@ pub(super) async fn researched(state: &AppState, id: Uuid, question: &str) -> Re
         return Err(AppError::Internal("两路检索都没有查到资料".into()));
     }
     let material = format!("{input}\n线索：\n{}", listed(&found.finds));
-    let pictures = showing(state, &found.finds).await;
-    let drafted = draft(state, GUIDE, &material, &pictures).await?;
+    let drafted = draft(state, GUIDE, &material, &found.finds).await?;
     found.usage += drafted.usage;
     found.known.extend(drafted.cited);
     let article = finish(state, drafted.article, found.known, &[], true).await?;
@@ -520,8 +519,13 @@ pub(super) async fn updated(
     found.known.extend(linked(&body));
     let profile = kind == Kind::Person;
     let material = format!("{input}\n\n新的线索：\n{}", listed(&found.finds));
-    let pictures = showing(state, &found.finds).await;
-    let drafted = draft(state, &format!("{UPDATING}{KEEPING}"), &material, &pictures).await?;
+    let drafted = draft(
+        state,
+        &format!("{UPDATING}{KEEPING}"),
+        &material,
+        &found.finds,
+    )
+    .await?;
     found.usage += drafted.usage;
     found.known.extend(drafted.cited);
     let article = finish(state, drafted.article, found.known, &kept, !profile).await?;
@@ -695,7 +699,7 @@ async fn finish(
                 .map(|number| article.pictures[number - 1].clone()),
         )
         .collect();
-    let mut prepared = prepare(state, &wanted).await.into_iter();
+    let mut prepared = prepare(state, wanted).await.into_iter();
     let cover = if cover {
         prepared.next().flatten()
     } else {
@@ -891,13 +895,13 @@ struct Wanted {
     pick: usize,
     /// The picture taken, as it was read, with its credit and page.
     #[serde(skip)]
-    shown: Option<(Vec<u8>, (String, String))>,
+    shown: Option<(Bytes, (String, String))>,
 }
 
 /// A picture the writer is shown before it writes: as it was read, as the writer sees it, and
 /// its credit and page.
 struct Shown {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     look: String,
     credit: (String, String),
 }
@@ -924,37 +928,41 @@ async fn draft(
     state: &AppState,
     instructions: &str,
     material: &str,
-    shown: &[Shown],
+    finds: &[(Scout, Find)],
 ) -> Result<Drafted> {
+    // Keep only the selected originals once the writing model has answered.
+    let mut shown = showing(state, finds).await;
     let mut picture = json!({
         "page": { "type": "string" },
         "prompt": { "type": "string" },
         "caption": { "type": "string" },
     });
     let mut instructions = format!("{instructions}{RULES}");
-    let mut content = json!(material);
-    if !shown.is_empty() {
+    let content = if shown.is_empty() {
+        json!(material)
+    } else {
         picture["pick"] = json!({ "type": "integer" });
         instructions.push_str(SEEING);
         let mut parts = vec![json!({ "type": "input_text", "text": material })];
-        for (number, picture) in (1..).zip(shown) {
+        for (number, picture) in (1..).zip(&mut shown) {
             let (_, page) = &picture.credit;
             parts.push(
                 json!({ "type": "input_text", "text": format!("候选图 {number}，来自 {page}") }),
             );
-            parts
-                .push(json!({ "type": "input_image", "image_url": picture.look, "detail": "low" }));
+            let mut image = json!({ "type": "input_image", "detail": "low" });
+            image["image_url"] = Value::String(std::mem::take(&mut picture.look));
+            parts.push(image);
         }
-        content = json!(parts);
-    }
-    let body = json!({
+        Value::Array(parts)
+    };
+    let mut body = json!({
         "model": state.config.ai_writing_model,
         "reasoning": { "effort": "high" },
         "store": false,
         "tools": [{ "type": "web_search" }],
         "tool_choice": "auto",
         "instructions": instructions,
-        "input": [{ "role": "user", "content": content }],
+        "input": [{ "role": "user" }],
         "text": ai::format(
             "article",
             ai::object(json!({
@@ -965,6 +973,7 @@ async fn draft(
             })),
         ),
     });
+    body["input"][0]["content"] = content;
     let reply = tokio::time::timeout(WRITE_TIME, ai::request(state, body))
         .await
         .map_err(|_| AppError::Internal("文章写作超时".into()))??;
@@ -1026,20 +1035,45 @@ async fn showing(state: &AppState, finds: &[(Scout, Find)]) -> Vec<Shown> {
             pages.push(page);
         }
     }
-    let jobs = pages.into_iter().enumerate().map(|(index, page)| {
-        let state = state.clone();
-        move |slot| async move {
-            let _slot = slot;
-            (index, shows(&state, page).await)
-        }
-    });
-    let mut read: Vec<(usize, Vec<Shown>)> = media::batch(state, jobs).await;
-    read.sort_by_key(|(index, _)| *index);
-    let pictures = read
+    // A page gets one turn per round. Only start as many transfers as there are places
+    // left, even in a partial round. A missed turn leaves room for the next page.
+    let mut pending = pages
         .into_iter()
-        .map(|(_, pictures)| pictures.into_iter())
-        .collect();
-    in_turn(pictures).take(SHOWN).collect()
+        .map(|url| PicturePage {
+            url,
+            images: VecDeque::new(),
+            shown: 0,
+        })
+        .collect::<VecDeque<_>>();
+    let deadline = tokio::time::Instant::now() + media::IMAGE_BATCH_TIMEOUT;
+    let mut shown = Vec::new();
+    while !pending.is_empty()
+        && shown.len() < SHOWN
+        && tokio::time::Instant::now() < deadline
+        && !state.shutdown.is_cancelled()
+    {
+        let count = pending.len().min(SHOWN - shown.len());
+        let jobs = pending.drain(..count).enumerate().map(|(index, mut page)| {
+            let state = state.clone();
+            move |slot| async move {
+                let picture = page.next(&state, slot).await?;
+                Some((index, page, picture))
+            }
+        });
+        let mut round: Vec<_> = media::batch_until(state, jobs, deadline)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        round.sort_by_key(|(index, _, _)| *index);
+        for (_, page, picture) in round {
+            shown.push(picture);
+            if page.shown < SHOWN_A_PAGE && !page.images.is_empty() {
+                pending.push_back(page);
+            }
+        }
+    }
+    shown
 }
 
 /// What several sources give, each in its turn: the first of each, then the second of each.
@@ -1062,43 +1096,47 @@ fn in_turn<T>(mut sources: Vec<impl Iterator<Item = T>>) -> impl Iterator<Item =
     })
 }
 
-/// A page's first pictures that will do for an article, each also as the writer is shown it.
-async fn shows(state: &AppState, page: Url) -> Vec<Shown> {
-    let post = crate::reads::x_status(&page).is_some();
-    let images = match crate::catalog::shown_pictures(state, page.as_str()).await {
-        Ok(images) => images,
-        Err(error) => {
-            tracing::debug!(%error, %page, "a page's pictures could not be read to show the writer");
-            return Vec::new();
+/// Keep the remaining addresses between rounds, fetching a page only on its first turn.
+struct PicturePage {
+    url: Url,
+    images: VecDeque<NewsImage>,
+    shown: usize,
+}
+
+impl PicturePage {
+    async fn next(&mut self, state: &AppState, mut slot: OwnedSemaphorePermit) -> Option<Shown> {
+        if self.shown == 0 {
+            let images = crate::catalog::shown_pictures(state, self.url.as_str()).await
+                .inspect_err(|error| tracing::debug!(%error, page = %self.url, "a page's pictures could not be read to show the writer")).ok()?;
+            // Try at most twice the per-page allowance across all turns.
+            self.images = images.into_iter().take(SHOWN_A_PAGE * 2).collect();
         }
-    };
-    let mut shown = Vec::new();
-    // Twice as many are tried as are shown: a page of pictures that won't do is not read whole.
-    for image in images.into_iter().take(SHOWN_A_PAGE * 2) {
-        if shown.len() == SHOWN_A_PAGE {
-            break;
-        }
-        let Some((bytes, credit)) = usable(state, &image, post).await else {
-            continue;
-        };
-        let small = bytes.clone();
-        let look = tokio::task::spawn_blocking(move || media::static_jpeg(&small, SHOWN_SIDE))
+        let post = crate::reads::x_status(&self.url).is_some();
+        while let Some(image) = self.images.pop_front() {
+            let Some((bytes, credit)) = usable(state, &image, post).await else {
+                continue;
+            };
+            // Move the original through the decoder. Even a cancelled task keeps its slot
+            // until the blocking work finishes.
+            let (bytes, jpeg, permit) = tokio::task::spawn_blocking(move || {
+                let jpeg = media::static_jpeg(&bytes, SHOWN_SIDE);
+                (bytes, jpeg, slot)
+            })
             .await
-            .ok()
-            .flatten()
-            .map(|jpeg| {
+            .ok()?;
+            slot = permit;
+            if let Some(jpeg) = jpeg {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                format!("data:image/jpeg;base64,{encoded}")
-            });
-        if let Some(look) = look {
-            shown.push(Shown {
-                bytes,
-                look,
-                credit,
-            });
+                self.shown += 1;
+                return Some(Shown {
+                    bytes: bytes.into(),
+                    look: format!("data:image/jpeg;base64,{encoded}"),
+                    credit,
+                });
+            }
         }
+        None
     }
-    shown
 }
 
 /// A page's picture read whole, when it will do for an article: no logo, large enough, of a
@@ -1386,11 +1424,11 @@ pub(super) struct Picture {
 
 /// Fetches or draws the pictures together, like any batch of images: each job holds one of the
 /// shared image slots for as long as it works, within the batch's time.
-async fn prepare(state: &AppState, wanted: &[Wanted]) -> Vec<Option<Picture>> {
+async fn prepare(state: &AppState, wanted: Vec<Wanted>) -> Vec<Option<Picture>> {
     let mut pictures: Vec<Option<Picture>> = wanted.iter().map(|_| None).collect();
-    let jobs = wanted.iter().cloned().enumerate().map(|(index, wanted)| {
+    let jobs = wanted.into_iter().enumerate().map(|(index, wanted)| {
         let state = state.clone();
-        move |slot| async move { (index, picture(&state, &wanted, slot).await) }
+        move |slot| async move { (index, picture(&state, wanted, slot).await) }
     });
     for (index, picture) in media::batch(state, jobs).await {
         pictures[index] = picture;
@@ -1399,18 +1437,18 @@ async fn prepare(state: &AppState, wanted: &[Wanted]) -> Vec<Option<Picture>> {
 }
 
 /// A picture fetched or drawn and kept, its slot held until it is kept.
-async fn picture(state: &AppState, wanted: &Wanted, slot: OwnedSemaphorePermit) -> Option<Picture> {
-    let (bytes, credit, _slot) = if let Some((bytes, credit)) = &wanted.shown {
-        (bytes.clone(), Some(credit.clone()), slot)
+async fn picture(state: &AppState, wanted: Wanted, slot: OwnedSemaphorePermit) -> Option<Picture> {
+    let (bytes, credit, _slot) = if let Some((bytes, credit)) = wanted.shown {
+        (bytes, Some(credit), slot)
     } else if !wanted.page.trim().is_empty() {
         let (bytes, credit) = found(state, &wanted.page).await?;
-        (bytes, Some(credit), slot)
+        (bytes.into(), Some(credit), slot)
     } else if !wanted.prompt.trim().is_empty() {
         let (bytes, slot) = draw(state, &wanted.prompt, slot)
             .await
             .inspect_err(|error| tracing::warn!(%error, "XABC's illustration was not drawn"))
             .ok()?;
-        (bytes, None, slot)
+        (bytes.into(), None, slot)
     } else {
         return None;
     };
@@ -1420,9 +1458,10 @@ async fn picture(state: &AppState, wanted: &Wanted, slot: OwnedSemaphorePermit) 
 /// A picture's bytes kept on tmpfile for an article.
 async fn uploaded(
     state: &AppState,
-    bytes: Vec<u8>,
+    bytes: impl Into<Bytes>,
     credit: Option<(String, String)>,
 ) -> Option<Picture> {
+    let bytes = bytes.into();
     let (content_type, (width, height)) = image_kind(&bytes).ok()?;
     let stored = media::upload_image(state, bytes, content_type).await?;
     Some(Picture {

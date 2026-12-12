@@ -727,6 +727,36 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
             .unwrap()
             .contains(&format!("href=\"/culture/book/{slug}\""))
     );
+    // Exactly one work falls on the next page. All new works tie on activity and guide time.
+    pool.run(
+        "INSERT INTO catalog_entries (id, topic_id, key, slug, name, name_en, creator, kind, source_urls, image, guide, guide_at)
+         SELECT gen_random_uuid(), topic_id, 'page:' || n, 'page-' || n, name, name_en, creator,
+                kind, source_urls, image, guide, guide_at
+         FROM catalog_entries CROSS JOIN generate_series(1, 60) n WHERE id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let books = |page| get(format!("/culture/search?topic=book&page={page}&lang=en"));
+    let first = books(1).await.text().await.unwrap();
+    let second = books(2).await.text().await.unwrap();
+    assert!(first.contains("rel=next href=\"/culture/search?topic=book&amp;page=2&amp;lang=en\""));
+    assert!(second.contains("rel=prev href=\"/culture/search?topic=book&amp;lang=en\""));
+    assert!(!second.contains("rel=next"));
+    assert!(second.contains("Works <span>61</span>"));
+    assert_eq!(first.matches("<a class=catalog-product ").count(), 60);
+    assert_eq!(second.matches("<a class=catalog-product ").count(), 1);
+    for n in 1..=60 {
+        let link = format!("href=\"/culture/book/page-{n}?lang=en\"");
+        assert_ne!(first.contains(&link), second.contains(&link));
+    }
+    assert_eq!(books(3).await.status(), 404);
+    pool.run(
+        "DELETE FROM catalog_entries WHERE topic_id='book' AND key LIKE 'page:%'",
+        &[],
+    )
+    .await
+    .unwrap();
     let nothing = get("/culture/search?q=%20".into()).await;
     assert_eq!(nothing.status(), 307);
     assert_eq!(nothing.headers()["location"], "/culture");
@@ -738,6 +768,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
             .unwrap()
             .contains("<input type=hidden name=lang value=en>")
     );
+    crate::digest::tests::check_stored_page(&state, "book").await;
     let digest: Value = get("/digest?topic=book".into()).await.json().await.unwrap();
     let stories = digest["topics"][0]["items"].as_array().unwrap();
     let story = stories
@@ -1283,6 +1314,7 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     .await
     .unwrap();
     assert_eq!(check().await[0]["written"], true);
+    crate::digest::tests::check_stored_page(&state, "eink").await;
     let digest: Value = get("/digest?topic=eink".into()).await.json().await.unwrap();
     let stories = digest["topics"][0]["items"].as_array().unwrap();
     let review = stories

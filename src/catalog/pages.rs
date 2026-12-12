@@ -10,7 +10,10 @@ use crate::{
     digest::{PublicItem, Rendered, conditional},
     error::{AppError, Result},
     reading::{self, Reader},
-    site::{After, Chrome, absolute, choose, escape, localized, next_page, parse_after, push_page},
+    site::{
+        After, Chrome, absolute, choose, escape, listing, localized, next_page, page_links,
+        page_number, parse_after, push_page,
+    },
     state::AppState,
 };
 use axum::{
@@ -35,7 +38,7 @@ const ONWARD: i64 = 6;
 const TALKED_DAYS: i64 = 30;
 const TALKED_ITEMS: i64 = 2;
 const TALKED_SHELF: usize = 3;
-/// A search shows this many entries for its words.
+/// Entries on each page of a topic's full list, or in the results for a phrase.
 const FOUND: i64 = 60;
 const CONTENT: &str = "t.enabled AND t.owner_user_id IS NULL";
 /// An entry has a page once a visible item belongs to it; its guide adds facts when written.
@@ -70,6 +73,7 @@ struct Search {
     lang: Option<String>,
     q: Option<String>,
     topic: Option<String>,
+    page: Option<u32>,
 }
 impl Params {
     fn en(&self) -> bool {
@@ -416,7 +420,7 @@ enum Shelf<'a> {
     /// In the given topics, ordered as the talked-about shelf; with an ILIKE pattern, those whose
     /// name, English name or creator matches, or the title of one of their stories, which finds
     /// HUAWEI Mate 90 for 华为.
-    Found(&'a [String], Option<&'a str>),
+    Found(&'a [String], Option<&'a str>, u32),
     /// By one creator in the given topics, but one entry.
     Creator(&'a [String], &'a str, Uuid),
     /// Of one kind in a topic, but the given entries.
@@ -430,8 +434,10 @@ row! {
         name: String,
         name_en: String,
         kind: String,
-        image: Option<Value>,
-        guide: Option<Json<Guide>>,
+        image: Option<String>,
+        facts: Vec<String>,
+        /// A topic's full list keeps the entry count across pages.
+        total: Option<i64>,
         /// Reviews and posts of the last `TALKED_DAYS` days.
         talked: i64,
     }
@@ -441,11 +447,20 @@ async fn shelved(
     section: Section,
     shelf: Shelf<'_>,
     limit: i64,
+    en: bool,
 ) -> Result<Vec<Shelved>> {
+    let total = match shelf {
+        Shelf::Found(_, None, _) => "COUNT(*) OVER ()",
+        _ => "NULL::bigint",
+    };
+    let text = choose(en, "text", "text_en");
     // An entry's visible items, counted once: how many there are, how many reviews and posts
     // came lately, and when the latest was published.
     let mut query = QueryBuilder::new(format!(
-        "SELECT e.id, e.topic_id, e.slug, e.name, e.name_en, e.kind, {} AS image, e.guide, s.talked
+        "SELECT e.id, e.topic_id, e.slug, e.name, e.name_en, e.kind, {}->>'url' AS image,
+                ARRAY(SELECT COALESCE(NULLIF(fact->>'{text}', ''), fact->>'text')
+                      FROM jsonb_array_elements(e.guide->'facts') fact LIMIT 3) AS facts,
+                s.talked, {total} AS total
          FROM catalog_entries e
          CROSS JOIN LATERAL (SELECT COUNT(*) AS items,
                  MAX(COALESCE(i.published_at, i.first_seen_at)) AS recent,
@@ -464,7 +479,7 @@ async fn shelved(
                 query.push(" AND e.kind = ").push_bind(kind);
             }
         }
-        Shelf::Found(topics, pattern) => {
+        Shelf::Found(topics, pattern, _) => {
             query.push("e.topic_id = ANY(").push_bind(topics).push(")");
             if let Some(pattern) = pattern {
                 query
@@ -512,8 +527,13 @@ async fn shelved(
             Shelf::Found(..) => " ORDER BY s.talked DESC, ".to_owned(),
             Shelf::Topic(..) | Shelf::Creator(..) | Shelf::Kind(..) => " ORDER BY ".to_owned(),
         })
-        .push("s.recent DESC NULLS LAST, e.guide_at DESC NULLS LAST LIMIT ")
+        .push("s.recent DESC NULLS LAST, e.guide_at DESC NULLS LAST, e.id DESC LIMIT ")
         .push_bind(limit);
+    if let Shelf::Found(_, _, page) = shelf {
+        query
+            .push(" OFFSET ")
+            .push_bind(i64::from(page - 1) * limit);
+    }
     state.pool.all(query.sql(), &query.params()).await
 }
 /// Entries as shelf cards: picture, kind, name and first facts.
@@ -534,11 +554,9 @@ fn shelf_cards(section: Section, entries: &[Shelved], talked: bool, en: bool) ->
             String::new()
         };
         let facts = entry
-            .guide
+            .facts
             .iter()
-            .flat_map(|guide| &guide.0.facts)
-            .take(3)
-            .map(|fact| escape(choose(en, &fact.text, &fact.text_en)))
+            .map(|fact| escape(fact))
             .collect::<Vec<_>>()
             .join(" · ");
         let _ = write!(
@@ -550,8 +568,7 @@ fn shelf_cards(section: Section, entries: &[Shelved], talked: bool, en: bool) ->
             )),
             entry
                 .image
-                .as_ref()
-                .and_then(|image| image["url"].as_str())
+                .as_deref()
                 .map(|url| format!("<img src=\"{}\" alt=\"\" loading=lazy decoding=async referrerpolicy=no-referrer>", escape(url)))
                 .unwrap_or_default(),
             section.kind_label(&entry.topic_id, &entry.kind, en),
@@ -591,7 +608,7 @@ async fn shelf(
         }
         html.push_str("</nav>");
     }
-    let talked = shelved(state, section, Shelf::Talked(topic, kind), SHELF).await?;
+    let talked = shelved(state, section, Shelf::Talked(topic, kind), SHELF, en).await?;
     if talked.len() >= TALKED_SHELF {
         let _ = write!(
             html,
@@ -600,7 +617,7 @@ async fn shelf(
             shelf_cards(section, &talked, true, en)
         );
     }
-    let entries = shelved(state, section, Shelf::Topic(topic, kind), SHELF).await?;
+    let entries = shelved(state, section, Shelf::Topic(topic, kind), SHELF, en).await?;
     if entries.is_empty() {
         return Ok(html);
     }
@@ -641,6 +658,7 @@ async fn onward(
             section,
             Shelf::Creator(&visible, creator, work.id),
             ONWARD,
+            en,
         )
         .await?
     };
@@ -654,6 +672,7 @@ async fn onward(
         section,
         Shelf::Kind(topic, &work.kind, &shown),
         ONWARD,
+        en,
     )
     .await?;
     let mut html = String::new();
@@ -807,13 +826,25 @@ async fn search(
         |(id, _)| vec![id.clone()],
     );
     let pattern = (!words.is_empty()).then(|| crate::site::containing(&words));
+    let page = page_number(params.page)?;
+    if page > 1 && pattern.is_some() {
+        return Err(missing());
+    }
     let entries = shelved(
         &state,
         section,
-        Shelf::Found(&ids, pattern.as_deref()),
-        if pattern.is_some() { FOUND } else { i64::MAX },
+        Shelf::Found(&ids, pattern.as_deref(), page),
+        FOUND,
+        en,
     )
     .await?;
+    if page > 1 && entries.is_empty() {
+        return Err(missing());
+    }
+    let total = entries
+        .first()
+        .and_then(|entry| entry.total)
+        .unwrap_or(entries.len() as i64);
     let mut stories = Vec::new();
     if let Some(pattern) = &pattern {
         for id in &ids {
@@ -849,7 +880,7 @@ async fn search(
         let _ = write!(
             content,
             "<section class=\"catalog-shelf catalog-found\"><h2>{noun} <span>{}</span></h2>{}</section>",
-            entries.len(),
+            total,
             shelf_cards(section, &entries, true, en)
         );
     }
@@ -882,7 +913,18 @@ async fn search(
     if let Some((id, _)) = listed {
         query.append_pair("topic", id);
     }
-    let path = format!("/{}/search?{}", section.path(), query.finish());
+    let base = format!("/{}/search?{}", section.path(), query.finish());
+    let more = total > i64::from(page) * FOUND;
+    if page > 1 || more {
+        content.push_str(&page_links(
+            page,
+            more,
+            |page| listing(&base, page, en, None, ""),
+            choose(en, "上一页", "Previous"),
+            choose(en, "下一页", "Next"),
+        ));
+    }
+    let path = listing(&base, page, false, None, "");
     let html = layout(
         &state,
         section,

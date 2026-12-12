@@ -5,8 +5,8 @@ use crate::{
     error::{AppError, Result},
     reading::{self, Reader},
     site::{
-        Chrome, EYE, absolute, choose, containing, escape, listing, localized, pagination,
-        search_box, search_words, topic_name,
+        Chrome, EYE, absolute, card_page, choose, containing, escape, listing, localized,
+        page_number, pagination, search_box, search_heading, search_words, topic_name,
     },
     state::AppState,
 };
@@ -24,7 +24,6 @@ use std::{fmt::Write, time::SystemTime};
 use tokio_postgres::{Row, types::Json};
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 24;
 const SITEMAP_SIZE: i64 = 10000;
 const CONTENT: &str = "FROM items i JOIN read_articles a ON a.item_id = i.id JOIN topics t ON t.id = i.topic_id WHERE i.topic_id = 'reads' AND t.enabled AND t.owner_user_id IS NULL AND NOT i.hidden";
 const CARD: &str = "i.id, i.title, i.title_en, i.summary, i.summary_en, i.source, i.url, i.first_seen_at, a.author, a.views";
@@ -63,12 +62,6 @@ struct Params {
 impl Params {
     fn english(&self) -> bool {
         self.lang.as_deref() == Some("en")
-    }
-    fn page(&self) -> Result<u32> {
-        match self.page.unwrap_or(1) {
-            page @ 1..=100000 => Ok(page),
-            _ => Err(AppError::NotFound("页面不存在".into())),
-        }
     }
 }
 
@@ -116,7 +109,7 @@ async fn index(
     headers: HeaderMap,
 ) -> Result<Response> {
     let en = params.english();
-    let page = params.page()?;
+    let page = page_number(params.page)?;
     reader.check(&state, "reads")?;
     let label = topic_name(&state, reader, "reads", en);
     let words = search_words(params.q.as_deref());
@@ -124,79 +117,40 @@ async fn index(
     let patterns = words.split_whitespace().map(containing).collect::<Vec<_>>();
     let searching = !patterns.is_empty();
     let hot = !searching && params.view.as_deref() == Some("hot");
-    if hot && page != 1 {
-        return Err(AppError::NotFound("页面不存在".into()));
-    }
-    let mut rows;
+    let mut query = QueryBuilder::new("SELECT ");
+    query.push(CARD).push(" ").push(CONTENT);
     if hot {
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(CARD).push(" ").push(CONTENT).push(
-            " AND a.hot_rank IS NOT NULL AND i.first_seen_at >= NOW() - INTERVAL '30 days' ORDER BY a.hot_rank LIMIT 24"
-        );
-        rows = state.pool.all::<Card>(query.sql(), &query.params()).await?;
-    } else {
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(CARD).push(" ").push(CONTENT);
-        if searching {
-            // Articles whose titles hold the words come first.
-            query
-                .push(" AND ")
-                .push(SEARCHED)
-                .push(" ILIKE ALL(")
-                .push_bind(&patterns)
-                .push(") ORDER BY concat_ws(' ', i.title, i.title_en) ILIKE ALL(")
-                .push_bind(&patterns)
-                .push(") DESC, i.first_seen_at DESC, i.id DESC");
-        } else {
-            query.push(" ORDER BY i.pinned DESC, i.first_seen_at DESC, i.id DESC");
-        }
+        query.push(" AND a.hot_rank IS NOT NULL AND i.first_seen_at >= NOW() - INTERVAL '30 days' ORDER BY a.hot_rank");
+    } else if searching {
+        // Articles whose titles hold the words come first.
         query
-            .push(" LIMIT ")
-            .push_bind(PAGE_SIZE + 1)
-            .push(" OFFSET ")
-            .push_bind(i64::from(page - 1) * PAGE_SIZE);
-        rows = state.pool.all::<Card>(query.sql(), &query.params()).await?;
+            .push(" AND ")
+            .push(SEARCHED)
+            .push(" ILIKE ALL(")
+            .push_bind(&patterns)
+            .push(") ORDER BY concat_ws(' ', i.title, i.title_en) ILIKE ALL(")
+            .push_bind(&patterns)
+            .push(") DESC, i.first_seen_at DESC, i.id DESC");
+    } else {
+        query.push(" ORDER BY i.pinned DESC, i.first_seen_at DESC, i.id DESC");
     }
-    if page > 1 && rows.is_empty() {
-        return Err(AppError::NotFound("页面不存在".into()));
-    }
-    let more = !hot && rows.len() > PAGE_SIZE as usize;
-    if !hot {
-        rows.truncate(PAGE_SIZE as usize);
-    }
+    let (rows, more) = card_page::<Card>(&state, query, page, hot).await?;
     let description = choose(
         en,
         "值得读完的文章与观点",
         "Ideas and stories worth your time",
     );
-    // A search names its words where the description stands, and on its first page how many
-    // articles hold them; the pages scrolling loads take only their cards.
-    let heading = if !searching {
-        description.to_owned()
-    } else if page > 1 {
-        let words = escape(&words);
-        choose(
-            en,
-            &format!("「{words}」的搜索结果"),
-            &format!("Results for “{words}”"),
-        )
-        .to_owned()
-    } else {
-        let found: i64 = state
+    let heading = search_heading(&words, en, page, rows.len(), more, async {
+        state
             .pool
             .value(
                 &format!("SELECT count(*) {CONTENT} AND {SEARCHED} ILIKE ALL($1)"),
                 &[&patterns],
             )
-            .await?;
-        let words = escape(&words);
-        choose(
-            en,
-            &format!("「{words}」找到 {found} 篇"),
-            &format!("Results for “{words}”: {found}"),
-        )
-        .to_owned()
-    };
+            .await
+    })
+    .await?
+    .unwrap_or_else(|| description.to_owned());
     let mut content = format!(
         "<header class=reads-heading><h1>{}</h1><p>{heading}</p><div class=reads-tools>{}",
         escape(&label),
