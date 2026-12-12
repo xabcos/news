@@ -408,6 +408,8 @@ pub(crate) async fn feed(state: &AppState) {
     }
     for part in [
         "<html lang=\"zh-CN\">",
+        "<title>𝑵𝒆𝒘𝒔 · AI、",
+        "<meta name=\"description\" content=\"面向 AI",
         "<nav class=\"tabs\" aria-label=\"主题\"><a class=tab href=\"/\">𝐀𝐋𝐋</a>",
         "<a class=tab href=\"/?topic=preview-shared\">Shared</a>",
         "href=\"/?topic=w&amp;lang=en\" hreflang=\"en\">EN</a>",
@@ -431,6 +433,10 @@ pub(crate) async fn feed(state: &AppState) {
         .unwrap();
     for part in [
         "<html lang=\"en\">",
+        "<title>𝑵𝒆𝒘𝒔 · AI,",
+        "<meta name=\"description\" content=\"Follow AI",
+        "<meta property=\"og:title\" content=\"𝑵𝒆𝒘𝒔 · AI,",
+        "<meta property=\"og:description\" content=\"Follow AI",
         "<nav class=\"tabs\" aria-label=\"Topics\">",
         "<a class=tab href=\"/?topic=preview-shared&amp;lang=en\" aria-current=\"true\">Shared</a>",
         ">Workspace</a><a class=\"space-link button button-quiet button-small\" href=\"/?topic=preview-shared\" hreflang=\"zh-CN\">中文</a>",
@@ -450,6 +456,9 @@ pub(crate) async fn feed(state: &AppState) {
     assert!(dated.contains("href=\"/?day=2026-10-20\" hreflang=\"zh-CN\">中文</a>"));
     assert!(!dated.contains("rel=\"preload\""));
     let site = state.config.public_base_url.as_str().trim_end_matches('/');
+    assert!(english.contains(&format!(
+        "<meta property=\"og:url\" content=\"{site}/?lang=en\">"
+    )));
     for card in [
         format!("<meta property=\"og:url\" content=\"{site}/\">"),
         format!("<meta property=\"og:image\" content=\"{site}/og.png\">"),
