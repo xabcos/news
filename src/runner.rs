@@ -706,10 +706,12 @@ async fn execute(
     .collect::<HashSet<_>>();
     let mut items = Vec::new();
     let mut duplicate_fingerprints = Vec::new();
+    let mut repeated_source = fetch::repeated_source(topic, &known);
     for item in candidates {
         // Travelers at one place write alike; their posts are told apart by id alone.
         let title = fetch::normalize_title(&item.title);
         if !fingerprints.insert(item.fingerprint.clone())
+            || repeated_source(&item.url)
             || (!is_travel && fetch::similar_title(&titles, &title))
         {
             dup += 1;

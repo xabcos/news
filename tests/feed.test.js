@@ -256,3 +256,12 @@ test("history accepts both a public digest and a compact personal reply", async 
     assert.equal(state.historyError, false);
   }
 });
+
+test("run costs count only new items and include paid runs that found none", async () => {
+  const { costPerItem } = await import("../pages/me/workspace.js");
+  const run = (cost_ticks, new_count, status = "ok") => ({ cost_ticks, new_count, status });
+  assert.equal(costPerItem([run(1e9, 0)]), "—");
+  assert.equal(costPerItem([run(0, 3), run(undefined, 2)]), "—");
+  assert.equal(costPerItem([run(1, 2)]), "<$0.0001");
+  assert.equal(costPerItem([run(1e9, 2), run(2e9, 1), run(3e9, 0), run(0, 10), run(1e9, 0, "failed")]), "$0.2000");
+});

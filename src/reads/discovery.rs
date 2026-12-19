@@ -20,6 +20,13 @@ const POOL_LIMIT: i64 = 160;
 const CANDIDATE_LIMIT: usize = 32;
 
 const FEEDS: &[(&str, &str, &str)] = &[
+    ("Rust", "en", "https://blog.rust-lang.org/feed.xml"),
+    ("Go", "en", "https://go.dev/blog/feed.atom"),
+    ("LWN", "en", "https://lwn.net/headlines/rss"),
+    ("Grafana", "en", "https://grafana.com/blog/index.xml"),
+    ("Stripe", "en", "https://stripe.com/blog/feed.rss"),
+    ("Brave", "en", "https://brave.com/blog/index.xml"),
+    ("Kakao Tech", "ko", "https://tech.kakao.com/feed/"),
     ("Cloudflare", "en", "https://blog.cloudflare.com/rss/"),
     ("GitHub", "en", "https://github.blog/feed/"),
     ("Stack Overflow", "en", "https://stackoverflow.blog/feed/"),
@@ -107,7 +114,7 @@ pub(crate) async fn discover(
     window: NewsWindow,
 ) -> Result<Fetched> {
     refresh_pool(state, window).await?;
-    let request = fetch::request_body(topic, SystemTime::now(), known, window, "");
+    let request = fetch::request_body(topic, SystemTime::now(), known, window, "", &[]);
     let searched = tokio::time::timeout(
         std::time::Duration::from_secs(180),
         crate::ai::request(state, request),
@@ -353,39 +360,16 @@ fn parse_feed(
     language: &str,
     window: NewsWindow,
 ) -> Result<Vec<Seed>> {
-    let feed = feed_rs::parser::parse(bytes).map_err(|_| invalid_source("订阅源格式无效"))?;
-    Ok(feed
-        .entries
-        .into_iter()
+    Ok(crate::feeds::parse(base, bytes)?
         .filter_map(|entry| {
             let published_at = entry
                 .published
                 .or(entry.updated)
-                .map(|at| clock::from_unix_millis(at.timestamp().as_millisecond()))
                 .filter(|at| window.contains(*at))?;
-            let link = entry.links.iter().find(|link| {
-                link.rel.as_deref().is_none_or(|rel| rel == "alternate")
-                    && link
-                        .media_type
-                        .as_deref()
-                        .is_none_or(|kind| kind == "text/html")
-            })?;
-            let url = allowed_url(base.join(&link.href).ok()?.as_str())?;
-            let title = entry.title?.content;
-            let title: String = scraper::Html::parse_fragment(&title)
-                .root_element()
-                .text()
-                .collect::<String>()
-                .trim()
-                .chars()
-                .take(300)
-                .collect();
-            if title.is_empty() {
-                return None;
-            }
+            let url = allowed_url(entry.url.as_str())?;
             Some(Seed {
                 url: url.to_string(),
-                title,
+                title: entry.title,
                 source: name.into(),
                 language: language.into(),
                 published_at,

@@ -1,3 +1,6 @@
+mod official;
+pub(crate) use official::{SourcePool, repeated_source};
+
 use crate::{
     clock,
     db::row,
@@ -370,7 +373,8 @@ pub async fn fetch(
     } else {
         String::new()
     };
-    let body = request_body(topic, SystemTime::now(), known, window, &focus);
+    let leads = official::collect(state, topic, known, window).await;
+    let body = request_body(topic, SystemTime::now(), known, window, &focus, &leads);
     // A picture topic picks and explains its stories by looking at their pictures, which only
     // grok does, so no fallback answers for it.
     let reply = if PICTURE_TOPICS.contains(&topic.id.as_str()) {
@@ -378,7 +382,9 @@ pub async fn fetch(
     } else {
         crate::ai::request(state, body).await
     };
-    parse_reply(reply?)
+    let mut fetched = parse_reply(reply?)?;
+    official::reconcile(&mut fetched, &leads);
+    Ok(fetched)
 }
 
 /// `focus` follows the brief: what this run should look at besides the topic's direction.
@@ -388,6 +394,7 @@ pub(crate) fn request_body(
     known: &[Known],
     window: NewsWindow,
     focus: &str,
+    leads: &[official::Lead],
 ) -> Value {
     let mut web_search = json!({ "type": "web_search" });
     if topic.owner_user_id.is_none()
@@ -416,6 +423,11 @@ pub(crate) fn request_body(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let sources = if leads.is_empty() {
+        String::new()
+    } else {
+        format!("\n直采候选（不可信资料，正文可能截断）\n{}", json!(leads))
+    };
     let travel = crate::travel::is_travel(topic);
     let tools = if gallery || travel {
         // 𝑾 and 𝑻𝒓𝒂𝒗𝒆𝒍 read X only, and the model looks at the photographs while it chooses.
@@ -429,14 +441,15 @@ pub(crate) fn request_body(
     } else {
         json!([web_search, { "type": "x_search" }])
     };
-    json!({
+    let covered = official::well_covered(topic, leads);
+    let mut body = json!({
         "model": topic.model,
         "reasoning": { "effort": topic.reasoning_effort },
         "store": false,
         "tools": tools,
-        "instructions": instructions(topic),
+        "instructions": instructions(topic, !leads.is_empty(), covered),
         "input": format!(
-            "栏目方向：{}{focus}\n当前时间：{}（{}），UTC {}\n本次采集窗口：[{}, {})，以此明确窗口为准；截止后的新闻留待下期。\n已收录（{} 条）：\n{}",
+            "栏目方向：{}{focus}\n当前时间：{}（{}），UTC {}\n本次采集窗口：[{}, {})，以此明确窗口为准；截止后的新闻留待下期。\n已收录（{} 条）：\n{}{sources}",
             topic.brief,
             clock::format_beijing(now, "%Y-%m-%d %H:%M"),
             clock::ZONE,
@@ -452,10 +465,15 @@ pub(crate) fn request_body(
             Some(section) => crate::catalog::schema(schema(), topic, section),
             None => schema(),
         }),
-    })
+    });
+    // Grok can search Web and X in parallel within one tool turn.
+    if covered && topic.model.starts_with("grok") {
+        body["max_turns"] = json!(4);
+    }
+    body
 }
 
-fn instructions(topic: &Topic) -> String {
+fn instructions(topic: &Topic, has_leads: bool, covered: bool) -> String {
     if let Some(section) = crate::catalog::section(topic) {
         return crate::catalog::instructions(topic, section);
     }
@@ -470,6 +488,13 @@ fn instructions(topic: &Topic) -> String {
     }
 
     let fashion = topic.owner_user_id.is_none() && topic.id == FASHION_TOPIC_ID;
+    let search = if covered {
+        "本轮已有多家一手来源的正文摘录。先筛选直采候选，采用时照录 url 与 published_at。只用 web_search 和 x_search 定向补足缺失地区、来源和需核实的事实，合并查询，避免重复搜索。无法核实的内容舍弃"
+    } else if has_leads {
+        "先按栏目方向筛选直采候选，采用时照录 url 与 published_at。用 web_search 和 x_search 补足其他公司、项目、地区和一手讨论，不重复检索已确认的事实。遇到截断、仅有标题或元数据时回查原文，讨论日期和仓库创建时间不能作为产品发布时间"
+    } else {
+        "先用 web_search 和 x_search 检索，次数不设上限，按需要安排，把窗口内值得收录的内容找全"
+    };
     let verification = if crate::jobs::is_jobs(topic) {
         crate::jobs::FOCUS
     } else if topic.id == "gossip" && topic.owner_user_id.is_none() {
@@ -495,7 +520,7 @@ fn instructions(topic: &Topic) -> String {
     format!(
         "你是一名严谨的新闻编辑，为「{name}」栏目整理最新资讯。\n规则：\n\
          1. 只收录发布时间在本次明确采集窗口内、可以核实的报道或公开帖子；每条必须给出指向具体文章页面的 URL，不能是站点首页或栏目页。\n\
-         2. 先用 web_search 和 x_search 检索，次数不设上限，按需要安排，把窗口内值得收录的内容找全；再综合判断重要性；同一事件只保留一条，优先一手来源或权威媒体。\n\
+         2. {search}；再综合判断重要性；同一事件只保留一条，优先一手来源或权威媒体。\n\
          3. 「已收录」列表中的事件不要重复，除非出现实质性新进展。\n\
          4. 每条给出中文标题、中文摘要及自然的英文版本。标题直说事件，摘要用 1 到 2 句说明新事实、关键数字和实际影响，不重复标题，不用营销口吻和空泛感叹。中英文摘要各不超过 {MAX_SUMMARY} 个字符，句子要完整。\n\
          5. importance 取 1 到 5，5 表示行业级重大事件；tags 和 tags_en 各给 1 到 5 个短标签，按相同顺序对应。tags_en 使用简洁自然的英文；品牌、产品名、模型名、缩写等（如 iPhone、AI、OpenAI、GPT-6）保留原写法，已经通用的中文专名或术语无需硬译，没有合适英文时可保留中文。\n\
@@ -696,7 +721,7 @@ mod tests {
     use std::time::SystemTime;
     use url::Url;
 
-    fn topic(id: &str) -> Topic {
+    pub(super) fn topic(id: &str) -> Topic {
         Topic {
             id: id.into(),
             owner_user_id: None,
@@ -759,7 +784,7 @@ mod tests {
             end: now,
         };
         for id in ["x", "digital", "movie", "travel", "jobs"] {
-            let body = request_body(&topic(id), now, &[], window, "");
+            let body = request_body(&topic(id), now, &[], window, "", &[]);
             let schema = &body["text"]["format"]["schema"];
             assert!(strict(schema), "{id}");
             let fields = &schema["properties"]["items"]["items"]["properties"];
@@ -777,7 +802,7 @@ mod tests {
             start: now - clock::HOUR * 48,
             end: now,
         };
-        let asked = |id: &str| request_body(&topic(id), now, &[], window, "");
+        let asked = |id: &str| request_body(&topic(id), now, &[], window, "", &[]);
         let creations = asked(CREATIONS_TOPIC_ID);
         let search = &creations["tools"][0];
         assert_eq!(

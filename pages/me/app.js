@@ -2,7 +2,7 @@ import { $, api, node, button, withBusy, toast, reportError, openDialog, closeDi
 import { createAccount } from "./account.js";
 import { createArticles } from "./articles.js?v=2";
 import { createResearch } from "./research.js?v=2";
-import { setupWorkspace, showSection, showTab, renderSidebar, renderHeader, revealTopic, picker, expandBrief } from "./workspace.js";
+import { setupWorkspace, showSection, showTab, renderSidebar, renderHeader, revealTopic, picker, expandBrief, costPerItem } from "./workspace.js?v=2";
 
 let session = null;
 let authController;
@@ -470,7 +470,9 @@ async function loadRuns(s) {
   try {
     const runs = await s.request(`${s.base}/topics/${encodeURIComponent(s.selected)}/runs?limit=50`);
     if (session !== s || version !== s.runsVersion) return;
-    message("runsMessage", runs.length ? `最近 ${runs.length} 次` : "还没有运行记录");
+    const average = costPerItem(runs);
+    const unit = average === "—" ? "" : ` · 有计费记录的成功采集平均每条新增 ${average}`;
+    message("runsMessage", runs.length ? `最近 ${runs.length} 次${unit}` : "还没有运行记录");
     $("#runsBody").replaceChildren(...runs.map((run) => {
       const row = node("tr");
       const values = [
@@ -478,7 +480,8 @@ async function loadRuns(s) {
         statusText[run.status] || run.status,
         `${run.returned_count} / ${run.new_count} / ${run.dup_count} / ${run.dropped_count}`,
         `${run.input_tokens.toLocaleString()} / ${run.output_tokens.toLocaleString()}`,
-        `${run.web_search_calls} / ${run.x_search_calls}`, cost(run.cost_ticks),
+        `${run.web_search_calls} / ${run.x_search_calls}`,
+        run.cost_ticks > 0 ? `${cost(run.cost_ticks)} / ${costPerItem([run])}` : "—",
         run.finished_at ? `${Math.round((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000)}s` : "…", run.error || "",
       ];
       row.append(...values.map((value, i) => node("td", i === 7 ? "error-cell" : "", value)));

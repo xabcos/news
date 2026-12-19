@@ -11,6 +11,7 @@ mod db;
 mod digest;
 mod email;
 pub mod error;
+mod feeds;
 mod fetch;
 mod gallery;
 mod insight;

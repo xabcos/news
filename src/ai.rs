@@ -40,6 +40,7 @@ fn fallback(model: Option<&str>, body: &Value) -> Option<Value> {
         return None;
     }
     let mut spare = body.clone();
+    spare.as_object_mut()?.remove("max_turns");
     spare["model"] = json!(model);
     if let Some(tools) = spare.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| tool["type"] != "x_search");
@@ -60,13 +61,14 @@ pub(crate) async fn send(state: &AppState, body: &Value) -> Result<Value> {
         "{}/v1/responses",
         state.config.ai_base_url.as_str().trim_end_matches('/')
     );
+    let mut body = std::borrow::Cow::Borrowed(body);
     let mut delays = [10, 30].into_iter();
     loop {
         let failure = match state
             .http
             .post(&url)
             .bearer_auth(&state.config.ai_api_key)
-            .json(body)
+            .json(body.as_ref())
             .send()
             .await
         {
@@ -79,6 +81,15 @@ pub(crate) async fn send(state: &AppState, body: &Value) -> Result<Value> {
                 if response.status().as_u16() == 429 || response.status().is_server_error() =>
             {
                 response.status().to_string()
+            }
+            // Older gateways can reject Grok's optional turn limit. Retry once
+            // without it, leaving the tools and editorial instructions intact.
+            Ok(response)
+                if matches!(response.status().as_u16(), 400 | 422)
+                    && body.get("max_turns").is_some() =>
+            {
+                body.to_mut().as_object_mut().unwrap().remove("max_turns");
+                continue;
             }
             Ok(response) => {
                 let status = response.status();
@@ -196,7 +207,8 @@ mod tests {
             { "type": "web_search", "enable_image_search": true, "enable_image_understanding": true },
             { "type": "x_search" }
         ]);
-        let body = json!({ "model": "grok-4.7", "tools": tools, "input": "栏目方向" });
+        let body =
+            json!({ "model": "grok-4.7", "max_turns":4, "tools": tools, "input": "栏目方向" });
         let spare = fallback(Some("gpt-6.1-terra"), &body).unwrap();
         assert_eq!(
             spare,

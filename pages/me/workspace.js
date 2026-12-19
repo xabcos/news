@@ -1,5 +1,18 @@
 import { $, node, cost, formatTime, openDialog } from "./ui.js";
 
+// Include zero-yield runs in the cost, and omit runs with no reported price.
+export function costPerItem(runs) {
+  let ticks = 0, items = 0;
+  for (const run of runs) {
+    if (run.status !== "ok" || !(run.cost_ticks > 0)) continue;
+    ticks += run.cost_ticks;
+    items += run.new_count;
+  }
+  if (!items) return "—";
+  const usd = ticks * 1e-10 / items;
+  return usd < 0.0001 ? "<$0.0001" : "$" + usd.toFixed(4);
+}
+
 // Keep only the last location, never the editor's contents. A different account
 // or a private browser without storage starts on the first topic.
 function remember(s) {

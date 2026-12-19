@@ -32,6 +32,7 @@ pub struct AppState {
     pub(crate) origin_http: reqwest::Client,
     pub(crate) config: Arc<Config>,
     pub(crate) digest: DigestCache,
+    pub(crate) sources: Arc<crate::fetch::SourcePool>,
     pub(crate) insight: InsightCache,
     /// Topics with a fetch in flight; one run per topic at a time.
     in_flight: Arc<Mutex<HashSet<String>>>,
@@ -65,6 +66,7 @@ impl AppState {
             http,
             origin_http,
             digest: DigestCache::new(),
+            sources: Arc::default(),
             insight: InsightCache::default(),
             config: Arc::new(config),
             in_flight: Arc::default(),
