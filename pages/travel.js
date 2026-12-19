@@ -86,7 +86,7 @@
     }
   }
 
-  function postcard(item, { when = "" } = {}) {
+  function postcard(item, { when = "", lead = false } = {}) {
     const photos = photosOf(item);
     const cover = photos[0];
     const card = element("article", "postcard");
@@ -94,12 +94,7 @@
     const media = link(item.url, "postcard-media", "", true);
     const ratio = cover.width > 0 && cover.height > 0 ? cover.width / cover.height : 4 / 3;
     media.style.setProperty("--ratio", String(Math.min(2, Math.max(.6, ratio))));
-    const image = element("img");
-    image.src = cover.url;
-    image.alt = pick(cover, "caption") || pick(item, "title");
-    image.loading = "lazy";
-    image.decoding = "async";
-    image.referrerPolicy = "no-referrer";
+    const image = PublicPage.image(cover.url, pick(cover, "caption") || pick(item, "title"), { lead });
     // A photograph the file server no longer keeps hides its card; the viewer steps over it.
     image.addEventListener("error", () => { card.hidden = true; }, { once: true });
     media.append(image);
@@ -381,9 +376,8 @@
       const pin = link(destination(place.slug), `travel-pin${place.recent === false ? " is-past" : index < 3 ? " is-recent" : ""}`);
       pin.setAttribute("aria-label", placeName(place));
       // Near the date line, open names towards the inside of the map.
-      const label = element("span", "travel-pin-label", pick(place, "name"));
-      if (Math.abs(place.longitude) > 90) label.classList.add(place.longitude > 0 ? "east" : "west");
-      pin.append(label);
+      pin.dataset.name = pick(place, "name");
+      if (Math.abs(place.longitude) > 90) pin.classList.add(place.longitude > 0 ? "east" : "west");
       canvas.append(locate(pin, place));
     });
     // Wandering starts from the newest postcard.

@@ -27,8 +27,8 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// What every public page loads, with the versions that refresh caches.
-const STYLES: &str = "/styles.css?v=directory";
-const PUBLIC_SCRIPT: &str = "/public.js?v=15";
+const STYLES: &str = "/styles.css?v=groups";
+const PUBLIC_SCRIPT: &str = "/public.js?v=16";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
 const TITLE: &str = "𝑵𝒆𝒘𝒔 · AI、开发者与前沿科技的全网热点";
@@ -36,8 +36,7 @@ const TITLE_EN: &str = "𝑵𝒆𝒘𝒔 · AI, software development and emergin
 const DESCRIPTION: &str = "面向 AI 实践者、软硬件开发者、开源爱好者和极客，每天精选全网科技热点、开发者热议、安全与创客动态、前沿进展，提供 XAI 日报与 XABC 长文。";
 const DESCRIPTION_EN: &str = "Follow AI releases, open source projects, hardware and security news. Read XAI Daily and in-depth articles by XABC.";
 /// app.js's first page of 𝐀𝐋𝐋 and of one topic, and the days it lists, which its preloads repeat.
-const ALL_PAGE_LIMIT: &str = "6";
-const PAGE_LIMIT: &str = "12";
+const ALL_PAGE_LIMIT: usize = 4;
 const DAYS_LIMIT: &str = "366";
 
 pub(crate) fn router() -> Router<AppState> {
@@ -120,8 +119,8 @@ async fn home(
   {back_to_top}
   <script src="{STATS_SCRIPT}" data-track-url="{track_url}" defer></script>
   <script src="{PUBLIC_SCRIPT}" defer></script>
-  <script src="/travel.js?v=14" defer></script>
-  <script src="/app.js?v=66" defer></script>
+  <script src="/travel.js?v=15" defer></script>
+  <script src="/app.js?v=67" defer></script>
   <!-- async: a slow third-party banner must not hold back DOMContentLoaded, which starts app.js. -->
   <script src="https://broadcast.xairouter.com/embed.js" async></script>
 </body>
@@ -146,31 +145,31 @@ async fn home(
 
 /// The news page's first requests, sent off with its HTML instead of after app.js has run. They
 /// must match app.js exactly (PAGE_LIMIT, ALL_PAGE_LIMIT, DAYS_LIMIT and the order `search()`
-/// writes); `crossorigin` gives them fetch()'s credentials mode, which is what makes the browser
-/// reuse them. Signed-in readers and administrators read elsewhere and leave them unused; a
-/// dated address gets none. Topic ids are slugs, safe in a query as they are.
+/// writes). Public fetches match these plain links' request and credentials modes.
+/// Personal feeds and administrator previews use their own endpoints. A dated
+/// address gets no preloads. Topic ids are slugs, safe in a query as they are.
 fn preloads(topics: &[TopicMeta], topic: &str, dated: bool) -> String {
     let link = |path: &str, first: bool| {
         format!(
-            "<link rel=\"preload\" href=\"{}\" as=\"fetch\" crossorigin{}>",
+            "<link rel=\"preload\" href=\"{}\" as=\"fetch\"{}>",
             escape(path),
             if first { " fetchpriority=\"high\"" } else { "" }
         )
     };
-    let feed = |query: &str, limit: &str| {
+    let feed = |query: &str, limit: usize| {
         link(&format!("/digest?{query}limit={limit}"), true)
             + &link(&format!("/days?{query}limit={DAYS_LIMIT}"), false)
     };
     match topic {
         _ if dated => String::new(),
-        "" => feed("", ALL_PAGE_LIMIT),
+        "" => feed("", ALL_PAGE_LIMIT) + &link("/articles/worth.json", true),
         "insight" => link("/insight", true),
         // Pages of their own, and topics readers can't see, have nothing here.
         _ if topics.iter().any(|known| known.id == topic)
             && !PAGE_TOPICS.contains(&topic)
             && Section::of(topic).is_none() =>
         {
-            feed(&format!("topic={topic}&"), PAGE_LIMIT)
+            feed(&format!("topic={topic}&"), crate::digest::TOPIC_PAGE_LIMIT)
         }
         _ => String::new(),
     }
@@ -1177,13 +1176,15 @@ mod tests {
     fn the_news_page_preloads_what_app_js_asks_for_first() {
         let link = |href: &str, first: bool| {
             format!(
-                "<link rel=\"preload\" href=\"{href}\" as=\"fetch\" crossorigin{}>",
+                "<link rel=\"preload\" href=\"{href}\" as=\"fetch\"{}>",
                 if first { " fetchpriority=\"high\"" } else { "" }
             )
         };
         assert_eq!(
             preloads(&topics(), "", false),
-            link("/digest?limit=6", true) + &link("/days?limit=366", false)
+            link("/digest?limit=4", true)
+                + &link("/days?limit=366", false)
+                + &link("/articles/worth.json", true)
         );
         assert_eq!(
             preloads(&topics(), "x", false),
@@ -1208,7 +1209,7 @@ mod tests {
         // The preloads only help while they are the very requests app.js makes.
         let script = include_str!("../pages/app.js");
         for constant in [
-            "const ALL_PAGE_LIMIT = 6;",
+            "const ALL_PAGE_LIMIT = 4;",
             "const PAGE_LIMIT = 12;",
             "const DAYS_LIMIT = 366;",
         ] {

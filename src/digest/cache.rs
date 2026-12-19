@@ -18,8 +18,9 @@ use std::{
 use tokio::sync::OnceCell;
 
 /// Pre-rendered `/digest` and `/days` bodies are kept per query shape. The bounds stop a
-/// scan over every `limit` value from turning the two maps into a memory sink.
+/// scan over every `limit` value from turning the maps into a memory sink.
 const HOT_VARIANTS: usize = 8;
+const TOPIC_VARIANTS: usize = 64;
 const DAYS_VARIANTS: usize = 128;
 
 /// Install a slot before reading any data. Concurrent misses share one load, and
@@ -64,6 +65,8 @@ struct Inner {
     /// The first page of the all-topics `/digest`, pre-rendered per `limit` until the next
     /// write. The public page and the API default ask for different limits.
     hot: Variants<usize, Rendered>,
+    /// Public single-topic first pages at the web and API page sizes.
+    first_pages: Variants<(String, usize), Rendered>,
     /// `/days` bodies per (topic, limit); the query behind them scans every visible item.
     archive: Variants<DaysKey, Days>,
     /// Bumped by every write. A load that began before a write must not be stored after it.
@@ -93,6 +96,7 @@ impl DigestCache {
             days: RwLock::default(),
             latest: RwLock::default(),
             hot: RwLock::default(),
+            first_pages: RwLock::default(),
             archive: RwLock::default(),
             generation: AtomicU64::new(0),
             cache_write: tokio::sync::Mutex::new(()),
@@ -258,6 +262,7 @@ impl DigestCache {
         write(&self.0.latest).retain(|(id, _), _| id != topic);
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         write(&self.0.hot).clear();
+        write(&self.0.first_pages).retain(|(id, _), _| id != topic);
         // Both reader scopes and the all-topic counts depend on this topic.
         write(&self.0.archive).retain(|(_, id, _), _| id.as_deref().is_some_and(|id| id != topic));
     }
@@ -311,6 +316,7 @@ impl DigestCache {
 
     fn forget_rendered(&self) {
         write(&self.0.hot).clear();
+        write(&self.0.first_pages).clear();
         write(&self.0.archive).clear();
     }
 
@@ -324,14 +330,21 @@ impl DigestCache {
             let body = feed::render(state, query, reader, None).await?;
             Ok(Arc::new(Rendered::new(body)))
         };
-        if reader.is_admin()
-            || query.topic.is_some()
-            || query.day.is_some()
-            || query.after.is_some()
-        {
+        if reader.is_admin() || query.day.is_some() || query.after.is_some() {
             return render().await;
         }
-        let entry = slot(&self.0.hot, query.limit(), HOT_VARIANTS);
+        let limit = query.limit();
+        let entry = if let Some(id) = &query.topic {
+            // Do not reserve slots for arbitrary ids or one-off page sizes.
+            if !matches!(limit, super::TOPIC_PAGE_LIMIT | super::DEFAULT_LIMIT)
+                || !self.topics().iter().any(|topic| topic.id == *id)
+            {
+                return render().await;
+            }
+            slot(&self.0.first_pages, (id.clone(), limit), TOPIC_VARIANTS)
+        } else {
+            slot(&self.0.hot, limit, HOT_VARIANTS)
+        };
         entry.get_or_try_init(render).await.cloned()
     }
 
@@ -419,6 +432,9 @@ mod tests {
         let x = days(Reader::Public, Some("x"));
         let first = days(Reader::Public, Some("w"));
         let second = days(Reader::Public, Some("w"));
+        let page = |topic: &str| slot(&cache.0.first_pages, (topic.to_owned(), 12), TOPIC_VARIANTS);
+        let first_w = page("w");
+        let first_x = page("x");
         let load = || async {
             tokio::task::yield_now().await;
             Arc::new(Days::new(Some("w"), vec![]))
@@ -426,6 +442,8 @@ mod tests {
         let (a, b) = tokio::join!(first.get_or_init(load), second.get_or_init(load));
         assert!(Arc::ptr_eq(a, b));
         cache.forget_topic("w").await;
+        assert!(!Arc::ptr_eq(&first_w, &page("w")));
+        assert!(Arc::ptr_eq(&first_x, &page("x")));
         assert!(!Arc::ptr_eq(&all, &days(Reader::Public, None)));
         assert!(!Arc::ptr_eq(&first, &days(Reader::Public, Some("w"))));
         assert!(!Arc::ptr_eq(&preview, &days(Reader::Admin, Some("w"))));
@@ -449,9 +467,11 @@ mod tests {
             std::sync::Arc::new(Snapshot::default()),
         );
         slot(&cache.0.hot, 12, HOT_VARIANTS);
+        slot(&cache.0.first_pages, ("jobs".into(), 12), TOPIC_VARIANTS);
         cache.rollover();
         assert!(!read(&cache.0.days).contains_key(&("topic".into(), old_day)));
         assert!(read(&cache.0.days).contains_key(&("topic".into(), yesterday)));
         assert!(read(&cache.0.hot).is_empty());
+        assert!(read(&cache.0.first_pages).is_empty());
     }
 }

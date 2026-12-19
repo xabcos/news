@@ -470,6 +470,7 @@ mod tests {
                 (5, "bookmarks"),
                 (6, "uncited"),
                 (7, "jobs"),
+                (8, "article updates"),
             ]
         );
         // SHA-384 of the file as stored: what `_sqlx_migrations.checksum` holds.

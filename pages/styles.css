@@ -900,8 +900,8 @@ html:has(.directory[open]) { overflow: hidden; }
   from { transform: scale(.4); opacity: .45; }
   to { transform: scale(1.6); opacity: 0; }
 }
-.travel-pin-label {
-  display: none;
+.travel-pin[data-name]:is(:hover, :focus-visible)::before {
+  content: attr(data-name);
   position: absolute;
   bottom: calc(100% + .35rem);
   left: 50%;
@@ -916,7 +916,7 @@ html:has(.directory[open]) { overflow: hidden; }
   max-width: min(14rem, 38vw);
   overflow-wrap: anywhere;
   pointer-events: none;
-  transform: translateX(-50%);
+  transform: translateX(var(--label-offset, -50%));
 }
 /* Destinations without moments this week stay as faint footprints. */
 .travel-pin.is-past {
@@ -929,10 +929,8 @@ html:has(.directory[open]) { overflow: hidden; }
 }
 .travel-pin:hover,
 .travel-pin:focus-visible { z-index: 2; transform: scale(1.25); opacity: 1; }
-.travel-pin:hover .travel-pin-label,
-.travel-pin:focus-visible .travel-pin-label { display: block; }
-.travel-pin-label.east { transform: translateX(-100%); }
-.travel-pin-label.west { transform: none; }
+.travel-pin.east { --label-offset: -100%; }
+.travel-pin.west { --label-offset: 0; }
 @media (max-width: 560px) {
   .travel-pin { width: .55rem; height: .55rem; margin: -.275rem 0 0 -.275rem; border-width: 1.5px; }
   .travel-pin.is-past { width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; }

@@ -623,31 +623,34 @@ async fn worth(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
             .push_bind(kind)
             .push(" ORDER BY dated DESC, a.id DESC LIMIT 2)");
     }
+    // The heads always get their places first. Rank only the remaining recent
+    // candidates and fetch excerpts and covers for the twelve winners.
     query
         .push(
-            ") SELECT p.id, p.title, p.excerpt, p.views, p.kind,
-                      CASE WHEN i.expires_at > now() THEN i.url END AS cover, i.width, i.height
-               FROM (
-                   SELECT a.id, a.title, a.excerpt, a.views, a.kind, a.cover, coalesce(h.part, 3) AS part,
-                          row_number() OVER (ORDER BY h.part, h.dated DESC, h.id DESC, ",
+            "), picks AS (
+                 SELECT id, part, dated, 0::float8 AS score FROM heads
+                 UNION ALL
+                 (SELECT a.id, 3, a.published_at, ",
         )
         .push(HOT)
         .push(
-            " DESC, a.published_at DESC, a.id DESC) AS place
-                   FROM articles a JOIN users u ON u.id = a.author_id
-                   LEFT JOIN heads h ON h.id = a.id
-                   WHERE u.status AND a.status = 'published' AND a.kind <> 'chapter'
-                     AND (h.id IS NOT NULL OR a.published_at >= NOW() - INTERVAL '30 days')",
-        )
-        .push(if commentary {
-            ""
-        } else {
-            " AND a.kind <> 'film'"
-        })
-        .push(
-            ") p LEFT JOIN article_images i ON i.id = p.cover
-               WHERE p.place <= 12 ORDER BY p.part, p.place",
+            " AS score FROM articles a JOIN users u ON u.id = a.author_id
+             WHERE u.status AND a.status = 'published' AND a.kind <> 'chapter'
+               AND a.published_at >= NOW() - INTERVAL '30 days'
+               AND NOT EXISTS (SELECT 1 FROM heads h WHERE h.id = a.id)",
         );
+    if !commentary {
+        query.push(" AND a.kind <> 'film'");
+    }
+    query.push(
+        " ORDER BY score DESC, a.published_at DESC, a.id DESC
+          LIMIT (12 - (SELECT count(*) FROM heads))))
+          SELECT a.id, a.title, a.excerpt, a.views, a.kind,
+                 CASE WHEN i.expires_at > now() THEN i.url END AS cover, i.width, i.height
+          FROM picks p JOIN articles a ON a.id = p.id
+          LEFT JOIN article_images i ON i.id = a.cover
+          ORDER BY p.part, p.score DESC, p.dated DESC, p.id DESC",
+    );
     let articles: Vec<Worth> = state.pool.all(query.sql(), &query.params()).await?;
     Ok(conditional(
         &headers,
@@ -1220,7 +1223,7 @@ pub(super) async fn render(state: &AppState, id: Uuid, en: bool, mode: Mode) -> 
             .map(|cover| {
                 let (width, height) = cover.size.unwrap_or_default();
                 format!(
-                    "<img class=article-cover src=\"{}\" width={width} height={height} alt=\"\" decoding=async referrerpolicy=no-referrer>",
+                    "<img class=article-cover src=\"{}\" width={width} height={height} alt=\"\" fetchpriority=high decoding=async referrerpolicy=no-referrer>",
                     escape(&cover.src)
                 )
             })

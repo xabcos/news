@@ -692,7 +692,7 @@ async fn postgres_daily_pipeline_retries_with_one_slot_and_counts_full_seven_day
         .values("SELECT version FROM _sqlx_migrations ORDER BY version", &[])
         .await
         .unwrap();
-    assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8]);
     crate::jobs::tests::check_trends(&state).await;
     state.pool.run("INSERT INTO topics (id,name,brief,enabled) VALUES ('inactive','Inactive','Inactive',false)", &[])
         .await.unwrap();

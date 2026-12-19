@@ -5,6 +5,7 @@ const { setImmediate: settle } = require("node:timers/promises");
 const { runInNewContext } = require("node:vm");
 
 const script = readFileSync(require.resolve("../pages/app.js"), "utf8");
+const publicScript = readFileSync(require.resolve("../pages/public.js"), "utf8");
 const digest = { day: "2026-09-02", topics: [] };
 const archive = { days: [{ day: digest.day }, { day: "2026-09-01" }] };
 
@@ -24,7 +25,7 @@ function element() {
 }
 
 // Control the order of the network replies, including one that finishes after navigation.
-function page(role = "") {
+function page(role = "", fetch) {
   const requests = [];
   const loader = {
     replaceChildren() { this.retry = null; },
@@ -42,12 +43,14 @@ function page(role = "") {
     loadWorth = clearDigest = renderTabs = renderDayBlock = () => {};
     setStatus = (text) => { if (text) throw new Error(text); };
     render = () => { drawn.push(state.timeline[0].day); updateHistoryLoader(); };
+    const get = fetchJson;
     fetchJson = request;
-    ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide, card })
+    ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide, card,
+       insertBefore, document, window, get })
   `, {
-    document, AbortController, URLSearchParams, IntersectionObserver: class {},
+    document, fetch, AbortController, URLSearchParams, IntersectionObserver: class {},
     location: { search: "", pathname: "/" }, history: { replaceState() {} },
-    window: { innerHeight: 500, scrollY: 0, setTimeout() {}, matchMedia: () => ({ matches: false }) }, drawn: [],
+    window: { innerHeight: 500, scrollY: 0, setTimeout() {}, clearTimeout() {}, matchMedia: () => ({ matches: false }) }, drawn: [],
     PublicPage: {
       role: () => document.cookie,
       bookmark: element,
@@ -59,6 +62,51 @@ function page(role = "") {
   });
   return { ...app, requests, loader };
 }
+
+test("only public GETs use the request mode of a plain fetch preload", async () => {
+  const { get } = page("", async (_, options) => ({ ok: true, json: () => options }));
+  const feed = await get("/digest?limit=4");
+  assert.equal(feed.mode, "no-cors");
+  assert.equal(feed.credentials, "include");
+  for (const path of ["/api/me/feed", "/api/admin/preview/digest"]) {
+    const options = await get(path);
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.mode, undefined);
+    assert.equal(options.credentials, undefined);
+  }
+});
+
+test("a late page above the selected section keeps its heading still", () => {
+  const { insertBefore, document, window } = page();
+  let top = 64;
+  const jumps = [];
+  document.activeElement = { matches: () => true, getBoundingClientRect: () => ({ top }) };
+  window.scrollBy = ({ top, behavior }) => jumps.push([top, behavior]);
+  const loader = {
+    getBoundingClientRect: () => ({ top: 32 }),
+    before() { top += 900; },
+  };
+  insertBefore(loader, [element()]);
+  assert.deepEqual(jumps, [[900, "instant"]]);
+  // Once the reader has scrolled away, the visible loader can expand normally.
+  top = -100;
+  insertBefore(loader, [element()]);
+  assert.equal(jumps.length, 1);
+});
+
+test("image requests start with their loading and referrer policies already set", () => {
+  const window = {};
+  class Image {
+    set src(url) {
+      this.request = [url, this.loading, this.fetchPriority, this.referrerPolicy];
+    }
+  }
+  runInNewContext(publicScript, { window, Image, document: { createElement: element, documentElement: {} } });
+  assert.deepEqual(window.PublicPage.image("first", "", { lead: true }).request,
+    ["first", "eager", "high", "no-referrer"]);
+  assert.deepEqual(window.PublicPage.image("next", "").request,
+    ["next", "lazy", undefined, "no-referrer"]);
+});
 
 test("job cards keep the source and full summary and omit unspecified requirements", () => {
   const { card, state } = page();
@@ -128,7 +176,7 @@ test("late featured replies stay hidden after navigation and short lists need no
 test("news renders before the archive, and retry only fetches the archive", async () => {
   const { load, state, requests, drawn, loader } = page();
   const ready = load();
-  assert.deepEqual(requests.map((r) => r.path), ["/digest?limit=6", "/days?limit=366"]);
+  assert.deepEqual(requests.map((r) => r.path), ["/digest?limit=4", "/days?limit=366"]);
   requests[0].resolve(digest);
   await settle();
   assert.deepEqual(drawn, [digest.day]);
@@ -168,7 +216,7 @@ test("an expired administrator preview falls back to public news", async () => {
   requests[1].reject({ status: 401 });
   await settle();
   assert.ok(requests[0].signal.aborted);
-  assert.equal(requests[2].path, "/digest?limit=6");
+  assert.equal(requests[2].path, "/digest?limit=4");
   requests[2].resolve(digest);
   requests[3].resolve(archive);
   requests[0].resolve(digest);
@@ -181,7 +229,7 @@ test("only confirmed public topics use the shared digest for a signed-in reader"
   state.personal = true;
   state.topics = [{ id: "x", own: false }, { id: "mine", own: true }];
   assert.equal(pagePath(digest.day, "x", "cursor"), "/digest?topic=x&day=2026-09-02&limit=12&after=cursor");
-  assert.equal(pagePath(digest.day), "/api/me/feed?day=2026-09-02&limit=6&compact=true");
+  assert.equal(pagePath(digest.day), "/api/me/feed?day=2026-09-02&limit=4&compact=true");
   for (const topic of ["mine", "unknown"]) {
     assert.match(pagePath(digest.day, topic, "cursor"), /^\/api\/me\/feed\?.*&compact=true$/);
   }
@@ -200,7 +248,7 @@ test("history accepts both a public digest and a compact personal reply", async 
     const previous = { ...digest, day: archive.days[1].day };
     assert.equal(requests[1].path, topic
       ? "/digest?topic=x&day=2026-09-01&limit=12"
-      : "/api/me/feed?day=2026-09-01&limit=6&compact=true");
+      : "/api/me/feed?day=2026-09-01&limit=4&compact=true");
     requests[1].resolve(topic ? previous : { digest: previous });
     await older;
     assert.equal(state.timeline[1], previous);

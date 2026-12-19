@@ -15,6 +15,8 @@
   const WAITING = "news.saved";
   const english = document.documentElement.lang === "en";
   const BOOKMARK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+  const bookmarkIcon = document.createElement("template");
+  bookmarkIcon.innerHTML = BOOKMARK;
   const waiting = () => {
     try { return JSON.parse(localStorage.getItem(WAITING)) || []; } catch { return []; }
   };
@@ -27,7 +29,7 @@
     }
   };
   const dress = (button) => {
-    button.innerHTML = BOOKMARK;
+    button.replaceChildren(bookmarkIcon.content.cloneNode(true));
     button.title = english ? "Save" : "收藏";
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-pressed", String(kept.has(button.dataset.bookmark)));
@@ -266,6 +268,17 @@
     readPath,
     contents,
     jumpTo,
+    // Set the loading policy before assigning src, even on detached cards.
+    image(src, alt, { lead = false, width, height } = {}) {
+      const image = width && height ? new Image(width, height) : new Image();
+      image.alt = alt;
+      image.loading = lead ? "eager" : "lazy";
+      if (lead) image.fetchPriority = "high";
+      image.decoding = "async";
+      image.referrerPolicy = "no-referrer";
+      image.src = src;
+      return image;
+    },
     // Settles once the account's bookmarks are known, those that waited in this browser kept.
     get bookmarksKnown() { return known; },
     // 收藏's switch for the story `id`, as a card carries it.

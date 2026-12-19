@@ -441,7 +441,7 @@ pub(crate) async fn feed(state: &AppState) {
         "<a class=tab href=\"/?topic=preview-shared&amp;lang=en\" aria-current=\"true\">Shared</a>",
         ">Workspace</a><a class=\"space-link button button-quiet button-small\" href=\"/?topic=preview-shared\" hreflang=\"zh-CN\">中文</a>",
         "aria-label=\"Back to top\"",
-        "<link rel=\"preload\" href=\"/digest?topic=preview-shared&amp;limit=12\" as=\"fetch\" crossorigin fetchpriority=\"high\">",
+        "<link rel=\"preload\" href=\"/digest?topic=preview-shared&amp;limit=12\" as=\"fetch\" fetchpriority=\"high\">",
     ] {
         assert!(english.contains(part), "{part}");
     }

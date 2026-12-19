@@ -1,7 +1,8 @@
 use super::{Cursor, PublicItem, Rendered, Snapshot, conditional, entity_tag, escape, page};
-use crate::clock;
+use crate::{clock, reading::Reader};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const NEWS: &str = "x";
@@ -15,7 +16,7 @@ pub(crate) async fn check_stored_page(state: &crate::state::AppState, topic: &st
         state,
         &[topic],
         day,
-        crate::reading::Reader::Public,
+        Reader::Public,
         None,
         None,
         super::MAX_LIMIT,
@@ -29,6 +30,29 @@ pub(crate) async fn check_stored_page(state: &crate::state::AppState, topic: &st
         serde_json::to_value(&stored.items).unwrap(),
         serde_json::to_value(&snapshot.items).unwrap()
     );
+    // The browser's first page is shared until this topic changes. Preview and
+    // dated requests must never borrow the public page's slot.
+    let mut query = super::DigestQuery {
+        topic: Some(topic.into()),
+        day: None,
+        limit: Some(super::TOPIC_PAGE_LIMIT),
+        after: None,
+        compact: false,
+    };
+    let render = |reader| state.digest.render(state, &query, reader);
+    let public = render(Reader::Public).await.unwrap();
+    assert!(Arc::ptr_eq(&public, &render(Reader::Public).await.unwrap()));
+    assert!(!Arc::ptr_eq(&public, &render(Reader::Admin).await.unwrap()));
+    state.digest.refresh(state, topic, day).await.unwrap();
+    let current = render(Reader::Public).await.unwrap();
+    assert!(!Arc::ptr_eq(&public, &current));
+    query.day = Some(day);
+    let dated = state
+        .digest
+        .render(state, &query, Reader::Public)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&current, &dated));
 }
 
 /// Items are told apart by `importance`; `published_at` grows with `n`, so higher `n`

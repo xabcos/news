@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 // API default; the homepage passes its smaller first-page limit explicitly.
 const DEFAULT_LIMIT: usize = 32;
+pub(crate) const TOPIC_PAGE_LIMIT: usize = 12;
 const MAX_LIMIT: usize = 128;
 const MAX_DAYS: i64 = 366;
 const DEFAULT_DAYS_LIMIT: i64 = 30;

@@ -2,11 +2,10 @@
 
 const $ = (selector) => document.querySelector(selector);
 const REFRESH_MS = 5 * 60 * 1000;
-// Items per topic per request. The first screen asks for one page; scrolling to the end of
-// a group silently fetches that group's next page. ALL starts every topic with fewer items,
-// which halves its first response.
+// ALL starts with a smaller slice of each topic. As a group nears the viewport,
+// its continuation uses the same page size as a single topic.
 const PAGE_LIMIT = 12;
-const ALL_PAGE_LIMIT = 6;
+const ALL_PAGE_LIMIT = 4;
 // Delay before a failed page request is retried, still without any visible message.
 const PAGE_RETRY_MS = 8000;
 const FETCH_TIMEOUT_MS = 20_000;
@@ -179,7 +178,11 @@ async function init() {
 }
 
 async function fetchJson(path, { signal, withEtag = false } = {}) {
-  const privatePath = path.startsWith("/api/");
+  // Public reads are same-site GETs. Match plain as=fetch preloads exactly,
+  // so WebKit reuses the in-flight request. Private reads never use preloads.
+  const options = path.startsWith("/api/")
+    ? { cache: "no-store" }
+    : { mode: "no-cors", credentials: "include" };
   const controller = new AbortController();
   let timedOut = false;
   const timer = window.setTimeout(() => {
@@ -193,8 +196,7 @@ async function fetchJson(path, { signal, withEtag = false } = {}) {
   }
   try {
     const response = await fetch(path, {
-      credentials: "same-origin",
-      cache: privatePath ? "no-store" : "default",
+      ...options,
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });
@@ -606,13 +608,19 @@ async function loadMoreItems(sentinel) {
   }
 }
 
-// Cards can land above the viewport when the bottom loader completes a group the reader
-// already scrolled past; the page must not jump under them.
+// After a section jump, the previous group's loader can still be visible just
+// above the focused heading. Keep that heading in place as its cards arrive.
 function insertBefore(sentinel, nodes) {
   if (!nodes.length) return;
-  const before = NATIVE_SCROLL_ANCHORING ? 0 : sentinel.getBoundingClientRect().top;
+  const focus = document.activeElement;
+  const top = focus?.matches(".group-title h2") ? focus.getBoundingClientRect().top : -1;
+  const pinned = top >= 0 && top < window.innerHeight;
+  const before = pinned ? top : NATIVE_SCROLL_ANCHORING ? 0 : sentinel.getBoundingClientRect().top;
   sentinel.before(...nodes);
-  if (before < 0) window.scrollBy(0, sentinel.getBoundingClientRect().top - before);
+  if (pinned || before < 0) {
+    const delta = (pinned ? focus : sentinel).getBoundingClientRect().top - before;
+    if (delta) window.scrollBy({ top: delta, behavior: "instant" });
+  }
 }
 
 function updateHistoryLoader() {
@@ -853,13 +861,7 @@ function renderInsightGallery(images) {
     const link = sourceLink(image.source_url || image.url, "");
     if (link) {
       link.className = "insight-gallery-media";
-      const img = document.createElement("img");
-      img.src = image.url;
-      img.alt = pick(image, "caption");
-      img.loading = index === 0 ? "eager" : "lazy";
-      if (index === 0) img.fetchPriority = "high";
-      img.decoding = "async";
-      img.referrerPolicy = "no-referrer";
+      const img = PublicPage.image(image.url, pick(image, "caption"), { lead: index === 0 });
       img.addEventListener("error", () => figure.remove(), { once: true });
       link.append(img);
       figure.append(link);
@@ -1026,7 +1028,7 @@ function renderWorth({ articles, commentary }) {
     const limit = worthWide.matches ? 6 : 4;
     const count = state.worthExpanded ? articles.length : Math.min(limit, articles.length);
     while (cards.childElementCount > count) cards.lastElementChild.remove();
-    for (let i = cards.childElementCount; i < count; i++) cards.append(worthCard(articles[i]));
+    for (let i = cards.childElementCount; i < count; i++) cards.append(worthCard(articles[i], i === 0));
     more.hidden = articles.length <= limit;
     if (more.hidden) return;
     more.setAttribute("aria-expanded", String(state.worthExpanded));
@@ -1037,16 +1039,14 @@ function renderWorth({ articles, commentary }) {
   el.worth.replaceChildren(heading, cards, more);
 }
 
-function worthCard(article) {
+function worthCard(article, lead) {
   const link = worthLink(article.title, `/articles/${article.id}`);
   const card = document.createElement("article");
   card.className = "worth-card";
   if (article.cover) {
     const media = Object.assign(document.createElement("a"), { className: "image-news-media", href: link.href, tabIndex: -1 });
     media.setAttribute("aria-hidden", "true");
-    media.append(Object.assign(new Image(article.width || undefined, article.height || undefined), {
-      alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", src: article.cover,
-    }));
+    media.append(PublicPage.image(article.cover, "", { lead, width: article.width, height: article.height }));
     card.append(media);
   }
   const meta = document.createElement("p");
@@ -1088,7 +1088,7 @@ function renderDayBlock(digest, showDayHeading = true) {
     block.append(emptyState(digest.topics || [], digest.day));
     return block;
   }
-  block.append(...renderGroups(digest));
+  block.append(...renderGroups(digest, !showDayHeading && Boolean(state.topic)));
   if (!state.topic && !showDayHeading) {
     const titles = [...block.querySelectorAll(".group-title h2")];
     if (titles.length > 1) {
@@ -1127,7 +1127,7 @@ function savedSearch() {
   return form;
 }
 
-function renderGroups(digest) {
+function renderGroups(digest, firstPage) {
   const groups = digest.topics || [];
   const visible = groups.filter((group) => (group.items || []).length);
   const single = visible.length === 1;
@@ -1158,18 +1158,18 @@ function renderGroups(digest) {
       cards.className = "postcards";
       section.append(cards);
     }
-    cards.append(...(group.items || []).map((item) => renderGroupItem(group, item)));
+    cards.append(...group.items.map((item, index) => renderGroupItem(group, item, firstPage && index === 0)));
     if (group.next) cards.append(groupSentinel(digest, group));
     return section;
   });
 }
 
-function renderGroupItem(group, item) {
-  if (group.id === PHOTO_TOPIC) return photoCard(item);
-  if (group.id === TRAVEL_TOPIC) return TravelUI.postcard(item, { when: relativeTime(item.first_seen_at) });
+function renderGroupItem(group, item, lead = false) {
+  if (group.id === PHOTO_TOPIC) return photoCard(item, lead);
+  if (group.id === TRAVEL_TOPIC) return TravelUI.postcard(item, { lead, when: relativeTime(item.first_seen_at) });
   const section = sectionOf(group.id);
   if (section) {
-    const article = imageNewsCard(item);
+    const article = imageNewsCard(item, lead);
     article.classList.add("catalog-card", `catalog-${group.id}`);
     const role = CATALOG[section].roles[state.lang === "en" ? "en" : "zh"][item.catalog?.role];
     if (role) article.querySelector(".item-meta").prepend(span(role, "badge catalog-role"));
@@ -1189,18 +1189,18 @@ function renderGroupItem(group, item) {
     return article;
   }
   if (CARD_SHAPES.has(group.id)) {
-    const article = imageNewsCard(item);
+    const article = imageNewsCard(item, lead);
     article.classList.add(CARD_SHAPES.get(group.id));
     return group.id === FUN_TOPIC ? TravelUI.pack(article) : article;
   }
-  return CARD_TOPICS.has(group.id) ? imageNewsCard(item) : card(item, group.id === "reads");
+  return CARD_TOPICS.has(group.id) ? imageNewsCard(item, lead) : card(item, group.id === "reads");
 }
 
 // Photographs of one row share a height; each keeps its own ratio, so none is cropped.
 const photoItems = new WeakMap();
 let lightbox = null;
 
-function photoCard(item) {
+function photoCard(item, lead) {
   const figure = document.createElement("figure");
   figure.className = "photo";
   const { url = "", width, height } = item.image || {};
@@ -1210,12 +1210,7 @@ function photoCard(item) {
   link.href = item.url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  const image = document.createElement("img");
-  image.src = url;
-  image.alt = pick(item.image || {}, "caption") || pick(item, "title");
-  image.loading = "lazy";
-  image.decoding = "async";
-  image.referrerPolicy = "no-referrer";
+  const image = PublicPage.image(url, pick(item.image || {}, "caption") || pick(item, "title"), { lead });
   // A photograph the file server no longer keeps hides its card; the lightbox steps over it.
   image.addEventListener("error", () => { figure.hidden = true; }, { once: true });
   link.append(image);
@@ -1376,7 +1371,7 @@ async function togglePublished(item) {
   }
 }
 
-function imageNewsCard(item) {
+function imageNewsCard(item, lead) {
   const article = card(item);
   article.classList.add("image-news-card");
   const image = item.image?.url;
@@ -1386,13 +1381,7 @@ function imageNewsCard(item) {
   link.href = item.url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  const element = document.createElement("img");
-  element.src = image;
-  element.alt = pick(item.image, "caption") || pick(item, "title");
-  element.loading = "lazy";
-  element.fetchPriority = "low";
-  element.decoding = "async";
-  element.referrerPolicy = "no-referrer";
+  const element = PublicPage.image(image, pick(item.image, "caption") || pick(item, "title"), { lead });
   element.addEventListener("error", () => link.remove(), { once: true });
   link.append(element);
   article.prepend(link);
