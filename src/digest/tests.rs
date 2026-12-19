@@ -50,6 +50,7 @@ fn item(n: u8, pinned: bool) -> PublicItem {
         importance: i16::from(n),
         pinned,
         image: None,
+        job: None,
         travel: None,
         catalog: None,
         hidden: false,

@@ -11,6 +11,13 @@ const english = document.documentElement.lang === "en";
   const vendors = [...catalog.querySelectorAll(".llm-vendor")];
   const search = toolbar.querySelector(".llm-search");
   const filters = [...toolbar.querySelectorAll("[data-region], [data-category]")];
+  const jump = toolbar.querySelector(".llm-jump");
+  for (const vendor of vendors) jump.add(new Option(vendor.querySelector("h2").textContent, vendor.id));
+  jump.addEventListener("change", () => {
+    const vendor = vendors.find(v => v.id === jump.value);
+    jump.selectedIndex = 0;
+    if (vendor && !vendor.hidden) PublicPage.jumpTo(vendor);
+  });
   const empty = document.createElement("p");
   empty.className = "llm-empty";
   empty.hidden = true;
@@ -18,11 +25,31 @@ const english = document.documentElement.lang === "en";
   catalog.append(empty);
   const chosen = { region: "all", category: "all" };
 
+  // On phones, offer the same filters as compact native pickers.
+  const pickers = new Map();
+  for (const group of toolbar.querySelectorAll(".llm-filter")) {
+    const select = document.createElement("select");
+    const key = Object.keys(group.firstElementChild.dataset)[0];
+    const name = group.getAttribute("aria-label");
+    select.setAttribute("aria-label", name);
+    for (const button of group.children) {
+      const value = button.dataset[key];
+      const label = value === "all" ? (english ? `All · ${name}` : `全部${name}`) : button.textContent;
+      select.add(new Option(label, value));
+    }
+    select.addEventListener("change", () => {
+      chosen[key] = select.value;
+      apply();
+    });
+    group.after(select);
+    pickers.set(key, select);
+  }
+
   // Filtering hides rows in place; without JavaScript every provider stays listed.
   function apply() {
     const query = search.value.trim().toLowerCase();
     let shown = 0;
-    for (const vendor of vendors) {
+    for (const [index, vendor] of vendors.entries()) {
       const inRegion = chosen.region === "all" || vendor.dataset.region === chosen.region;
       let visible = 0;
       for (const group of vendor.querySelectorAll(".llm-group")) {
@@ -36,10 +63,13 @@ const english = document.documentElement.lang === "en";
         group.hidden = rows === 0;
         visible += rows;
       }
-      vendor.hidden = visible === 0;
+      const option = jump.options[index + 1];
+      option.disabled = option.hidden = vendor.hidden = visible === 0;
       shown += visible;
     }
     empty.hidden = shown > 0;
+    jump.disabled = !shown;
+    for (const [key, picker] of pickers) picker.value = chosen[key];
     for (const button of filters) {
       const [key, value] = Object.entries(button.dataset)[0];
       button.setAttribute("aria-pressed", String(chosen[key] === value));
@@ -54,7 +84,7 @@ const english = document.documentElement.lang === "en";
     });
   }
   search.addEventListener("input", apply);
-  toolbar.hidden = false;
+  toolbar.hidden = !vendors.length;
 
   // An opened row becomes the address, so a model can be linked directly.
   catalog.addEventListener("toggle", (event) => {

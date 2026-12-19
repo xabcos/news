@@ -259,7 +259,7 @@ async fn items(
 ) -> Result<(Vec<PublicItem>, Option<String>)> {
     let mut query = QueryBuilder::new("SELECT items.id, items.title, items.title_en, items.summary, items.summary_en, items.url, items.source,
         items.published_at, items.first_seen_at, items.tags, items.tags_en, items.importance, items.pinned,
-        items.image - 'origin_url' - 'expires_at' - 'content_hash' AS image, items.hidden, NULL::jsonb AS travel, ");
+        items.image - 'origin_url' - 'expires_at' - 'content_hash' AS image, items.hidden, items.job, NULL::jsonb AS travel, ");
     query
         .push(item_json(section))
         .push(" AS catalog FROM items JOIN topics t ON t.id = items.topic_id ")

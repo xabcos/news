@@ -1,7 +1,7 @@
 SELECT t.id AS topic_id, t.feed_revision, selected.total, selected.updated_at,
        items.id, items.title, items.summary, items.title_en, items.summary_en,
        items.url, items.source, items.published_at, items.first_seen_at, items.tags,
-       items.tags_en, items.importance, items.pinned, items.hidden, items.image,
+       items.tags_en, items.importance, items.pinned, items.hidden, items.image, items.job,
        {travel} AS travel,
        CASE WHEN t.id = ANY($12) THEN {culture}
             WHEN t.id = ANY($13) THEN {gadgets} END AS catalog

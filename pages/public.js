@@ -94,10 +94,178 @@
     mark();
   }
 
+  const label = (zh, en) => english ? en : zh;
+  const normalize = text => text.normalize("NFKC").toLowerCase();
+  const element = (tag, className, text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
+  const directoryTitle = label("全部栏目", "All sections");
+
+  // Read the live tabs when opening. The original links remain in their editorial
+  // order for horizontal swipes, personal topics and the feed's in-place navigation.
+  function directory(bar, compact) {
+    const tabs = bar.querySelector(".tabs");
+    const trigger = element("button", "directory-button", directoryTitle);
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.setAttribute("aria-expanded", "false");
+    bar.querySelector(".tools").prepend(trigger);
+    bar.classList.add("has-directory");
+
+    const dialog = element("dialog", "directory");
+    dialog.setAttribute("aria-label", directoryTitle);
+    const search = element("input", "directory-search");
+    search.type = "search";
+    search.placeholder = label("搜索栏目", "Find a section");
+    search.setAttribute("aria-label", search.placeholder);
+    search.autocomplete = "off";
+    const close = element("button", "button button-quiet", label("关闭", "Close"));
+    const head = element("div", "directory-head");
+    head.tabIndex = -1;
+    head.append(element("h2", "", directoryTitle), search, close);
+    const grid = element("div", "directory-grid");
+    const empty = element("p", "muted", label("没有匹配的栏目", "No matching sections"));
+    empty.setAttribute("role", "status");
+    dialog.append(head, grid, empty);
+    document.body.append(dialog);
+
+    const groups = [
+      [label("新闻与动态", "News"), ["all", "insight", "x", "buzz", "p", "china-ai", "overseas-ai", "events"]],
+      [label("科技与产业", "Technology"), ["jobs", "gossip", "security", "maker", "github", "frontier", "gadgets", "llm"]],
+      [label("专题与阅读", "Features"), ["research", "articles", "people", "tracker", "reads", "travel", "culture"]],
+      [label("实践与工具", "Practice & tools"), ["cases", "biz", "issues", "agents"]],
+      [label("其他栏目", "More"), []],
+      [label("我的主题", "My topics"), []],
+    ];
+    function render() {
+      const query = normalize(search.value.trim());
+      const sections = groups.map(([name]) => {
+        const section = element("section", "");
+        section.append(element("h3", "", name));
+        return section;
+      });
+      for (const tab of tabs.children) {
+        const url = new URL(tab.href);
+        const id = url.searchParams.get("topic") || url.pathname.slice(1) || "all";
+        const name = id === "all" ? label("全部新闻", "All news")
+          : id === "insight" ? label("AI 日报", "AI daily") : tab.textContent;
+        if (query && !normalize(`${name} ${tab.textContent} ${id}`).includes(query)) continue;
+        const link = element("a", normalize(name).length > 10 ? "long" : "", name);
+        link.href = tab.href;
+        if (tab.hasAttribute("aria-current")) link.setAttribute("aria-current", "page");
+        link.addEventListener("click", event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          dialog.close();
+          tab.click();
+        });
+        const index = groups.findIndex(([, ids]) => ids.includes(id));
+        const section = "own" in tab.dataset ? sections.at(-1) : index < 0 ? sections.at(-2) : sections[index];
+        section.append(link);
+      }
+      grid.replaceChildren(...sections.filter(section => section.childElementCount > 1));
+      empty.hidden = Boolean(grid.childElementCount);
+    }
+    trigger.addEventListener("click", () => {
+      search.value = "";
+      render();
+      // On phones a search field taking focus would cover the sections with a keyboard.
+      head.autofocus = compact.matches;
+      search.autofocus = !compact.matches;
+      dialog.showModal();
+      dialog.scrollTop = 0;
+      trigger.setAttribute("aria-expanded", "true");
+    });
+    search.addEventListener("input", render);
+    search.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      grid.querySelector("a")?.click();
+    });
+    close.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", event => {
+      const r = dialog.getBoundingClientRect();
+      if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
+    });
+    dialog.addEventListener("close", () => trigger.setAttribute("aria-expanded", "false"));
+    function sync() {
+      const current = tabs.querySelector('[aria-current="true"]');
+      const saved = bar.querySelector('.saved-link[aria-current="true"]');
+      const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
+      trigger.textContent = compact.matches && name ? name : directoryTitle;
+      trigger.setAttribute("aria-label", name ? `${name} · ${directoryTitle}` : directoryTitle);
+      if (!compact.matches && current) {
+        const strip = tabs.getBoundingClientRect();
+        const active = current.getBoundingClientRect();
+        if (active.left < strip.left || active.right > strip.right) {
+          current.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      }
+      if (dialog.open) render();
+    }
+    new ResizeObserver(sync).observe(tabs);
+    new MutationObserver(sync).observe(bar, { subtree: true, attributeFilter: ["aria-current"] });
+    sync();
+  }
+
+  function jumpTo(heading) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+
+  // Articles and the daily share an outline. There is at most one per page, even
+  // when the news feed replaces a daily without a full navigation.
+  let trackSection;
+  function contents(after, headings) {
+    if (headings.length < 3) return;
+    const wide = matchMedia("(min-width: 80rem)");
+    const box = element("details", "contents");
+    const title = label("本文目录", "Contents");
+    const summary = element("summary", "", title);
+    summary.append(element("span", "muted", label(`${headings.length} 节`, `${headings.length} sections`)));
+    const nav = element("nav", "");
+    nav.setAttribute("aria-label", title);
+    box.append(summary, nav);
+    const targets = Array.from(headings);
+    const links = targets.map(heading => {
+      const link = element("button", "", heading.textContent);
+      link.addEventListener("click", () => {
+        if (!wide.matches) box.open = false;
+        jumpTo(heading);
+      });
+      nav.append(link);
+      return link;
+    });
+    let selected = -1;
+    let expanded;
+    trackSection = () => {
+      if (!after.isConnected) { trackSection = null; return; }
+      if (wide.matches !== expanded) {
+        if (wide.matches) after.parentElement.prepend(box);
+        else after.after(box);
+        box.open = expanded = wide.matches;
+      }
+      if (!box.open) return;
+      const next = targets.findLastIndex(h => h.getBoundingClientRect().top <= window.innerHeight * .25);
+      if (selected === next) return;
+      links[selected]?.removeAttribute("aria-current");
+      selected = next;
+      const current = links[next];
+      if (current) {
+        current.setAttribute("aria-current", "location");
+        if (current.offsetTop < nav.scrollTop || current.offsetTop + current.offsetHeight > nav.scrollTop + nav.clientHeight) {
+          nav.scrollTop = current.offsetTop - nav.clientHeight / 2;
+        }
+      }
+    };
+    trackSection();
+    box.addEventListener("toggle", () => trackSection?.());
+  }
+
   // Shared by the news feed and server-rendered public pages.
   window.PublicPage = {
     role,
     readPath,
+    contents,
+    jumpTo,
     // Settles once the account's bookmarks are known, those that waited in this browser kept.
     get bookmarksKnown() { return known; },
     // 收藏's switch for the story `id`, as a card carries it.
@@ -263,15 +431,20 @@
       };
     },
 
-    // A server-rendered page: `init`, and its tab in view.
+    // Handbook chapters already have their own navigation.
     page() {
       window.PublicPage.init();
-      document.querySelector('.tabs [aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const heading = document.querySelector(".read-heading");
+      if (heading && !heading.closest(".handbook-layout")) {
+        contents(heading, document.querySelectorAll(".read-body h2"));
+      }
     },
 
     init({ canSwipe = () => true } = {}) {
       bookmarks();
       const topbar = document.querySelector(".topbar");
+      const mobile = window.matchMedia("(max-width: 768px)");
+      directory(topbar, mobile);
       const backToTop = document.querySelector("#backToTop");
       let last = window.scrollY;
       let visible = false;
@@ -289,6 +462,7 @@
         }
         backToTop.classList.toggle("is-visible", visible);
         last = y;
+        trackSection?.();
       };
       window.addEventListener("scroll", update, { passive: true });
       window.addEventListener("resize", update);
@@ -300,7 +474,6 @@
       });
       update();
 
-      const mobile = window.matchMedia("(max-width: 768px)");
       let gesture = null;
       let suppressClickUntil = 0;
       document.addEventListener("pointerdown", (event) => {

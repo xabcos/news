@@ -18,6 +18,8 @@ struct DigestBody<'a> {
     day: Option<Day>,
     timezone: &'a str,
     topics: Vec<TopicDigest<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_trends: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -249,7 +251,15 @@ pub(super) async fn render(
             items,
         });
     }
+    // Only the first page of the Jobs feed needs a trend summary.
+    let skill_trends =
+        if filter == Some(crate::jobs::TOPIC) && query.day.is_none() && after.is_none() {
+            crate::jobs::trends(&state.pool, Day::today()).await?
+        } else {
+            None
+        };
     let digest = DigestBody {
+        skill_trends,
         day,
         timezone: clock::ZONE,
         topics: groups,

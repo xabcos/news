@@ -129,6 +129,7 @@ pub struct Candidate {
     pub importance: i64,
     #[serde(default)]
     pub(crate) image: Option<NewsImage>,
+    pub(crate) job: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +352,7 @@ pub struct NewItem {
     pub tags_en: Vec<String>,
     pub importance: i16,
     pub(crate) image: Option<NewsImage>,
+    pub(crate) job: Option<Value>,
 }
 
 /// Asks the model for fresh stories on the topic. Transient upstream failures (429, 5xx,
@@ -446,6 +448,7 @@ pub(crate) fn request_body(
         ),
         "text": crate::ai::format("news_digest", match crate::catalog::section(topic) {
             _ if travel => crate::travel::schema(),
+            _ if crate::jobs::is_jobs(topic) => crate::jobs::schema(schema()),
             Some(section) => crate::catalog::schema(schema(), topic, section),
             None => schema(),
         }),
@@ -467,7 +470,9 @@ fn instructions(topic: &Topic) -> String {
     }
 
     let fashion = topic.owner_user_id.is_none() && topic.id == FASHION_TOPIC_ID;
-    let verification = if topic.id == "gossip" && topic.owner_user_id.is_none() {
+    let verification = if crate::jobs::is_jobs(topic) {
+        crate::jobs::FOCUS
+    } else if topic.id == "gossip" && topic.owner_user_id.is_none() {
         "本栏可收录有公开原始来源的爆料、传闻、回应和用户反馈。标题与摘要必须明确消息归属及尚未证实的部分；来源发帖时间不等于传闻已发生，不把推测写成确定事实。"
     } else if fashion {
         "只收录可核实的新内容，未经确认的传闻不要写成既成事实。品牌、设计师与模特保留原文写法（如 Chanel、Miu Miu、Matthieu Blazy），明星用中文读者熟悉的名字，没有通行中文名时保留原文；季度写作「2027 春夏成衣」「2026 秋冬高级定制」「2027 早春度假」这样的说法。tags 与 tags_en 的第一个标签写类别：秀场、街拍、明星穿搭、红毯、潮流或美妆（Runway、Street Style、Celebrity Style、Red Carpet、Trends、Beauty），其余写品牌、人物或单品。"
@@ -581,6 +586,7 @@ pub fn validate(candidate: Candidate, cutoff: SystemTime) -> Option<NewItem> {
         tags_en: clean_tags(&candidate.tags_en),
         importance: candidate.importance.clamp(1, 5) as i16,
         image,
+        job: candidate.job.as_ref().and_then(crate::jobs::details),
     })
 }
 
@@ -676,7 +682,7 @@ fn clip(value: &str, max: usize) -> String {
 }
 
 /// A title or a summary, cut to `max`, without the source marks a search answer leaves in it.
-fn words(value: &str, max: usize) -> String {
+pub(crate) fn words(value: &str, max: usize) -> String {
     clip(&crate::articles::xabc::uncited(value), max)
 }
 
@@ -752,10 +758,16 @@ mod tests {
             start: now - clock::HOUR * 24,
             end: now,
         };
-        for id in ["x", "digital", "movie", "travel"] {
+        for id in ["x", "digital", "movie", "travel", "jobs"] {
             let body = request_body(&topic(id), now, &[], window, "");
-            assert!(strict(&body["text"]["format"]["schema"]), "{id}");
+            let schema = &body["text"]["format"]["schema"];
+            assert!(strict(schema), "{id}");
+            let fields = &schema["properties"]["items"]["items"]["properties"];
+            assert_eq!(fields.get("job").is_some(), id == "jobs");
         }
+        let mut personal = topic("jobs");
+        personal.owner_user_id = Some(1);
+        assert!(!crate::jobs::is_jobs(&personal));
     }
 
     #[test]
@@ -805,6 +817,7 @@ mod tests {
             tags: vec!["a".into(), "a".into(), "".into(), "b".into()],
             tags_en: vec!["alpha".into(), "alpha".into(), "".into(), "beta".into()],
             importance: 9,
+            job: None,
             image: None,
         }
     }

@@ -44,7 +44,7 @@ const FROM: &str = " FROM articles a JOIN authors w ON w.user_id = a.author_id J
 const LIST: Chrome<'static> = Chrome {
     current: "articles",
     section: "reads articles article-cards",
-    stylesheet: "/reads.css?v=24",
+    stylesheet: "/reads.css?v=25",
     script: "/reads.js?v=13",
     feed: ("News", "/feed.xml"),
 };
@@ -556,12 +556,8 @@ fn ask_box(en: bool) -> String {
         "<form class=research-ask><input name=question maxlength={} placeholder=\"{hint}\" aria-label=\"{hint}\" required><label class=research-public hidden><input type=checkbox name=public checked>{}</label><button type=submit>{}</button></form>",
         research::QUESTION_CHARS,
         choose(en, "公开", "Public"),
-        choose(en, "调研", "Ask"),
-        hint = choose(
-            en,
-            "想了解什么，调研一下你就知道！",
-            "What do you want to know? Ask, and find out!"
-        ),
+        choose(en, "发起调研", "Ask"),
+        hint = choose(en, "输入新的调研问题", "Ask a new question"),
     )
 }
 

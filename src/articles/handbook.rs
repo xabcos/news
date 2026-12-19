@@ -635,7 +635,7 @@ const OFFICIAL: [(&str, &[Link]); 6] = [
 const HUB: Chrome<'static> = Chrome {
     current: TOPIC,
     section: "reads handbook-hub",
-    stylesheet: "/reads.css?v=24",
+    stylesheet: "/reads.css?v=25",
     script: "/reads.js?v=13",
     feed: ("Codex & Claude", "/feed.xml?topic=agents"),
 };

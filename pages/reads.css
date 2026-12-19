@@ -142,5 +142,16 @@
   .reads-heading p, .reads-views { font-size: .75rem; }
   .reads-views { gap: .8rem; }
   .read-heading { margin-bottom: 1.8rem; }
+  .read-heading:has(+ .contents) { margin-bottom: 1rem; }
+  .article-cover { margin-bottom: 1.2rem; }
+  .read-title h1 { font-size: clamp(1.2rem, 5.3vw, 1.55rem); line-height: 1.45; text-wrap: pretty; }
+  .read-title h1 .phrase { max-width: 100%; }
+  .articles:not(.handbook) .read-title:has(> .bookmark) { display: block; }
+  .articles:not(.handbook) .read-title > .bookmark { float: right; margin-top: .55rem; }
   .read-body { font-size: 1rem; }
+}
+@media (max-width: 360px) {
+  .reads-heading:has(.research-ask) p { display: none; }
+  .reads-views { margin-left: auto; }
+  .research-ask button { padding-inline: .85rem; }
 }

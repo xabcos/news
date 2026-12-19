@@ -25,6 +25,7 @@ fn proposal(url: &str, image: Option<&str>) -> NewItem {
         tags: vec!["人像".into()],
         tags_en: vec!["Portrait".into()],
         importance: 4,
+        job: None,
         image: image.map(|url| NewsImage {
             url: url.into(),
             source_url: "https://x.com/alice/status/2105000000000000001".into(),

@@ -51,6 +51,9 @@ const TEXT = {
     empty: "这一天还没有内容", latest: "查看最近有内容的一天",
     personalEmpty: "还没有可阅读的内容", manageTopics: "管理我的主题",
     savedSearch: "搜索收藏", savedNone: "收藏里没有找到",
+    required: "必备", preferred: "加分", fullSummary: "完整摘要",
+    skills: "技能趋势", skill: "技能", recentWeek: "近 7 天", priorWeek: "前 7 天",
+    sample: (n) => `${n} 个岗位`, sampleNote: "只统计已标注技能的公开岗位，同一岗位的同一技能只计一次。",
     savedEmpty: "还没有收藏。点新闻卡片上的书签，把值得再看的留在这里。", savedSignedOut: "登录后查看收藏；在这台设备上标过的，登录后一并存进来。", signIn: "登录",
     insightEmpty: "XAI 日报将在今日生成后显示。", insightLabel: "XAI 日报",
     hotspots: "今日热点", gossip: "AI 圈热议", references: "参考来源", archive: "资料图", changes: "趋势分析", figures: "今日数字", watchSignals: "后续观察", coverSource: "原文",
@@ -66,6 +69,9 @@ const TEXT = {
     empty: "Nothing collected for this day yet", latest: "Go to the latest day with content",
     personalEmpty: "Nothing to read yet", manageTopics: "Manage my topics",
     savedSearch: "Search saved", savedNone: "Nothing saved matches",
+    required: "Required", preferred: "Preferred", fullSummary: "Full summary",
+    skills: "Skill trends", skill: "Skill", recentWeek: "Last 7 days", priorWeek: "Prior 7 days",
+    sample: (n) => `${n} ${n === 1 ? "job" : "jobs"}`, sampleNote: "Each skill counts once per public job with skill data.",
     savedEmpty: "Nothing saved yet. The bookmark on a story keeps it here.", savedSignedOut: "Sign in to see what you saved; stories marked on this device are kept once you do.", signIn: "Sign in",
     insightEmpty: "XAI Daily will appear after today's edition is generated.", insightLabel: "XAI Daily",
     hotspots: "Today’s headlines", gossip: "AI buzz", references: "References", archive: "Archive photo", changes: "Trend analysis", figures: "By the numbers", watchSignals: "Signals ahead", coverSource: "Source",
@@ -169,7 +175,6 @@ async function init() {
   // old `/api/me` probe, and the tabs come with the page.
   state.personal = viewerRole() === "user";
   renderTabs();
-  scrollActiveTab("auto");
   await load();
 }
 
@@ -410,6 +415,7 @@ async function load(silent = false) {
     // A background refresh only repaints when something actually changed.
     if (silent
       && digest.day === current?.day
+      && JSON.stringify(digest.skill_trends) === JSON.stringify(current?.skill_trends)
       && !digestGroupsChanged(digest.topics, current?.topics)) {
       updateHistoryBoundary();
       setStatus("");
@@ -666,9 +672,6 @@ function renderTabs() {
     if ((tab.dataset.topic ?? tabTopic(tab)) === state.topic) tab.setAttribute("aria-current", "true");
     else tab.removeAttribute("aria-current");
   }
-  // Browser back/forward, a reader's own topics and the tabs' own links can all select a tab
-  // outside the strip's horizontal viewport.
-  window.requestAnimationFrame(() => scrollActiveTab());
 }
 
 // The feed topic a tab opens on this page, or null when it opens a page of its own.
@@ -699,21 +702,6 @@ function renderTravelMap() {
   travelMap.hidden = true;
   el.digest.before(travelMap);
   TravelUI.map(travelMap);
-}
-
-// The strip moves only to bring the tab into view, as little as it must: at once as the page
-// opens (styles.css does it before the first frame where it can), gliding when a tab is chosen.
-function scrollActiveTab(behavior = "smooth") {
-  const active = el.tabs.querySelector('[aria-current="true"]');
-  if (!active?.scrollIntoView) return;
-  const tabsRect = el.tabs.getBoundingClientRect();
-  const activeRect = active.getBoundingClientRect();
-  if (activeRect.left >= tabsRect.left && activeRect.right <= tabsRect.right) return;
-  active.scrollIntoView({
-    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : behavior,
-    block: "nearest",
-    inline: "nearest",
-  });
 }
 
 function render(preserveScroll = false, scrollTop = window.scrollY, { latestOnly = false } = {}) {
@@ -802,6 +790,7 @@ function renderInsight(insight, preserveScroll = false, scrollTop = window.scrol
     section.append(references);
   }
   el.digest.append(section);
+  PublicPage.contents(heading, section.querySelectorAll(".insight-change h3, .insight-group .group-title h2"));
   el.shell.classList.remove("is-loading");
   if (preserveScroll) {
     window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
@@ -1094,11 +1083,30 @@ function renderDayBlock(digest, showDayHeading = true) {
     block.append(divider);
   }
   if (state.topic === SAVED_ID && viewerRole()) block.append(savedSearch());
+  if (!showDayHeading && digest.skill_trends) block.append(skillTrends(digest.skill_trends));
   if (!totalItems(digest)) {
     block.append(emptyState(digest.topics || [], digest.day));
     return block;
   }
   block.append(...renderGroups(digest));
+  if (!state.topic && !showDayHeading) {
+    const titles = [...block.querySelectorAll(".group-title h2")];
+    if (titles.length > 1) {
+      const jump = document.createElement("select");
+      jump.className = "group-jump";
+      const label = state.lang === "en" ? "Jump to section" : "跳至栏目";
+      jump.setAttribute("aria-label", label);
+      jump.add(new Option(label, ""));
+      titles.forEach((title, index) => jump.add(new Option(title.textContent, index)));
+      jump.addEventListener("change", () => {
+        const target = titles[jump.value];
+        if (!target) return;
+        jump.selectedIndex = 0;
+        PublicPage.jumpTo(target);
+      });
+      titles[0].after(jump);
+    }
+  }
   return block;
 }
 
@@ -1435,6 +1443,60 @@ function emptyState(groups, day) {
   return box;
 }
 
+function disclosure(className, label) {
+  const details = document.createElement("details");
+  details.className = className;
+  const summary = document.createElement("summary");
+  summary.textContent = label;
+  details.append(summary);
+  return details;
+}
+
+function skillTrends({ recent, previous, skills }) {
+  const text = t();
+  const box = disclosure("skill-trends", text.skills);
+  box.firstChild.append(span(`${text.recentWeek} · ${text.sample(recent)}`, "muted"));
+  const table = document.createElement("table");
+  table.setAttribute("aria-label", text.skills);
+  const head = table.createTHead().insertRow();
+  const columns = [text.skill, text.recentWeek];
+  if (previous) columns.push(text.priorWeek);
+  for (const column of columns) {
+    const th = document.createElement("th");
+    th.textContent = column;
+    head.append(th);
+  }
+  const body = table.createTBody();
+  for (const skill of skills) {
+    const row = body.insertRow();
+    row.insertCell().textContent = skill.name;
+    row.insertCell().textContent = skill.recent;
+    if (previous) row.insertCell().textContent = skill.previous;
+  }
+  const prior = previous ? `${text.priorWeek} · ${text.sample(previous)}${state.lang === "en" ? ". " : "。"}` : "";
+  box.append(table, span(prior + text.sampleNote, "muted"));
+  return box;
+}
+
+function jobDetails(article, job, title, summary) {
+  const task = document.createElement("p");
+  task.textContent = job.task;
+  const requirements = document.createElement("dl");
+  for (const key of ["required", "preferred"]) {
+    if (!job[key]) continue;
+    const term = document.createElement("dt");
+    term.textContent = t()[key];
+    const value = document.createElement("dd");
+    value.textContent = job[key];
+    requirements.append(term, value);
+  }
+  const full = disclosure("job-summary", t().fullSummary);
+  if (title !== job.role) full.append(span(title, "item-source"));
+  full.append(summary);
+  article.classList.add("job-item");
+  article.append(task, requirements, full);
+}
+
 function card(item, reading = false) {
   const article = document.createElement("article");
   article.className = "item";
@@ -1443,7 +1505,11 @@ function card(item, reading = false) {
   meta.className = "item-meta";
   // Publication dates are often only known to the day and arrive as midnight UTC;
   // the collection time is the reliable freshness signal shown in the feed.
-  meta.append(span(item.source || hostOf(item.url), "item-source"), span("·", "item-dot"), span(relativeTime(item.first_seen_at), "item-time"));
+  const job = item.job?.[state.lang];
+  meta.append(span(item.source || hostOf(item.url), "item-source"));
+  if (job?.location) meta.append(span(job.location, "job-location"));
+  else meta.append(span("·", "item-dot"));
+  meta.append(span(relativeTime(item.first_seen_at), "item-time"));
   // Only industry-level events (5): a 4 went to two items in five, too many to stand out.
   if (item.importance === 5) meta.append(span(t().top, "badge badge-top"));
   if (Date.parse(item.first_seen_at) > state.lastVisit) meta.append(span(t().fresh, "badge badge-new"));
@@ -1459,14 +1525,19 @@ function card(item, reading = false) {
     link.target = "_blank";
     link.rel = "noopener noreferrer";
   }
-  link.textContent = pick(item, "title");
+  link.textContent = job?.role || pick(item, "title");
   title.append(link);
 
   const summary = document.createElement("p");
   summary.className = "item-summary";
   summary.textContent = pick(item, "summary");
 
-  article.append(meta, title, summary);
+  article.append(meta, title);
+  if (job) {
+    jobDetails(article, job, pick(item, "title"), summary);
+    return article;
+  }
+  article.append(summary);
   const tags = state.lang === "en" && item.tags_en?.length ? item.tags_en : item.tags || [];
   if (tags.length) {
     const list = document.createElement("div");

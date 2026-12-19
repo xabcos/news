@@ -380,7 +380,10 @@
     places.forEach((place, index) => {
       const pin = link(destination(place.slug), `travel-pin${place.recent === false ? " is-past" : index < 3 ? " is-recent" : ""}`);
       pin.setAttribute("aria-label", placeName(place));
-      pin.append(element("span", "travel-pin-label", pick(place, "name")));
+      // Near the date line, open names towards the inside of the map.
+      const label = element("span", "travel-pin-label", pick(place, "name"));
+      if (Math.abs(place.longitude) > 90) label.classList.add(place.longitude > 0 ? "east" : "west");
+      pin.append(label);
       canvas.append(locate(pin, place));
     });
     // Wandering starts from the newest postcard.

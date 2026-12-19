@@ -924,9 +924,10 @@ pub(crate) async fn persist_items(
         }
         let id = Uuid::new_v4();
         let image = item.image.map(serde_json::to_value).transpose()?;
+        let job = item.job.filter(|_| crate::jobs::is_jobs(topic));
         let inserted = tx.run(
-            "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, title_en, summary_en, url, source, published_at, tags, tags_en, importance, first_run_id, image, hidden) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING",
+            "INSERT INTO items (id, topic_id, day, fingerprint, title, summary, title_en, summary_en, url, source, published_at, tags, tags_en, importance, first_run_id, image, hidden, job) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) ON CONFLICT DO NOTHING",
             &[
                 &id,
                 &topic.id,
@@ -945,6 +946,7 @@ pub(crate) async fn persist_items(
                 &run_id,
                 &image,
                 &hidden,
+                &job,
             ],
         )
         .await?;

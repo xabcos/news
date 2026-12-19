@@ -265,6 +265,7 @@ fn selected_candidates(seeds: &[Seed], selected: &[usize]) -> Vec<Candidate> {
                 tags: Vec::new(),
                 tags_en: Vec::new(),
                 importance: 3,
+                job: None,
                 image: None,
             })
         })

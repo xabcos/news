@@ -39,6 +39,7 @@ const KEEP: &str = "INSERT INTO bookmarks (user_id, target, card)
                    'importance', i.importance)
                || CASE WHEN i.topic_id = 'reads'
                        THEN jsonb_build_object('path', '/reads/' || i.id::text)
+                       WHEN i.job IS NOT NULL THEN jsonb_build_object('job', i.job)
                        ELSE '{}'::jsonb END AS card
         FROM items i JOIN topics t ON t.id = i.topic_id
         WHERE i.id = $2 AND NOT i.hidden AND t.enabled AND (t.visible OR $3)
@@ -149,7 +150,7 @@ async fn list(
                AND COALESCE(a.status = 'published' AND u.status, NOT i.hidden, NOT b.card ? 'path')
                AND ($2::timestamptz IS NULL OR (b.saved_at, b.target) < ($2, $3::uuid))
                AND concat_ws(' ', b.card->>'title', b.card->>'title_en', b.card->>'summary',
-                       b.card->>'summary_en', b.card->>'source') ILIKE ALL($5)
+                       b.card->>'summary_en', b.card->>'source', b.card#>>'{job,skills}') ILIKE ALL($5)
              ORDER BY b.saved_at DESC, b.target DESC
              LIMIT $4",
             &[

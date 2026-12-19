@@ -11,6 +11,7 @@ const archive = { days: [{ day: digest.day }, { day: "2026-09-01" }] };
 function element() {
   return {
     children: [],
+    classList: { add() {} },
     get childElementCount() { return this.children.length; },
     get lastElementChild() { return { remove: () => this.children.pop() }; },
     append(...nodes) { this.children.push(...nodes); },
@@ -42,13 +43,14 @@ function page(role = "") {
     setStatus = (text) => { if (text) throw new Error(text); };
     render = () => { drawn.push(state.timeline[0].day); updateHistoryLoader(); };
     fetchJson = request;
-    ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide })
+    ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide, card })
   `, {
     document, AbortController, URLSearchParams, IntersectionObserver: class {},
     location: { search: "", pathname: "/" }, history: { replaceState() {} },
     window: { innerHeight: 500, scrollY: 0, setTimeout() {}, matchMedia: () => ({ matches: false }) }, drawn: [],
     PublicPage: {
       role: () => document.cookie,
+      bookmark: element,
       readPath: (path) => document.cookie === "admin" ? "/api/admin/preview" + path : path,
     },
     request: (path, { signal }) => new Promise((resolve, reject) => {
@@ -57,6 +59,22 @@ function page(role = "") {
   });
   return { ...app, requests, loader };
 }
+
+test("job cards keep the source and full summary and omit unspecified requirements", () => {
+  const { card, state } = page();
+  const item = { source: "Lab", title: "A hiring announcement", url: "https://example.org/jobs/1",
+    summary: "Original summary", summary_en: "English summary" };
+  assert.equal(card(item).children.at(-1).textContent, item.summary);
+  state.lang = "en";
+  item.job = { en: { role: "Engineer", task: "Build tools", required: "Rust" } };
+  const [meta, title, task, requirements, full] = card(item).children;
+  assert.equal(meta.children[0].textContent, "Lab");
+  assert.equal(title.children[0].href, item.url);
+  assert.equal(title.children[0].textContent, "Engineer");
+  assert.equal(task.textContent, "Build tools");
+  assert.deepEqual(requirements.children.map(node => node.textContent), ["Required", "Rust"]);
+  assert.deepEqual(full.children.map(node => node.textContent), ["Full summary", item.title, item.summary_en]);
+});
 
 test("featured articles expand locally, keep their DOM on refresh and adapt to the viewport", async () => {
   const { requests, featured, worth, worthWide } = page();

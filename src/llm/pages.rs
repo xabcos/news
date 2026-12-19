@@ -28,8 +28,8 @@ const FEED_SIZE: i64 = 50;
 const CHROME: Chrome<'static> = Chrome {
     current: "llm",
     section: "llm",
-    stylesheet: "/llm.css?v=5",
-    script: "/llm.js?v=5",
+    stylesheet: "/llm.css?v=6",
+    script: "/llm.js?v=6",
     feed: ("𝑳𝑳𝑴", "/llm/feed.xml"),
 };
 
@@ -706,6 +706,51 @@ fn describe(change: &ChangeRow, region: &str, en: bool) -> (&'static str, String
     }
 }
 
+fn toolbar(catalog: &Catalog, en: bool) -> String {
+    let filter = |kind: &str, name: &str, options: &[(&str, &str)]| {
+        if options.len() < 2 {
+            return String::new();
+        }
+        let mut group = format!("<div class=llm-filter role=group aria-label=\"{name}\">");
+        for (value, label) in
+            std::iter::once(("all", choose(en, "全部", "All"))).chain(options.iter().copied())
+        {
+            let _ = write!(
+                group,
+                "<button type=button class=\"button button-quiet button-small\" data-{kind}={value} aria-pressed={}>{label}</button>",
+                value == "all"
+            );
+        }
+        group.push_str("</div>");
+        group
+    };
+    let regions = filter(
+        "region",
+        choose(en, "地区", "Region"),
+        &[
+            ("global", choose(en, "海外", "Global")),
+            ("cn", choose(en, "国内", "China")),
+        ],
+    );
+    let listed: Vec<_> = Category::ALL
+        .into_iter()
+        .filter(|category| {
+            catalog
+                .models
+                .iter()
+                .any(|model| model.category == category.as_str())
+        })
+        .map(|category| (category.as_str(), category_label(category, en)))
+        .collect();
+    let categories = filter("category", choose(en, "类别", "Category"), &listed);
+    let search = choose(en, "搜索模型或服务商", "Search models or providers");
+    let hint = choose(en, search, "Search catalog");
+    let jump = choose(en, "服务商", "Provider");
+    format!(
+        r#"<div class=llm-toolbar hidden><div class=llm-find><input class=llm-search type=search autocomplete=off spellcheck=false placeholder="{hint}" aria-label="{search}"><select class=llm-jump aria-label="{jump}"><option value="">{jump}</option></select></div><div class=llm-filters>{regions}{categories}</div></div>"#
+    )
+}
+
 async fn index(
     State(state): State<AppState>,
     reader: Reader,
@@ -751,13 +796,13 @@ async fn index(
     );
     let _ = write!(content, "<p class=llm-meta>{}</p>", meta.join(" · "));
 
-    // Changes are kept for a day; without any the page starts with the catalogue.
+    content.push_str(&toolbar(&catalog, en));
     if !catalog.changes.is_empty() {
-        content.push_str("<section class=llm-changes aria-labelledby=llm-changes-title>");
         let _ = write!(
             content,
-            "<h2 id=llm-changes-title>{}</h2>",
-            choose(en, "最近变化", "Recent changes")
+            "<details class=llm-changes><summary>{} <span>{}</span></summary>",
+            choose(en, "最近变化", "Recent changes"),
+            catalog.changes.len()
         );
         content.push_str("<ol class=llm-change-list>");
         for change in &catalog.changes {
@@ -803,57 +848,9 @@ async fn index(
                 },
             );
         }
-        content.push_str("</ol></section>");
+        content.push_str("</ol></details>");
     }
 
-    let button = |kind: &str, value: &str, label: &str, pressed: bool| {
-        format!(
-            "<button type=button class=\"button button-quiet button-small\" data-{kind}={value} aria-pressed={pressed}>{label}</button>"
-        )
-    };
-    let regions = [
-        ("all", choose(en, "全部", "All")),
-        ("global", choose(en, "海外", "Global")),
-        ("cn", choose(en, "国内", "China")),
-    ]
-    .map(|(value, label)| button("region", value, label, value == "all"))
-    .concat();
-    let listed: Vec<Category> = Category::ALL
-        .into_iter()
-        .filter(|category| {
-            catalog
-                .models
-                .iter()
-                .any(|model| model.category == category.as_str())
-        })
-        .collect();
-    // A choice of categories only where there is more than one to choose from.
-    let categories = if listed.len() > 1 {
-        let buttons: String =
-            std::iter::once(button("category", "all", choose(en, "全部", "All"), true))
-                .chain(listed.iter().map(|category| {
-                    button(
-                        "category",
-                        category.as_str(),
-                        category_label(*category, en),
-                        false,
-                    )
-                }))
-                .collect();
-        format!(
-            "<div class=llm-filter role=group aria-label=\"{}\">{buttons}</div>",
-            choose(en, "类别", "Category")
-        )
-    } else {
-        String::new()
-    };
-    let _ = write!(
-        content,
-        "<div class=llm-toolbar hidden><div class=llm-filters><div class=llm-filter role=group aria-label=\"{}\">{regions}</div>{categories}</div><input class=llm-search type=search autocomplete=off spellcheck=false placeholder=\"{}\" aria-label=\"{}\"></div>",
-        choose(en, "地区", "Region"),
-        choose(en, "搜索模型", "Search models"),
-        choose(en, "搜索模型", "Search models"),
-    );
     if catalog.models.is_empty() {
         let _ = write!(
             content,

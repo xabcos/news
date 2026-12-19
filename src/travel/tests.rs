@@ -23,6 +23,7 @@ fn proposal(url: &str) -> NewItem {
         tags: vec!["古迹".into()],
         tags_en: vec!["Heritage".into()],
         importance: 4,
+        job: None,
         image: None,
     }
 }

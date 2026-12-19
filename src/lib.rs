@@ -14,6 +14,7 @@ pub mod error;
 mod fetch;
 mod gallery;
 mod insight;
+mod jobs;
 mod llm;
 mod media;
 mod payment;

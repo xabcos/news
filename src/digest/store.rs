@@ -18,7 +18,7 @@ pub(super) async fn load(state: &AppState, topic: &str, day: Day) -> Result<Snap
         .value::<i64>("SELECT feed_revision FROM topics WHERE id = $1", &[&topic])
         .await?;
     let mut query = QueryBuilder::new(
-        "SELECT items.id, items.title, items.summary, items.title_en, items.summary_en, items.url, items.source, items.published_at, items.first_seen_at, items.tags, items.tags_en, items.importance, items.pinned, items.hidden, items.image, ",
+        "SELECT items.id, items.title, items.summary, items.title_en, items.summary_en, items.url, items.source, items.published_at, items.first_seen_at, items.tags, items.tags_en, items.importance, items.pinned, items.hidden, items.image, items.job, ",
     );
     let section = crate::catalog::Section::of(topic);
     query

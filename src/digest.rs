@@ -75,6 +75,8 @@ row! {
         pub importance: i16,
         pub pinned: bool,
         pub image: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub job: Option<serde_json::Value>,
         /// A travel moment's photographs and destination.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub travel: Option<serde_json::Value>,
