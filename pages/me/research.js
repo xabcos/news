@@ -6,8 +6,7 @@ const statusText = { draft: "不公开", pending: "待审", published: "已公�
 // or for an administrator everyone's, with who asked, Pro or Free, and what isn't public, and
 // the articles XABC was asked to bring up to date, each with what was asked of it. Pro
 // readers switch whether their own go public; the words are XABC's, which only an administrator
-// edits. The panel shows only while it has something, and looks again every minute while a
-// question waits or is written.
+// edits. Only an open panel needs to poll while a question waits or is written.
 export function createResearch(session) {
   const signal = session.controller.signal;
   let version = 0;
@@ -20,6 +19,7 @@ export function createResearch(session) {
   async function load() {
     const current = ++version;
     clearTimeout(timer);
+    if (session.admin && session.section !== "research") return;
     const data = await session.request("/api/research");
     if (current !== version || signal.aborted) return;
     const { queue, articles } = data;
@@ -27,7 +27,9 @@ export function createResearch(session) {
     // anyone an article the AI is still reviewing.
     const active = queue.some((asked) => !asked.failed) || (session.admin && data.writing > 0)
       || articles.some((article) => article.status === "pending");
-    $("#researchPanel").classList.toggle("hidden", !queue.length && !articles.length && !active);
+    const empty = !queue.length && !articles.length && !active;
+    $("#researchPanel").classList.toggle("hidden", !session.admin && empty);
+    $("#researchEmpty").classList.toggle("hidden", !empty);
     $("#researchLine").textContent = session.admin
       ? `写作中 ${data.writing} 篇 · 排队 ${queue.filter((asked) => asked.ahead !== null).length} 篇 · 同时写 ${data.writers} 篇 · Pro 排在 Free 前面`
       : data.limit === 0 ? "调研是 Pro 功能" : `今天还能调研 ${data.left} 次 · ${data.private ? "Pro" : "Free"}`;

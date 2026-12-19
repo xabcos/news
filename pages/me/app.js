@@ -1,7 +1,8 @@
 import { $, api, node, button, withBusy, toast, reportError, openDialog, closeDialog, bindDialogs, backToTop, confirmDelete, safeUrl, formatTime, cost } from "./ui.js";
 import { createAccount } from "./account.js";
-import { createArticles } from "./articles.js";
-import { createResearch } from "./research.js";
+import { createArticles } from "./articles.js?v=2";
+import { createResearch } from "./research.js?v=2";
+import { setupWorkspace, showSection, showTab, renderSidebar, renderHeader, revealTopic, picker, expandBrief } from "./workspace.js";
 
 let session = null;
 let authController;
@@ -67,20 +68,22 @@ function bindEvents() {
     const token = takeLoginToken();
     if (token) void authenticate(token);
   });
-  $("#logoutButton").addEventListener("click", () => withBusy($("#logoutButton"), "退出中…", async () => {
+  $("#logoutButton").addEventListener("click", () => leaveEditor(() => withBusy($("#logoutButton"), "退出中…", async () => {
     await session.request("/api/auth/logout", { method: "POST" });
     showAuth();
-  }));
+  })));
   $("#newTopicButton").addEventListener("click", () => openEditor());
+  bindWorkspace();
   $("#refreshButton").addEventListener("click", () => withBusy($("#refreshButton"), null, () => refresh(session)));
   $("#refreshItemsButton").addEventListener("click", () => withBusy($("#refreshItemsButton"), null, () => loadItems(session)));
   $("#itemsDay").addEventListener("change", () => void loadItems(session));
   $("#latestButton").addEventListener("click", () => { $("#itemsDay").value = ""; void loadItems(session); });
-  $("#runsPanel").addEventListener("toggle", () => {
-    if ($("#runsPanel").open && session?.admin) void loadRuns(session);
-  });
+  $("#refreshRuns").addEventListener("click", () => withBusy($("#refreshRuns"), null, () => loadRuns(session)));
   form.noValidate = true;
-  form.addEventListener("submit", saveTopic);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveTopic(session);
+  });
   $("#deleteTopicButton").addEventListener("click", deleteTopic);
   $("#copyUrlButton").addEventListener("click", () => withBusy($("#copyUrlButton"), "复制中…", async () => {
     await navigator.clipboard.writeText(`${location.origin}/digest?topic=${encodeURIComponent(session.editing.id)}`);
@@ -92,6 +95,78 @@ function bindEvents() {
     clearTimeout(s.timer);
     if (document.visibilityState === "visible") void refresh(s).catch(reportError);
   });
+}
+
+function bindWorkspace() {
+  $("#workspaceNav").addEventListener("click", (event) => {
+    const section = event.target.closest("button")?.dataset.section;
+    const s = session;
+    if (!section || section === s.section) return;
+    showSection(s, section);
+    if (section === "research") void s.research.load().catch(reportError);
+    if (section === "topics") {
+      revealTopic();
+      loadTab(s);
+    }
+  });
+  $("#topicTabs").addEventListener("click", (event) => {
+    const tab = event.target.dataset.tab;
+    if (!tab || tab === session.tab) return;
+    showTab(session, tab);
+    loadTab(session);
+  });
+  $("#topicSearch").addEventListener("input", () => renderSidebar(session));
+  $("#topicSearch").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) $("#topicList button")?.click();
+  });
+  $("#topicFilter").addEventListener("change", () => renderSidebar(session));
+  $("#openPicker").addEventListener("click", () => picker(true));
+  $("#closePicker").addEventListener("click", () => picker(false));
+  $("#topicList").addEventListener("click", (event) => {
+    const id = event.target.closest("button[data-id]")?.dataset.id;
+    if (!id) return;
+    if (session.admin && id === session.selected) return picker(false);
+    leaveEditor(() => selectTopic(session, id));
+  });
+  $("#addTopic").addEventListener("click", () => leaveEditor(() => {
+    session.previous = session.selected;
+    selectTopic(session, null);
+    $("#topicName").focus();
+  }));
+  $("#resetTopic").addEventListener("click", () => {
+    if (form.inert) return;
+    const s = session;
+    selectTopic(s, s.selected || s.previous || s.topics[0]?.id);
+  });
+  $("#runTopic").addEventListener("click", () => runTopic(session, session.editing).catch(reportError));
+  $("#expandBrief").addEventListener("click", expandBrief);
+  $("#briefDialog").addEventListener("close", restoreBrief);
+  document.addEventListener("input", (event) => {
+    const s = session;
+    if (!s?.admin || event.target.form !== form) return;
+    message("topicFormMessage", "");
+    const dirty = snapshot() !== s.baseline;
+    if (dirty !== s.dirty) {
+      s.dirty = dirty;
+      renderHeader(s);
+    }
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (!session?.dirty) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && $("#topicArea").classList.contains("choosing") && !$("dialog[open]")) picker(false);
+    if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s" || event.isComposing) return;
+    if (!session?.admin || session.section !== "topics" || session.tab !== "settings" || !session.initialized) return;
+    event.preventDefault();
+    if (!$("dialog[open]") || $("#briefDialog").open) form.requestSubmit();
+  });
+}
+
+function restoreBrief() {
+  if (!$("#briefDialog").open && $("#briefDialog textarea")) $("#briefField").append($("#topicBrief"));
 }
 
 function buildScheduleInputs() {
@@ -142,8 +217,9 @@ function endSession() {
   form.reset();
   for (const id of ["topicList", "itemList", "runsBody", "accountSummary", "planOffer", "ordersList", "paymentContent"]) $(`#${id}`).replaceChildren();
   for (const id of ["contentTitle", "itemsMeta", "runsMessage", "topicFormMessage", "confirmTitle", "confirmMessage"]) $(`#${id}`).textContent = "";
-  $("#contentPanel").classList.add("hidden");
-  $("#runsPanel").open = false;
+  $("#contentPanel").hidden = true;
+  $("#profileEmail").textContent = "";
+  $("#userStats").textContent = "";
   $("#itemsDay").value = "";
   $("#accountEmail").textContent = "";
   $("#statusLine").textContent = "";
@@ -161,7 +237,7 @@ async function enterApp(data) {
   const s = {
     user: data.user, usage: data.usage, admin: data.user.role === "admin",
     controller: new AbortController(), topics: [], running: new Set(), selected: null,
-    itemsVersion: 0, runsVersion: 0, timer: null, refreshing: false,
+    itemsVersion: 0, runsVersion: 0, refreshVersion: 0, timer: null,
     timezone: data.usage.timezone, today: { runs: data.usage.runs_today, cost_ticks: 0 },
     users: null,
   };
@@ -177,6 +253,7 @@ async function enterApp(data) {
       throw error;
     }
   };
+  setupWorkspace(s);
   if (!s.admin) s.account = createAccount(s, () => refresh(s));
   s.articles = createArticles(s);
   s.research = createResearch(s);
@@ -185,32 +262,32 @@ async function enterApp(data) {
   $("#authView").classList.add("hidden");
   $("#appView").classList.remove("hidden");
   $("#accountEmail").textContent = s.user.email;
-  $("#workspaceTitle").textContent = s.admin ? "公共主题" : "我的主题";
   $("#accountButton").classList.toggle("hidden", s.admin);
   $("#dateTools").classList.toggle("hidden", !s.admin);
-  $("#runsPanel").classList.toggle("hidden", !s.admin);
   $("#newTopicButton").disabled = true;
   message("topicsMessage", "");
   try { await refresh(s); }
   catch (error) {
-    if (session === s) { message("topicsMessage", "主题载入失败，请点击刷新重试。"); reportError(error); }
+    if (session !== s) return;
+    if (s.admin) $("#topicArea").classList.add("choosing");
+    message("topicsMessage", "主题载入失败，请点击刷新重试。");
+    reportError(error);
   }
 }
 
 async function refresh(s) {
   if (!s || session !== s) return;
-  if (s.refreshing) return;
-  s.refreshing = true;
+  const version = ++s.refreshVersion;
   clearTimeout(s.timer);
   try {
     const [topics, status, account] = await Promise.all([
       s.request(`${s.base}/topics`), s.request(`${s.base}/status`),
       s.admin ? null : s.request("/api/me"),
     ]);
-    if (session !== s) return;
-    const finished = [...s.running].some((id) => !status.running.includes(id));
+    if (session !== s || version !== s.refreshVersion) return;
     const selected = topics.find((topic) => topic.id === s.selected);
-    const contentChanged = selected?.last_run_at !== s.topics.find((topic) => topic.id === s.selected)?.last_run_at;
+    const previous = s.topics.find((topic) => topic.id === s.selected);
+    const changed = previous?.last_run_at !== selected?.last_run_at || previous?.last_status !== selected?.last_status;
     s.topics = topics;
     s.running = new Set(status.running);
     s.timezone = status.timezone;
@@ -218,17 +295,20 @@ async function refresh(s) {
     s.users = status.users || null;
     s.articlesWeight = status.articles_weight;
     if (account) { s.user = account.user; s.usage = account.usage; s.account.update(); }
-    if (!selected) {
-      await selectTopic(s, topics[0]?.id);
-    } else {
-      renderTopics(s);
-      $("#contentTitle").textContent = selected.name;
-      if (finished || contentChanged) await loadItems(s);
+    // A null selection after loading is the admin's new, possibly blank draft.
+    const missing = !selected && (s.selected || !s.admin);
+    if (!s.initialized || (missing && !s.dirty)) {
+      s.initialized = true;
+      selectTopic(s, selected?.id || topics[0]?.id);
+      return;
     }
-    if (s.admin && $("#runsPanel").open) await loadRuns(s);
+    if (s.admin && selected && !s.dirty && !form.inert && selected.updated_at !== s.editing?.updated_at) {
+      openEditor(selected);
+    }
+    renderTopics(s);
+    if (changed || s.tab === "runs") loadTab(s);
   } finally {
-    s.refreshing = false;
-    if (session === s) scheduleRefresh(s);
+    if (session === s && version === s.refreshVersion) scheduleRefresh(s);
   }
 }
 
@@ -248,13 +328,9 @@ function message(id, text) {
   element.classList.toggle("hidden", !text);
 }
 
-function canCreatePersonalTopic(s) {
-  return s.admin || s.user.plan === "pro";
-}
-
 function updateEditorPlanState(s) {
   const topic = s.editing;
-  const canCreate = canCreatePersonalTopic(s);
+  const canCreate = s.user.plan === "pro";
   const minimum = s.admin ? 15 : s.user.limits.min_interval_minutes;
   $("#topicInterval").min = String(minimum);
   $("#intervalHint").textContent = s.admin
@@ -263,17 +339,21 @@ function updateEditorPlanState(s) {
       ? `可先配置任务，购买 Pro 后创建 · 最短 ${minimum} 分钟`
       : `${s.user.plan === "pro" ? "Pro" : "Free"} 最短 ${minimum} 分钟 · 结束时间早于开始时间表示跨午夜`;
   $("#saveTopicButton").textContent = !topic && !s.admin && !canCreate ? "购买 Pro 后创建" : "保存主题";
+  return minimum;
 }
 
 function renderTopics(s) {
-  $("#statusLine").textContent = s.admin
-    ? `${s.users?.active_7d ?? 0}/${s.users?.registered ?? 0} · 今日 ${s.today.runs} 次 · ${cost(s.today.cost_ticks)}`
-    : `今日运行 ${s.today.runs} / ${s.user.limits.daily_run_cap}`;
-  const canCreate = canCreatePersonalTopic(s);
+  if (s.admin) {
+    renderSidebar(s);
+    renderHeader(s);
+    return;
+  }
+  $("#statusLine").textContent = `今日运行 ${s.today.runs} / ${s.user.limits.daily_run_cap}`;
+  const canCreate = s.user.plan === "pro";
   const newTopicButton = $("#newTopicButton");
-  newTopicButton.disabled = !s.admin && canCreate && s.topics.length >= s.user.limits.max_topics;
-  newTopicButton.textContent = !s.admin && !canCreate ? "＋ 新建主题（Pro）" : "＋ 新建主题";
-  newTopicButton.title = !s.admin && !canCreate ? "购买 Pro 后创建抓取任务" : "";
+  newTopicButton.disabled = canCreate && s.topics.length >= s.user.limits.max_topics;
+  newTopicButton.textContent = !canCreate ? "＋ 新建主题（Pro）" : "＋ 新建主题";
+  newTopicButton.title = !canCreate ? "购买 Pro 后创建抓取任务" : "";
   updateEditorPlanState(s);
   message("topicsMessage", s.topics.length ? "" : "还没有主题，创建一个你关心的方向。");
   const rows = s.topics.map((topic) => {
@@ -287,12 +367,12 @@ function renderTopics(s) {
     const dot = node("span", `dot ${status}`);
     dot.setAttribute("aria-hidden", "true");
     title.append(dot, topic.name);
-    const interval = s.admin ? topic.interval_minutes : Math.max(topic.interval_minutes, s.user.limits.min_interval_minutes);
+    const interval = Math.max(topic.interval_minutes, s.user.limits.min_interval_minutes);
     const cadence = interval >= DAILY_INTERVAL ? `每天 ${startTime(topic)}` : `${interval} 分钟`;
     const detail = topic.plan_locked ? "当前套餐不包含 · 升级 Pro 后恢复" : !topic.enabled ? "已暂停" : running ? "正在抓取…"
       : `${cadence}${topic.next_run_at ? ` · 下次 ${formatTime(topic.next_run_at, s.timezone)}` : " · 等待排程"}${topic.last_status === "failed" ? " · 上次失败" : ""}`;
-    select.append(title, node("span", "topic-meta", `${s.admin ? `权重 ${topic.sort_weight} · ` : ""}${detail}${topic.visible ? "" : " · 前台隐藏"}`));
-    select.addEventListener("click", () => void selectTopic(s, topic.id));
+    select.append(title, node("span", "topic-meta", `${detail}${topic.visible ? "" : " · 前台隐藏"}`));
+    select.dataset.id = topic.id;
     const actions = node("div", "topic-actions");
     const run = button(running ? "抓取中" : "抓取", () => runTopic(s, topic), "button-secondary");
     run.disabled = running || !topic.enabled || topic.plan_locked === true;
@@ -302,34 +382,34 @@ function renderTopics(s) {
     row.append(select, actions);
     return row;
   });
-  // The public tabs of 调研, 分享, 时代 and 追踪 stand at a fixed weight: the topics weighted up to
-  // it come before them, so an administrator moves a topic by its weight.
-  if (s.admin && s.articlesWeight !== undefined) {
-    const fixed = node("li", "topic-row topic-fixed");
-    const label = node("div", "topic-select");
-    label.append(node("strong", "", "调研 · 分享 · 时代 · 追踪"),
-      node("span", "topic-meta", `权重 ${s.articlesWeight} · 位置固定，权重不大于 ${s.articlesWeight} 的栏目排在它们前面；文娱、数码这样合成一个标签的，跟着其中最靠前的公开栏目`));
-    fixed.append(label);
-    const at = s.topics.findIndex((topic) => topic.sort_weight > s.articlesWeight);
-    rows.splice(at < 0 ? rows.length : at, 0, fixed);
-  }
   $("#topicList").replaceChildren(...rows);
 }
 
-async function selectTopic(s, id) {
+function selectTopic(s, id) {
   if (!s || session !== s) return;
-  s.selected = s.topics.find((topic) => topic.id === id)?.id || s.topics[0]?.id || null;
-  s.itemsVersion += 1;
-  s.runsVersion += 1;
-  $("#runsBody").replaceChildren();
-  $("#runsPanel").open = false;
+  const topic = id === null ? null : s.topics.find(t => t.id === id) || s.topics[0];
+  s.selected = topic?.id ?? null;
+  ++s.itemsVersion;
+  ++s.runsVersion;
   $("#itemsDay").value = "";
-  $("#contentPanel").classList.toggle("hidden", !s.selected);
-  $("#contentTitle").textContent = "";
   $("#itemsMeta").textContent = "";
   $("#itemList").replaceChildren();
+  $("#runsBody").replaceChildren();
+  $("#contentPanel").hidden = !topic;
+  if (s.admin) {
+    openEditor(topic);
+    showTab(s, topic ? s.tab : "settings");
+    picker(false);
+  }
   renderTopics(s);
-  if (s.selected) await loadItems(s);
+  if (s.admin) revealTopic();
+  loadTab(s);
+}
+
+function loadTab(s) {
+  if (s.admin && s.section !== "topics") return;
+  if (s.tab === "runs") void loadRuns(s);
+  else if (s.tab !== "settings") void loadItems(s);
 }
 
 async function loadItems(s) {
@@ -412,18 +492,15 @@ async function loadRuns(s) {
 function openEditor(topic = null) {
   const s = session;
   if (!s) return;
-  const canCreate = canCreatePersonalTopic(s);
-  if (!topic && !s.admin && canCreate && s.topics.length >= s.user.limits.max_topics) return;
+  if (!topic && !s.admin && $("#newTopicButton").disabled) return;
   s.editing = topic;
   form.reset();
   message("topicFormMessage", "");
   $("#topicDialogTitle").textContent = topic ? "编辑主题" : "新建主题";
-  $("#advancedSettings").classList.toggle("hidden", !s.admin);
   $("#advancedSettings").open = false;
-  $("#adminFields").disabled = !s.admin;
   $("#deleteTopicButton").classList.toggle("hidden", !topic);
   $("#copyUrlButton").classList.toggle("hidden", !s.admin || !topic);
-  const minimum = s.admin ? 15 : s.user.limits.min_interval_minutes;
+  const minimum = updateEditorPlanState(s);
   const values = {
     name: "", brief: "", id: "", name_en: "", description: "", model: "", reasoning_effort: "low",
     window_start: 6, window_start_minute: 0, window_end: 24, max_items: 8, lookback_hours: 24, daily_run_cap: 24, sort_weight: 0,
@@ -438,21 +515,63 @@ function openEditor(topic = null) {
   $("#topicVisible").checked = topic?.visible ?? true;
   $("#scheduleTimezone").textContent = `排程时区：${s.timezone} · 结束早于开始表示运行到次日`;
   $("#weekdays").querySelectorAll("input").forEach((input) => { input.checked = (topic?.weekdays || [1, 2, 3, 4, 5]).includes(Number(input.value)); });
-  updateEditorPlanState(s);
-  openDialog($("#topicDialog"));
-  $("#topicName").focus();
+  if (s.admin) {
+    markClean(s);
+  } else {
+    openDialog($("#topicDialog"));
+    $("#topicName").focus();
+  }
 }
 
-function saveTopic(event) {
-  event.preventDefault();
+// Sort by field name so moving the textarea into its dialog doesn't count
+// as a change. Repeated weekdays keep their order.
+function snapshot() {
+  const values = new URLSearchParams(new FormData(form));
+  values.sort();
+  return values.toString();
+}
+
+function markClean(s) {
+  s.baseline = snapshot();
+  s.dirty = false;
+}
+
+function leaveEditor(proceed) {
   const s = session;
+  if (form.inert) return;
+  if (!s.dirty) return proceed();
+  const dialog = $("#unsavedDialog");
+  dialog.returnValue = "cancel";
+  dialog.addEventListener("close", () => {
+    if (session !== s) return;
+    if (dialog.returnValue === "discard") return proceed();
+    picker(false);
+    if (dialog.returnValue !== "save") return;
+    showSection(s, "topics");
+    saveTopic(s, proceed);
+  }, { once: true });
+  openDialog(dialog);
+}
+
+function saveTopic(s, proceed) {
+  if (!s || form.inert || $("#saveTopicButton").disabled) return;
+  if ($("#briefDialog").open) {
+    closeDialog($("#briefDialog"));
+    restoreBrief();
+  }
+  if (s.admin && s.editing && !s.dirty) return toast("没有需要保存的修改");
+  if (s.admin && s.tab !== "settings") showTab(s, "settings");
   if (!form.checkValidity()) {
     if ($("#adminFields :invalid")) $("#advancedSettings").open = true;
     form.reportValidity();
     return;
   }
   const data = new FormData(form);
-  const body = { name: data.get("name").trim(), brief: data.get("brief").trim(), interval_minutes: Number(data.get("interval_minutes")), enabled: $("#topicEnabled").checked, visible: $("#topicVisible").checked };
+  const body = {
+    name: data.get("name").trim(), brief: data.get("brief").trim(),
+    interval_minutes: Number(data.get("interval_minutes")),
+    enabled: data.has("enabled"), visible: data.has("visible"),
+  };
   if (!body.name || !body.brief) return message("topicFormMessage", "请填写名称和关注方向");
   if (s.admin) {
     for (const key of publicFields) body[key] = data.get(key).trim();
@@ -468,43 +587,59 @@ function saveTopic(event) {
     if (!s.editing && data.get("id").trim()) body.id = data.get("id").trim();
   }
   const topic = s.editing;
-  if (!topic && !s.admin && !canCreatePersonalTopic(s)) {
+  if (!topic && !s.admin && s.user.plan !== "pro") {
     void s.account.promptUpgrade();
     return;
   }
   void withBusy($("#saveTopicButton"), "保存中…", async () => {
     message("topicFormMessage", "");
+    form.inert = true;
     let saved;
     try {
-      saved = await s.request(`${s.base}/topics${topic ? `/${encodeURIComponent(topic.id)}` : ""}`, { method: topic ? "PATCH" : "POST", body });
+      const path = `${s.base}/topics${topic ? `/${encodeURIComponent(topic.id)}` : ""}`;
+      saved = await s.request(path, { method: topic ? "PATCH" : "POST", body });
     } catch (error) {
-      if (!topic && !s.admin && error.status === 403) {
-        void s.account.promptUpgrade();
-        return;
-      }
-      if (session === s) message("topicFormMessage", error.message);
+      if (session !== s) return;
+      if (!topic && !s.admin && error.status === 403) return s.account.promptUpgrade();
+      message("topicFormMessage", error.message);
       return;
+    } finally {
+      form.inert = false;
     }
-    closeDialog($("#topicDialog"));
+    if (!s.admin) closeDialog($("#topicDialog"));
+    if (s.admin && !topic) $("#topicSearch").value = $("#topicFilter").value = "";
+    // Apply the saved row before refreshing. A failed status request must not
+    // leave a new topic in create mode or reset an edit made during the reload.
+    const index = s.topics.findIndex(t => t.id === saved.id);
+    if (index < 0) s.topics.push(saved);
+    else s.topics[index] = saved;
+    if (s.admin && topic) {
+      s.editing = saved;
+      markClean(s);
+      renderTopics(s);
+    } else {
+      selectTopic(s, saved.id);
+    }
     toast(topic ? "主题已保存" : "主题已创建");
+    proceed?.();
     await refresh(s);
-    await selectTopic(s, saved.id);
+    if (session === s && s.admin && s.selected === saved.id) revealTopic();
   });
 }
 
 function deleteTopic() {
   const s = session;
   const topic = s.editing;
-  if (!topic || $("#topicForm [aria-busy='true']")) return;
+  if (!topic || form.inert || $("#topicForm [aria-busy=true]")) return;
   confirmDelete("删除这个主题？", `“${topic.name}”及其全部内容和运行记录都会永久删除。`, async () => {
     await s.request(`${s.base}/topics/${encodeURIComponent(topic.id)}`, { method: "DELETE" });
     s.topics = s.topics.filter((entry) => entry.id !== topic.id);
     s.running.delete(topic.id);
     s.usage.topic_count = s.topics.length;
     s.account?.update();
-    if (s.selected === topic.id) void selectTopic(s, s.topics[0]?.id);
+    if (s.selected === topic.id) selectTopic(s, s.topics[0]?.id);
     else renderTopics(s);
-    closeDialog($("#topicDialog"));
+    if (!s.admin) closeDialog($("#topicDialog"));
     toast("主题已删除");
     void refresh(s).catch(reportError);
   });

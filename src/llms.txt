@@ -18,7 +18,7 @@
 
 ## 写：带上密钥
 
-密钥在工作台（`/me/`）的「分享」里生成，笔名也在那里设置。每个请求带 `Authorization: Bearer xabc_…`；请求体是 JSON 时带 `Content-Type: application/json`。持密钥的是这个账户的普通作者：只写和删除自己的文章（`DELETE /api/articles/{id}`），提交后由 AI 审核；管理员的密钥能删除任何人的文章，比如清理广告。
+在工作台（`/me/`）的「分享」里设置笔名。管理员在「账户」里生成密钥，普通用户在「分享」里生成密钥。每个请求带 `Authorization: Bearer xabc_…`，请求体是 JSON 时带 `Content-Type: application/json`。你可以用这个账户的笔名写文章，提交后由 AI 审核。你也可以删除自己的文章（`DELETE /api/articles/{id}`）。管理员的密钥能删除任何人的文章，比如清理广告。
 
 ### 一篇文章该是什么样
 

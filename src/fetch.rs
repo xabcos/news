@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use url::Url;
 
 const MAX_TITLE: usize = 200;
-const MAX_SUMMARY: usize = 600;
+const MAX_SUMMARY: usize = 1024;
 pub(crate) const MAX_SOURCE: usize = 80;
 const MAX_TAGS: usize = 6;
 const MAX_TAG: usize = 30;
@@ -492,7 +492,7 @@ fn instructions(topic: &Topic) -> String {
          1. 只收录发布时间在本次明确采集窗口内、可以核实的报道或公开帖子；每条必须给出指向具体文章页面的 URL，不能是站点首页或栏目页。\n\
          2. 先用 web_search 和 x_search 检索，次数不设上限，按需要安排，把窗口内值得收录的内容找全；再综合判断重要性；同一事件只保留一条，优先一手来源或权威媒体。\n\
          3. 「已收录」列表中的事件不要重复，除非出现实质性新进展。\n\
-         4. 每条给出中文标题、中文摘要及自然的英文版本。标题直说事件，摘要用 1 到 2 句说明新事实、关键数字和实际影响，不重复标题，不用营销口吻和空泛感叹。\n\
+         4. 每条给出中文标题、中文摘要及自然的英文版本。标题直说事件，摘要用 1 到 2 句说明新事实、关键数字和实际影响，不重复标题，不用营销口吻和空泛感叹。中英文摘要各不超过 {MAX_SUMMARY} 个字符，句子要完整。\n\
          5. importance 取 1 到 5，5 表示行业级重大事件；tags 和 tags_en 各给 1 到 5 个短标签，按相同顺序对应。tags_en 使用简洁自然的英文；品牌、产品名、模型名、缩写等（如 iPhone、AI、OpenAI、GPT-6）保留原写法，已经通用的中文专名或术语无需硬译，没有合适英文时可保留中文。\n\
          6. 每条必须包含一个具体新事实；同一事件的多篇报道合并为一条，只有出现实质性新进展才再次收录。source 写发布机构或媒体名称，published_at 只填来源明确给出的时间，不要猜测；summary 说明事实、影响和关键数字，不写编辑意见、广告语或无法核实的判断。\n\
          7. 最多返回 {max_items} 条；没有符合条件的新内容时返回空数组。\n\
@@ -875,6 +875,16 @@ mod tests {
             .is_none()
         );
         assert!(validate(candidate("https://example.com/x", Some("garbage")), cutoff).is_some());
+    }
+
+    #[test]
+    fn caps_each_summary_at_1024_characters() {
+        let mut story = candidate("https://example.com/job", None);
+        story.summary = "技能".repeat(512) + "超出";
+        story.summary_en = "a".repeat(1023) + ".";
+        let item = validate(story, SystemTime::now()).unwrap();
+        assert_eq!(item.summary, "技能".repeat(512));
+        assert_eq!(item.summary_en, "a".repeat(1023) + ".");
     }
 
     #[test]

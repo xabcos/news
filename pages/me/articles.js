@@ -45,7 +45,6 @@ export function createArticles(session) {
       });
       closeDialog($("#updateDialog"));
       toast(now ? "XABC 马上开始更新" : `已排进调研的队列，前面还有 ${ahead} 个`);
-      await session.research.load();
     });
   }, { signal });
   // What an administrator names joins the picked line's list, written before its own rounds: a
@@ -136,7 +135,7 @@ export function createArticles(session) {
   // held it or an administrator took it back.
   function renderReview({ pending, published }) {
     const lists = $("#reviewLists");
-    lists.classList.remove("hidden");
+    $("#reviewCount").textContent = pending.length || "";
     const section = (heading, articles, extra, removable = false) => {
       const box = node("div", "review-list");
       box.append(node("h3", "", heading));
@@ -247,7 +246,7 @@ export function createArticles(session) {
       version += 1;
       author = null;
       for (const id of ["articleList", "reviewLists"]) $(`#${id}`).replaceChildren();
-      $("#reviewLists").classList.add("hidden");
+      $("#reviewCount").textContent = "";
       $("#penNameForm").classList.add("hidden");
       $("#askForm").classList.add("hidden");
       $("#keyBox").open = false;

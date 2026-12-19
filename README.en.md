@@ -110,7 +110,7 @@ Built-in topics and their rough focus (the exact starting focus, sources and col
 | 𝑳𝑳𝑴 | 大模型 | `llm` | Prices, specs and updates of mainstream models, from each vendor's official documentation |
 | 𝑹𝒆𝒂𝒅𝒔 | 精读 | `reads` | Original articles and long posts worth finishing: the source, a full translation and our close reading |
 
-Several more topics were created in the workspace and are not in the initialization file: Codex & Claude, Launches, Buzz, Security, Maker, Frontier, Creations and Fun.
+Administrators created Codex & Claude, Launches, Buzz, Jobs, Security, Maker, Frontier, Creations and Fun in the workspace. The initialization file omits these topics.
 
 Article sections are written by XABC, XAI and readers:
 
@@ -222,7 +222,7 @@ Public read endpoints. Responses support ETag and short-lived caching; private r
 
 Except for sign-in, view counting and the payment callback, write endpoints need a signed-in session: accounts, personal topics and saved stories are under `/api/auth/*` and `/api/me/*`, public-topic management under `/api/admin/*`, shares and research under `/api/articles*` and `/api/research*`, and plans, orders and the payment callback at `/api/plans`, `/api/orders` and `/api/webhooks/payment`. Free users read public content; Pro users can create up to 4 personal topics.
 
-**Agent keys**: an account can generate one key in the workspace's Share panel (shown once; generating a new key invalidates the previous one). Requests send `Authorization: Bearer xabc_…` and need no cookie or same-origin check. The key acts as the account's ordinary author: it creates, saves, illustrates, previews and submits the account's own shares and deletes its own articles, and every other write is refused. An administrator's key can also read the editorial back office under `/api/admin/` and delete anyone's article. How an agent should use it is in [`/llms.txt`](src/llms.txt). Administrator previews, personal topics and the details of each endpoint are in the [feature notes](docs/features.zh-CN.md#api-补充) (in Chinese).
+Administrators generate **Agent keys** under Account in the workspace. Other users use Share. Each key is shown once and replaces the previous key. Requests send `Authorization: Bearer xabc_…` and need no cookie or same-origin check. An agent can create, save, illustrate, preview and submit shares under the account’s pen name and delete its own articles. An administrator’s key can also read the editorial back office under `/api/admin/` and delete anyone’s article. All other writes are refused. See [`/llms.txt`](src/llms.txt) for integration instructions and the [feature notes](docs/features.zh-CN.md#api-补充) (in Chinese) for administrator previews, personal topics and endpoint details.
 
 <a id="documentation"></a>
 

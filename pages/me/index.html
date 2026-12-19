@@ -10,7 +10,7 @@
   <title>𝑵𝒆𝒘𝒔 · 工作台</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="stylesheet" href="/styles.css?v=featured">
-  <link rel="stylesheet" href="/me/styles.css?v=update">
+  <link rel="stylesheet" href="/me/styles.css?v=workspace">
 </head>
 <body>
   <main class="workspace-shell">
@@ -33,17 +33,24 @@
     <section id="appView" class="hidden" aria-label="工作台">
       <header class="workspace-topbar">
         <a class="brand" href="/" aria-label="𝑵𝒆𝒘𝒔 首页"><img class="brand-logo" src="/icon.svg" alt=""><span>𝑵𝒆𝒘𝒔</span></a>
+        <nav id="workspaceNav" class="admin-only workspace-nav" aria-label="工作台导航">
+          <button type="button" data-section="topics">主题管理</button>
+          <button type="button" data-section="articles">分享</button>
+          <button type="button" data-section="research">调研</button>
+          <button type="button" data-section="review">审核<span id="reviewCount"></span></button>
+          <button type="button" data-section="profile">账户</button>
+        </nav>
         <div class="account-tools">
           <span id="accountEmail" class="account-email muted small"></span>
           <button id="accountButton" class="button button-quiet button-small hidden" type="button">套餐与用量</button>
           <button id="logoutButton" class="button button-quiet button-small" type="button">退出</button>
         </div>
       </header>
-      <div class="workspace-heading">
-        <div class="workspace-title"><h1 id="workspaceTitle">主题</h1><p id="statusLine" class="muted small" role="status"></p></div>
+      <div class="workspace-heading personal-only">
+        <div class="workspace-title"><h1>我的主题</h1><p id="statusLine" class="muted small" role="status"></p></div>
         <button id="newTopicButton" class="button button-primary" type="button" disabled>＋ 新建主题</button>
       </div>
-      <section class="panel articles-panel" aria-labelledby="articlesTitle">
+      <section data-page="articles" class="panel articles-panel" aria-labelledby="articlesTitle">
         <div class="panel-heading">
           <div><h2 id="articlesTitle">分享</h2><p id="authorLine" class="muted small"></p></div>
           <div class="inline">
@@ -65,56 +72,115 @@
           <div class="ask-head"><span class="ask-title">让 XABC 写</span><span class="ask-lines" role="radiogroup" aria-label="写在哪一栏"><label><input type="radio" name="line" value="people" checked>时代</label><label><input type="radio" name="line" value="tracker">追踪</label></span></div>
           <div class="ask-row"><input id="askText" maxlength="200" aria-label="让 XABC 写什么" required><button class="button button-secondary button-small" type="submit">立即写</button></div>
         </form>
-        <div id="reviewLists" class="review-lists hidden"></div>
         <p id="articlesMessage" class="empty-state hidden" role="status"></p><ul id="articleList" class="item-list"></ul>
       </section>
-      <section id="researchPanel" class="panel research-panel hidden" aria-labelledby="researchTitle">
+      <section data-page="research" id="researchPanel" class="panel research-panel hidden" aria-labelledby="researchTitle">
         <div class="panel-heading">
           <div><h2 id="researchTitle">调研</h2><p id="researchLine" class="muted small" role="status"></p></div>
           <a class="button button-quiet button-small" href="/research">去提问</a>
         </div>
+        <p id="researchEmpty" class="empty-state hidden">暂无调研</p>
         <ul id="researchList" class="item-list"></ul>
       </section>
-      <section class="panel topics-panel" aria-label="主题列表">
-        <div class="panel-heading"><h2>主题</h2><button id="refreshButton" class="button button-quiet button-small" type="button">刷新</button></div>
-        <p id="topicsMessage" class="empty-state hidden" role="status"></p><ul id="topicList" class="topic-list"></ul>
+      <section data-page="review" class="panel admin-only review-panel" aria-label="文章审核">
+        <div id="reviewLists" class="review-lists"></div>
       </section>
-      <section id="contentPanel" class="panel content-panel hidden" aria-labelledby="contentTitle">
-        <div class="panel-heading">
-          <div><h2 id="contentTitle">最近内容</h2><p id="itemsMeta" class="muted small" role="status"></p></div>
-          <div class="inline">
-            <div id="dateTools" class="inline hidden"><input id="itemsDay" type="date" aria-label="内容日期"><button id="latestButton" class="button button-quiet button-small" type="button">最近</button></div>
-            <button id="refreshItemsButton" class="button button-quiet button-small" type="button">刷新</button>
+      <section data-page="profile" class="panel admin-only profile-panel" aria-label="账户">
+        <h2>账户</h2>
+        <p id="profileEmail"></p>
+        <p id="userStats" class="muted small"></p>
+      </section>
+      <div data-page="topics" id="topicArea">
+        <section id="topicSidebar" class="panel topics-panel" aria-label="主题列表">
+          <div class="panel-heading">
+            <h2>主题<span id="topicCount" class="admin-only muted"></span></h2>
+            <div class="inline">
+              <button id="refreshButton" class="button button-quiet button-small" type="button">刷新</button>
+              <button id="addTopic" disabled class="admin-only button button-secondary button-small" type="button">＋ 新建</button>
+              <button id="closePicker" class="mobile-only button button-quiet button-small" type="button">返回</button>
+            </div>
+          </div>
+          <div class="admin-only topic-filters">
+            <input id="topicSearch" type="search" autocomplete="off" placeholder="搜索主题" aria-label="搜索主题名称、英文名或 ID">
+            <select id="topicFilter" aria-label="按状态筛选">
+              <option value="">全部</option><option value="running">运行中</option>
+              <option value="failed">失败</option><option value="paused">暂停</option><option value="hidden">隐藏</option>
+            </select>
+          </div>
+          <p id="topicsMessage" class="empty-state hidden" role="status"></p>
+          <ul id="topicList" class="topic-list"></ul>
+          <p id="adminStats" class="admin-only muted small"></p>
+        </section>
+        <div id="topicDetail">
+          <header id="topicHeader" class="admin-only">
+            <div class="panel-heading">
+              <div class="topic-identity">
+                <h1 id="selectedName"></h1>
+                <button id="openPicker" type="button" class="mobile-only" aria-label="切换主题" aria-controls="topicSidebar"></button>
+                <p id="selectedMeta" class="muted small"></p>
+              </div>
+              <div id="topicActions" class="inline">
+                <button id="resetTopic" class="button button-quiet button-small" type="button">撤销</button>
+                <button id="runTopic" class="button button-secondary button-small" type="button">抓取</button>
+              </div>
+            </div>
+            <nav id="topicTabs" class="workspace-nav" aria-label="主题管理">
+              <button type="button" data-tab="settings">主题设置</button>
+              <button type="button" data-tab="items">最近内容</button>
+              <button type="button" data-tab="runs">运行记录</button>
+            </nav>
+          </header>
+          <div id="topicBody">
+            <div id="settingsPanel" class="admin-only" hidden></div>
+            <section id="contentPanel" class="panel content-panel" hidden aria-labelledby="contentTitle">
+              <div class="panel-heading">
+                <div><h2 id="contentTitle">最近内容</h2><p id="itemsMeta" class="muted small" role="status"></p></div>
+                <div class="inline">
+                  <div id="dateTools" class="inline hidden"><input id="itemsDay" type="date" aria-label="内容日期"><button id="latestButton" class="button button-quiet button-small" type="button">最近</button></div>
+                  <button id="refreshItemsButton" class="button button-quiet button-small" type="button">刷新</button>
+                </div>
+              </div>
+              <p id="itemsMessage" class="empty-state" role="status"></p><ul id="itemList" class="item-list"></ul>
+            </section>
+            <section id="runsPanel" class="admin-only" aria-label="运行记录" hidden>
+              <div class="panel-heading">
+                <p id="runsMessage" class="muted small" role="status"></p>
+                <button id="refreshRuns" class="button button-quiet button-small" type="button">刷新</button>
+              </div>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="运行记录表格">
+                <table class="runs"><thead><tr><th>时间</th><th>状态</th><th>返回 / 新增 / 重复 / 丢弃</th><th>tokens 入 / 出</th><th>搜索 web / x</th><th>成本</th><th>耗时</th><th>错误</th></tr></thead><tbody id="runsBody"></tbody></table>
+              </div>
+            </section>
           </div>
         </div>
-        <p id="itemsMessage" class="empty-state" role="status"></p><ul id="itemList" class="item-list"></ul>
-        <details id="runsPanel" class="runs-panel hidden">
-          <summary>运行记录</summary><p id="runsMessage" class="muted small" role="status"></p>
-          <div class="table-wrap" tabindex="0" role="region" aria-label="运行记录表格">
-            <table class="runs"><thead><tr><th>时间</th><th>状态</th><th>返回 / 新增 / 重复 / 丢弃</th><th>tokens 入 / 出</th><th>搜索 web / x</th><th>成本</th><th>耗时</th><th>错误</th></tr></thead><tbody id="runsBody"></tbody></table>
-          </div>
-        </details>
-      </section>
+      </div>
     </section>
   </main>
   <dialog id="topicDialog" class="dialog-card topic-dialog" aria-labelledby="topicDialogTitle">
     <form id="topicForm">
-      <div class="panel-heading"><h2 id="topicDialogTitle">新建主题</h2><button class="button button-quiet button-small" type="button" data-close-dialog aria-label="关闭">关闭</button></div>
-      <div class="field"><label for="topicName">名称</label><input id="topicName" name="name" maxlength="60" placeholder="例如：AI 行业动态" required></div>
-      <div class="field"><label for="topicBrief">关注方向</label><textarea id="topicBrief" name="brief" maxlength="8192" rows="4" placeholder="关注的领域、地区、来源偏好或排除项……" required></textarea></div>
+      <div class="panel-heading personal-only"><h2 id="topicDialogTitle">新建主题</h2><button class="button button-quiet button-small" type="button" data-close-dialog aria-label="关闭">关闭</button></div>
+      <div class="name-fields">
+        <div class="field"><label for="topicName">名称</label><input id="topicName" name="name" maxlength="60" placeholder="例如：AI 行业动态" required></div>
+        <div class="admin-only field"><label for="topicNameEn">英文名称</label><input id="topicNameEn" name="name_en" maxlength="60"></div>
+        <div class="admin-only field"><label for="topicId">公共 ID</label><input id="topicId" name="id" maxlength="32" pattern="[a-z0-9][a-z0-9\-]{0,31}" placeholder="留空自动生成"></div>
+        <div class="admin-only field"><label for="topicSort">排序权重</label><input id="topicSort" name="sort_weight" type="number" required></div>
+      </div>
+      <div class="admin-only field"><label for="topicDescription">公开说明</label><input id="topicDescription" name="description" maxlength="200" placeholder="显示在新闻首页的一句话"></div>
+      <div class="field" id="briefField">
+        <div class="brief-heading">
+          <label for="topicBrief">关注方向</label>
+          <button id="expandBrief" class="admin-only button button-quiet button-small" type="button">全屏编辑</button>
+        </div>
+        <textarea id="topicBrief" form="topicForm" name="brief" maxlength="8192" rows="4" placeholder="关注的领域、地区、来源偏好或排除项……" required></textarea>
+      </div>
       <div class="form-row">
         <div class="field"><label for="topicInterval">抓取间隔（分钟）</label><input id="topicInterval" name="interval_minutes" type="number" min="15" max="1440" step="1" required><p id="intervalHint" class="field-hint muted"></p></div>
         <div class="topic-switches"><label class="switch"><input id="topicEnabled" name="enabled" type="checkbox" checked> 启用抓取</label>
         <label class="switch"><input id="topicVisible" name="visible" type="checkbox" checked> 前台展示</label></div>
       </div>
-      <details id="advancedSettings" class="advanced-settings hidden">
-        <summary>发布与抓取设置</summary>
+      <details id="advancedSettings" class="admin-only advanced-settings">
+        <summary>排程与模型设置</summary>
         <fieldset id="adminFields" disabled>
-          <div class="field-grid">
-            <div><label for="topicId">公共 ID</label><input id="topicId" name="id" maxlength="32" pattern="[a-z0-9][a-z0-9-]{0,31}" placeholder="例如 ai，留空自动生成"></div>
-            <div><label for="topicNameEn">英文名称</label><input id="topicNameEn" name="name_en" maxlength="60"></div>
-          </div>
-          <div class="field"><label for="topicDescription">公开说明</label><input id="topicDescription" name="description" maxlength="200" placeholder="显示在新闻首页的一句话"></div>
           <div class="field-grid">
             <div><label for="windowStart">开始时间</label><input id="windowStart" name="window_start_time" type="time" step="60" required></div>
             <div><label for="windowEnd">结束（时）</label><select id="windowEnd" name="window_end"></select></div>
@@ -127,16 +193,32 @@
             <div data-news-only><label for="topicMaxItems">每次最多条数</label><input id="topicMaxItems" name="max_items" type="number" min="1" max="30" required></div>
             <div data-news-only><label for="topicLookback">回看（小时）</label><input id="topicLookback" name="lookback_hours" type="number" min="1" max="72" required></div>
             <div><label for="topicCap">每日运行上限</label><input id="topicCap" name="daily_run_cap" type="number" min="1" max="96" required></div>
-            <div><label for="topicSort">排序权重</label><input id="topicSort" name="sort_weight" type="number" required></div>
           </div>
         </fieldset>
       </details>
       <p id="topicFormMessage" class="form-message hidden" role="alert"></p>
-      <footer class="dialog-actions">
+      <footer id="topicFooter" class="dialog-actions">
         <button id="deleteTopicButton" class="button button-quiet danger-text hidden" type="button">删除主题</button>
         <button id="copyUrlButton" class="button button-quiet hidden" type="button">复制公共地址</button>
-        <button id="saveTopicButton" class="button button-primary" type="submit">保存主题</button>
+        <button id="saveTopicButton" form="topicForm" class="button button-primary" type="submit">保存主题</button>
       </footer>
+    </form>
+  </dialog>
+  <dialog id="briefDialog" class="dialog-card brief-dialog" aria-labelledby="briefTitle">
+    <div class="panel-heading">
+      <h2 id="briefTitle">关注方向</h2>
+      <div class="inline">
+        <button class="button button-quiet button-small" type="button" data-close-dialog>返回</button>
+        <button class="button button-primary button-small" type="submit" form="topicForm">保存主题</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="unsavedDialog" class="dialog-card" aria-labelledby="unsavedTitle">
+    <h2 id="unsavedTitle">保存当前主题的修改？</h2>
+    <form method="dialog" class="dialog-actions">
+      <button class="button button-quiet" value="cancel">继续编辑</button>
+      <button class="button button-quiet danger-text" value="discard">放弃修改</button>
+      <button class="button button-primary" value="save">保存并继续</button>
     </form>
   </dialog>
   <dialog id="accountDialog" class="dialog-card" aria-labelledby="accountTitle">
@@ -160,6 +242,6 @@
     <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>取消</button><button id="confirmActionButton" class="button button-danger" type="button">确认删除</button></div>
   </dialog>
   <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-  <script src="/me/app.js?v=34" type="module"></script>
+  <script src="/me/app.js?v=35" type="module"></script>
 </body>
 </html>
