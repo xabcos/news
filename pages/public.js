@@ -106,13 +106,12 @@
     return url.searchParams.get("topic") || url.pathname.slice(1) || "all";
   }
 
-  // Reserve space for the shortcuts and the current section before fitting
-  // the leading links. Keep DOM order intact for swiping and the directory.
-  function fitTabs(tabs, pinned, current, compact) {
+  // On desktop, reserve space for the shortcuts and current section first.
+  function fitDesktopTabs(tabs, pinned, current) {
     const reserved = [], optional = [];
     for (const [index, tab] of Array.from(tabs.children).entries()) {
-      const keep = pinned.has(tab) || (!compact && tab === current);
-      tab.hidden = !keep && (compact || index >= 12);
+      const keep = pinned.has(tab) || tab === current;
+      tab.hidden = !keep && index >= 12;
       if (!tab.hidden) (keep ? reserved : optional).push(tab);
     }
     if (!optional.length) return;
@@ -132,12 +131,6 @@
   // order for horizontal swipes, personal topics and the feed's in-place navigation.
   function directory(bar, compact) {
     const tabs = bar.querySelector(".tabs");
-    const desktop = new Set(), mobile = new Set();
-    for (const tab of tabs.children) {
-      const id = sectionId(tab);
-      if (["people", "tracker", "travel"].includes(id)) desktop.add(tab);
-      if (desktop.has(tab) || id === "research" || id === "articles") mobile.add(tab);
-    }
     const tools = bar.querySelector(".tools");
     const links = Array.from(tools.children);
     const trigger = element("button", "directory-button");
@@ -222,29 +215,49 @@
       if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
     });
     dialog.addEventListener("close", () => trigger.setAttribute("aria-expanded", "false"));
-    function sync() {
-      const pinned = compact.matches ? mobile : desktop;
+    let pinned, currentHref;
+    function sync(resized = false) {
       const current = tabs.querySelector('[aria-current="true"]');
       const saved = bar.querySelector('.saved-link[aria-current="true"]');
       const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
       trigger.setAttribute("aria-label", name ? `${name} · ${directoryTitle}` : directoryTitle);
-      fitTabs(tabs, pinned, current, compact.matches);
-      if (compact.matches && pinned.has(current) && tabs.scrollWidth > tabs.clientWidth) {
+      if (!compact.matches) {
+        pinned ??= new Set(Array.from(tabs.children).filter(tab =>
+          ["people", "tracker", "travel"].includes(sectionId(tab))));
+        fitDesktopTabs(tabs, pinned, current);
+      } else if (current && (resized || current.href !== currentHref)) {
+        // A feed refresh may mark the same tab again while the reader browses the strip.
         const strip = tabs.getBoundingClientRect(), tab = current.getBoundingClientRect();
         if (tab.left < strip.left) tabs.scrollLeft += tab.left - strip.left;
         else if (tab.right > strip.right) tabs.scrollLeft += tab.right - strip.right;
       }
+      currentHref = current?.href;
       if (dialog.open) render();
     }
     function layout() {
       // Move the live links so the feed can keep updating the language and saved state.
       (compact.matches ? actions : tools).append(...links);
       trigger.textContent = compact.matches ? "" : directoryTitle;
-      if (compact.matches) bar.classList.remove("is-hidden");
-      sync();
+      if (compact.matches) {
+        bar.classList.remove("is-hidden");
+        for (const tab of tabs.children) tab.hidden = false;
+      }
+      sync(true);
     }
-    new ResizeObserver(sync).observe(tabs);
-    new MutationObserver(sync).observe(bar, { subtree: true, attributeFilter: ["aria-current"] });
+    // Some sections open a new document. Carry the strip position across that navigation.
+    const offsetKey = "news.tabs.scrollLeft";
+    if (compact.matches) {
+      try {
+        const left = sessionStorage.getItem(offsetKey);
+        if (left !== null) tabs.scrollLeft = Number(left);
+      } catch { /* The active tab is enough when storage is unavailable. */ }
+    }
+    window.addEventListener("pagehide", () => {
+      if (!compact.matches) return;
+      try { sessionStorage.setItem(offsetKey, tabs.scrollLeft); } catch { /* Optional. */ }
+    });
+    new ResizeObserver(() => sync(true)).observe(tabs);
+    new MutationObserver(() => sync()).observe(bar, { subtree: true, attributeFilter: ["aria-current"] });
     compact.addEventListener("change", layout);
     layout();
   }

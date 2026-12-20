@@ -130,6 +130,7 @@ p { margin-top: 0; }
 .public .brand-logo { width: 1.35rem; height: 1.05rem; }
 .tabs {
   display: flex;
+  justify-content: safe center;
   gap: .15rem;
   min-width: 0;
   overflow-x: auto;
@@ -137,9 +138,6 @@ p { margin-top: 0; }
   scrollbar-width: none;
 }
 .tabs::-webkit-scrollbar { display: none; }
-/* Centred while there is room, scrollable from the first tab when there is not. */
-.tabs > :first-child { margin-left: auto; }
-.tabs > :last-child { margin-right: auto; }
 .tab {
   text-decoration: none;
   padding: .3rem .7rem;
@@ -154,11 +152,13 @@ p { margin-top: 0; }
   transition: color .18s ease, background-color .18s ease;
 }
 .tab:hover { color: var(--text); }
-.tab[aria-current="true"] { color: var(--primary-strong); background: var(--primary-soft); }
-/* The strip moves only to bring the page's tab into view, no further than it must, with a little
-   of the next tab beside it. A page opens that way before its first frame; where this is
-   unsupported, the page's script does it. */
-.tab[aria-current="true"] { scroll-initial-target: nearest; scroll-snap-align: end; }
+.tab[aria-current="true"] {
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  /* Reveal the current tab before the first frame where supported. */
+  scroll-initial-target: nearest;
+  scroll-snap-align: end;
+}
 .tools { display: flex; justify-content: flex-end; align-items: center; gap: .3rem; }
 .tools .button-small { padding: .25rem .55rem; font-size: .76rem; }
 .space-link { text-decoration: none; }
@@ -168,22 +168,22 @@ p { margin-top: 0; }
   .public .topbar { gap: .42rem; }
   .topbar .brand span { display: none; }
   .tab { padding-inline: .58rem; }
-  .topbar .tabs { mask-image: linear-gradient(to right, #000 calc(100% - 13px), transparent); }
+  .topbar .tabs {
+    overscroll-behavior-x: contain;
+    mask-image: linear-gradient(to right, transparent, #000 .58rem, #000 calc(100% - .58rem), transparent);
+  }
 }
 @media (max-width: 560px) { .tools .source-link { display: none; } }
 
 /* The directory uses the same links as the strip. Keep the strip usable without JS. */
 .public .topbar.has-directory { height: 3rem; }
-.has-directory .tabs { justify-content: safe center; mask-image: none; }
-.has-directory .tab { margin-inline: 0; flex: none; }
+.has-directory .tab { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 @media (width > 768px) {
   .public .topbar.is-hidden { transform: translateY(-100%); }
   .has-directory .tabs { container-type: inline-size; }
   .has-directory .tab {
     max-width: 32%;
     padding-inline: min(.7rem, 2cqi);
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 }
 .directory-button { min-width: 0; padding: .36rem .6rem; font-size: .82rem; font-weight: 650; cursor: pointer; background: none; border: 0; border-radius: var(--radius-m); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -201,7 +201,7 @@ html:has(.directory[open]) { overflow: hidden; }
 @media (max-width: 768px) {
   .public .topbar.has-directory { gap: .125rem; padding-inline: .25rem; }
   .has-directory .brand, .directory-button { width: 2.5rem; height: 2.75rem; justify-content: center; }
-  .has-directory .tab { flex: 1 0 auto; text-align: center; padding: .5rem .125rem; }
+  .has-directory .tab { padding-block: .5rem; }
   .directory-button { display: grid; place-items: center; padding: 0; }
   .directory-button::after {
     width: 1.125rem;

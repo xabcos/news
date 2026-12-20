@@ -108,15 +108,21 @@ test("image requests start with their loading and referrer policies already set"
     ["next", "lazy", undefined, "no-referrer"]);
 });
 
-test("shortcuts and the current section fit without changing the directory or swipe order", () => {
+test("desktop fits shortcuts and mobile scrolls the full strip only to reveal the selected tab", () => {
   const paths = ["/", ...Array.from({ length: 12 }, (_, n) => "/?topic=t" + n),
     "/research?lang=en", "/articles?lang=en", "/people?lang=en", "/tracker?lang=en", "/?topic=travel&lang=en", "/reads"];
-  const links = paths.map(path => ({
+  const links = paths.map((path, index) => ({
     href: "https://example.org" + path, textContent: path,
-    getBoundingClientRect() { return { width: this.hidden ? 0 : 48 }; },
+    getBoundingClientRect() {
+      const left = 46 + index * 50 - tabs.scrollLeft;
+      return { left, right: left + 48, width: this.hidden ? 0 : 48 };
+    },
   }));
-  let current = links.at(-1), sync, trigger, hidden;
-  const tabs = { children: links, firstElementChild: links[0], clientWidth: 248, querySelector: () => current };
+  let current = links.at(-1), sync, resize, trigger, hidden;
+  const tabs = {
+    children: links, firstElementChild: links[0], clientWidth: 248, scrollLeft: 0, querySelector: () => current,
+    getBoundingClientRect() { return { left: 46, right: 46 + this.clientWidth }; },
+  };
   const tools = { ...element(), prepend(button) { trigger = button; } };
   const bar = element();
   bar.querySelector = name => ({ ".tabs": tabs, ".tools": tools })[name];
@@ -130,8 +136,11 @@ test("shortcuts and the current section fit without changing the directory or sw
     querySelector: name => name === ".topbar" ? bar : element(),
   };
   class Observer {
-    constructor(callback) { sync = callback; }
-    observe() {}
+    constructor(callback) { this.callback = callback; }
+    observe(target) {
+      if (target === tabs) resize = this.callback;
+      else sync = this.callback;
+    }
   }
   runInNewContext(publicScript, { window, document, URL, ResizeObserver: Observer, MutationObserver: Observer,
     getComputedStyle: () => ({ columnGap: "2px" }) });
@@ -148,22 +157,27 @@ test("shortcuts and the current section fit without changing the directory or sw
   window.scrollY = 240;
   window.scroll();
   assert.equal(hidden, false);
-  assert.deepEqual(visible(), paths.slice(-6, -1));
+  assert.deepEqual(visible(), paths);
   assert.equal(trigger.textContent, "");
   assert.equal(trigger["aria-label"], "/reads · 全部栏目");
-  for (current of links.slice(-6, -1)) {
-    sync();
-    assert.equal(trigger.textContent, "");
-    assert.equal(trigger["aria-label"], current.textContent + " · 全部栏目");
-    assert.deepEqual(visible(), paths.slice(-6, -1));
-  }
-  // On narrow screens only the strip moves to reveal the active link.
-  tabs.scrollLeft = 0;
-  tabs.scrollWidth = 300;
-  tabs.getBoundingClientRect = () => ({ left: 46, right: 294 });
-  current.getBoundingClientRect = () => ({ left: 298, right: 346, width: 48 });
+  const end = (links.length - 5) * 50;
+  assert.equal(tabs.scrollLeft, end);
+  current = links.at(-2);
   sync();
-  assert.equal(tabs.scrollLeft, 52);
+  assert.equal(tabs.scrollLeft, end, "the new tab was already visible");
+  tabs.scrollLeft = 0;
+  sync();
+  assert.equal(tabs.scrollLeft, 0, "a feed refresh leaves manual scrolling alone");
+  current = links[5];
+  sync();
+  assert.equal(tabs.scrollLeft, 50);
+  tabs.clientWidth = 198;
+  resize();
+  assert.equal(tabs.scrollLeft, 100, "a narrower screen still shows the active tab");
+  current = links[0];
+  sync();
+  assert.equal(tabs.scrollLeft, 0);
+  assert.deepEqual(visible(), paths);
   tabs.clientWidth = 1000;
   mobile.matches = false;
   mobile.change();
