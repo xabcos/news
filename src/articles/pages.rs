@@ -44,7 +44,7 @@ const FROM: &str = " FROM articles a JOIN authors w ON w.user_id = a.author_id J
 const LIST: Chrome<'static> = Chrome {
     current: "articles",
     section: "reads articles article-cards",
-    stylesheet: "/reads.css?v=25",
+    stylesheet: crate::site::READS_STYLES,
     script: "/reads.js?v=13",
     feed: ("News", "/feed.xml"),
 };
@@ -68,7 +68,7 @@ const RESEARCH: Chrome<'static> = Chrome {
 const EXPLAINED: Chrome<'static> = Chrome {
     current: "movie",
     section: "catalog culture catalog-commentary",
-    stylesheet: "/catalog.css?v=9",
+    stylesheet: crate::site::CATALOG_STYLES,
     ..LIST
 };
 const EXPLANATION: Chrome<'static> = Chrome {

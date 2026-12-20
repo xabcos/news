@@ -26,8 +26,10 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 /// weight is at most this, so an administrator moves a topic before or after them by its weight.
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
-/// What every public page loads, with the versions that refresh caches.
-const STYLES: &str = "/styles.css?v=topbar4";
+/// Shared assets and their cache versions.
+const STYLES: &str = "/styles.css?v=topbar5";
+pub(crate) const READS_STYLES: &str = "/reads.css?v=26";
+pub(crate) const CATALOG_STYLES: &str = "/catalog.css?v=10";
 const PUBLIC_SCRIPT: &str = "/public.js?v=21";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
@@ -102,7 +104,7 @@ async fn home(
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="alternate" type="application/atom+xml" title="𝑵𝒆𝒘𝒔" href="/feed.xml">
   <link rel="stylesheet" href="{STYLES}">
-  <link rel="stylesheet" href="/catalog.css?v=9">
+  <link rel="stylesheet" href="{CATALOG_STYLES}">
   {preloads}
 </head>
 <body class="public feed">

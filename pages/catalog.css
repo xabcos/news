@@ -1,6 +1,5 @@
 /* The catalogue keeps the site's quiet canvas, with a format suited to each medium; lists fill the window. */
 .public.catalog .shell { max-width: none; padding: 0 clamp(1.25rem, 3vw, 3rem) 3rem; }
-.public.catalog .back-to-top { right: calc(1rem + env(safe-area-inset-right, 0px)); }
 .catalog-tabs { display: flex; justify-content: center; gap: clamp(.8rem, 4vw, 3rem); padding: 1.25rem 0 .9rem; border-bottom: 1px solid var(--line); }
 .catalog-tabs a { padding: .3rem .15rem; color: var(--muted); font-size: .95rem; text-decoration: none; border-bottom: 2px solid transparent; }
 .catalog-tabs a[aria-current] { color: var(--primary-strong); border-color: var(--primary); }

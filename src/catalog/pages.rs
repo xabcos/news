@@ -242,7 +242,7 @@ fn layout(
         &Chrome {
             current: topic,
             section: &format!("catalog {} catalog-{topic}", section.path()),
-            stylesheet: "/catalog.css?v=9",
+            stylesheet: crate::site::CATALOG_STYLES,
             script: "/catalog.js?v=4",
             feed: (section.label(en), &format!("/feed.xml?topic={topic}")),
         },

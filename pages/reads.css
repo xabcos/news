@@ -103,7 +103,6 @@
 :is(.handbook-group, .handbook-news, .handbook-docs) a:hover { color: var(--primary-strong); }
 @media (min-width: 960px) {
   .public.handbook-hub .shell { max-width: 62rem; }
-  .public.handbook-hub .back-to-top { right: max(calc(1rem + env(safe-area-inset-right, 0px)), calc((100% - 62rem) / 2 - 3.75rem)); }
   .handbook-groups { columns: 2; column-gap: 3.5rem; }
 }
 /* A chapter reads like an article under its group, the chapters before and after it at its end; on a wide screen the contents stand beside it, in view while it scrolls. */
@@ -119,7 +118,6 @@
 .handbook-side { display: none; }
 @media (min-width: 1200px) {
   .public.handbook .shell { max-width: 67rem; }
-  .public.handbook .back-to-top { right: max(calc(1rem + env(safe-area-inset-right, 0px)), calc((100% - 67rem) / 2 - 3.75rem)); }
   .handbook-layout { display: grid; grid-template-columns: 15rem minmax(0, 46rem); gap: 3.5rem; align-items: start; }
   .handbook-side { display: block; position: sticky; top: 4.5rem; max-height: calc(100vh - 6rem); overflow-y: auto; padding: 0 .4rem 1rem 0; font-size: .88rem; line-height: 1.55; }
 }

@@ -226,20 +226,17 @@ html:has(.directory[open]) { overflow: hidden; }
   .contents summary { padding-top: .15rem; }
   .contents nav { max-height: calc(100dvh - 9rem); }
   .contents button { padding-block: .37rem; }
-  .public:has(.contents) .back-to-top { right: 1rem; }
 }
-
 
 .public .shell { max-width: 46rem; margin: 0 auto; padding: .75rem 1.25rem 3rem; }
 
 /* The picture tabs fill the window; text, ALL included, keeps the reading measure. */
 .public:is(.card-topic, .w-topic, .travel-topic) .shell { max-width: none; padding-inline: clamp(1.25rem, 3vw, 3rem); }
-.public:is(.card-topic, .w-topic, .travel-topic) .back-to-top { right: calc(1rem + env(safe-area-inset-right, 0px)); }
 
 .back-to-top {
   position: fixed;
   z-index: 9;
-  right: max(calc(1rem + env(safe-area-inset-right, 0px)), calc((100% - 46rem) / 2 - var(--clear, 3.75rem)));
+  right: calc(16px + env(safe-area-inset-right, 0px));
   top: 61.8%;
   width: 44px;
   height: 44px;
@@ -489,7 +486,7 @@ html:has(.directory[open]) { overflow: hidden; }
 /* On a wide screen a story's source and time hang in the left margin and its tags in the
    right, which leaves the column to its headline and summary. The source floats there, so a
    long one makes room for itself; a day's block paints nothing outside itself, so it widens
-   to hold the notes; and the way back to the top stands clear of them. */
+   to hold the notes. */
 @media (min-width: 76rem) {
   .day-block { margin-inline: -12rem; padding-inline: 12rem; }
   .day-block .item:not(.image-news-card) { display: flow-root; }
@@ -498,7 +495,6 @@ html:has(.directory[open]) { overflow: hidden; }
   .item:not(.image-news-card) > .item-meta > .item-dot { display: none; }
   .job-location { margin-right: 0; }
   .item:not(.image-news-card) > .item-tags { position: absolute; top: 1.42rem; left: calc(100% + 2rem); width: 10rem; margin: 0; }
-  .feed .back-to-top { --clear: 15.75rem; }
 }
 /* 收藏's switch on a story's card and page (public.js): outlined until its reader keeps the
    story, then filled. A card shows it when pointed at; a kept story's stays. */
