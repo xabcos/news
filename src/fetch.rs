@@ -269,29 +269,10 @@ pub(crate) async fn shared_pictures(
         while lookups.len() < 4
             && let Some((index, url)) = pages.next()
         {
-            let item = &items[index];
-            let template = NewsImage {
-                url: String::new(),
-                source_url: item.url.clone(),
-                caption: item.title.clone(),
-                caption_en: if item.title_en.is_empty() {
-                    &item.title
-                } else {
-                    &item.title_en
-                }
-                .clone(),
-                credit: if item.source.is_empty() {
-                    url.host_str().unwrap_or_default()
-                } else {
-                    &item.source
-                }
-                .to_owned(),
-                origin_url: None,
-                expires_at: None,
-                content_hash: None,
-                width: None,
-                height: None,
-            };
+            let mut template = items[index].image_template();
+            if template.credit.is_empty() {
+                template.credit = url.host_str().unwrap_or_default().to_owned();
+            }
             let state = state.clone();
             lookups.spawn(async move { (index, shared_picture(&state, url, template).await) });
         }
@@ -356,6 +337,26 @@ pub struct NewItem {
     pub importance: i16,
     pub(crate) image: Option<NewsImage>,
     pub(crate) job: Option<Value>,
+}
+
+impl NewItem {
+    pub(crate) fn image_caption_en(&self) -> &str {
+        if self.title_en.is_empty() {
+            &self.title
+        } else {
+            &self.title_en
+        }
+    }
+
+    pub(crate) fn image_template(&self) -> NewsImage {
+        NewsImage {
+            source_url: self.url.clone(),
+            caption: self.title.clone(),
+            caption_en: self.image_caption_en().to_owned(),
+            credit: self.source.clone(),
+            ..NewsImage::default()
+        }
+    }
 }
 
 /// Asks the model for fresh stories on the topic. Transient upstream failures (429, 5xx,
@@ -926,6 +927,22 @@ mod tests {
     }
 
     #[test]
+    fn image_template_uses_the_story_title_when_a_translation_is_missing() {
+        let mut item = validate(
+            candidate("https://example.com/story", None),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let image = item.image_template();
+        assert_eq!(image.source_url, item.url);
+        assert_eq!(image.credit, item.source);
+        assert_eq!(image.caption, item.title);
+        assert_eq!(image.caption_en, item.title);
+        item.title_en = "Translated title".into();
+        assert_eq!(item.image_template().caption_en, item.title_en);
+    }
+
+    #[test]
     fn accepts_only_sourced_https_images() {
         let image = NewsImage {
             url: "https://cdn.example.com/photo.jpg".into(),
@@ -933,11 +950,7 @@ mod tests {
             caption: "A verified photo".into(),
             caption_en: "A verified photo".into(),
             credit: "News Desk".into(),
-            origin_url: None,
-            expires_at: None,
-            content_hash: None,
-            width: None,
-            height: None,
+            ..NewsImage::default()
         };
         let image = image.validated().expect("valid sourced image");
         assert!(image.belongs_to("https://news.example.com/story?id=7&utm_source=x"));

@@ -32,11 +32,7 @@ fn proposal(url: &str, image: Option<&str>) -> NewItem {
             caption: "海边的人像".into(),
             caption_en: "A portrait by the sea".into(),
             credit: "Alice".into(),
-            origin_url: None,
-            expires_at: None,
-            content_hash: None,
-            width: None,
-            height: None,
+            ..NewsImage::default()
         }),
     }
 }

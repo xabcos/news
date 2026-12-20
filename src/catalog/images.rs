@@ -55,23 +55,7 @@ pub(crate) async fn prepare(
                 }
             }
             pages.truncate(2);
-            let template = NewsImage {
-                url: String::new(),
-                source_url: item.url.clone(),
-                caption: item.title.clone(),
-                caption_en: if item.title_en.is_empty() {
-                    &item.title
-                } else {
-                    &item.title_en
-                }
-                .clone(),
-                credit: item.source.clone(),
-                origin_url: None,
-                expires_at: None,
-                content_hash: None,
-                width: None,
-                height: None,
-            };
+            let template = item.image_template();
             let state = state.clone();
             async move {
                 let limit = deadline.min(Instant::now() + Duration::from_secs(60));

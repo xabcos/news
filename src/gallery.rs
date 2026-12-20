@@ -135,22 +135,15 @@ fn confirm(
             text
         }
     };
-    let title_en = if item.title_en.is_empty() {
-        &item.title
-    } else {
-        &item.title_en
-    };
     item.image = NewsImage {
         url: x::photo_url(key),
         source_url: url.clone(),
         caption: or(caption, &item.title),
-        caption_en: or(caption_en, title_en),
+        caption_en: or(caption_en, item.image_caption_en()),
         credit,
-        origin_url: None,
-        expires_at: None,
-        content_hash: None,
         width: Some(size.width),
         height: Some(size.height),
+        ..NewsImage::default()
     }
     .validated();
     if item.image.is_none() {

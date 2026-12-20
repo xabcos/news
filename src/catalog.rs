@@ -764,11 +764,7 @@ async fn official_images(state: &AppState, entry: &Pending, sources: &[Source]) 
                     caption: entry.name.clone(),
                     caption_en: entry.name_en.clone(),
                     credit: entry.creator.clone(),
-                    origin_url: None,
-                    expires_at: None,
-                    content_hash: None,
-                    width: None,
-                    height: None,
+                    ..NewsImage::default()
                 }));
             }
         }

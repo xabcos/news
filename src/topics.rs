@@ -209,6 +209,29 @@ struct TopicFields {
     sort_weight: Option<i32>,
 }
 
+impl TopicFields {
+    /// Personal topics keep their plan's daily cap and the same daytime schedule on
+    /// creation and edit. Unset service fields use the INSERT defaults or stay unchanged.
+    fn for_scope(self, scope: TopicScope, limits: PlanLimits) -> Self {
+        if scope.is_public() {
+            return self;
+        }
+        Self {
+            window_start: Some(6),
+            window_start_minute: Some(0),
+            window_end: Some(24),
+            weekdays: Some(vec![1, 2, 3, 4, 5, 6, 7]),
+            model: None,
+            reasoning_effort: None,
+            max_items: None,
+            lookback_hours: None,
+            daily_run_cap: Some(limits.daily_run_cap),
+            sort_weight: None,
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateTopic {
     #[serde(default)]
@@ -597,14 +620,14 @@ async fn create_topic(
             "创建抓取任务需要 Pro 套餐，请先购买".into(),
         ));
     }
-    let f = request.fields;
+    let limits = user.limits();
+    let f = request.fields.for_scope(scope, limits);
     let name = f
         .name
         .ok_or_else(|| AppError::BadRequest("需要 name".into()))?;
     let brief = f
         .brief
         .ok_or_else(|| AppError::BadRequest("需要 brief".into()))?;
-    let limits = user.limits();
     let interval = f.interval_minutes.unwrap_or(if scope.is_public() {
         60
     } else {
@@ -625,48 +648,7 @@ async fn create_topic(
         return Err(AppError::BadRequest("该 ID 已用于站内入口".into()));
     }
     let owner_user_id = (!scope.is_public()).then_some(user.id);
-    let model = if scope.is_public() {
-        f.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let reasoning_effort = if scope.is_public() {
-        f.reasoning_effort
-    } else {
-        None
-    };
-    let max_items = if scope.is_public() { f.max_items } else { None };
-    let lookback_hours = if scope.is_public() {
-        f.lookback_hours
-    } else {
-        None
-    };
-    let daily_run_cap = if scope.is_public() {
-        f.daily_run_cap
-    } else {
-        Some(limits.daily_run_cap)
-    };
-    let sort_weight = if scope.is_public() {
-        f.sort_weight
-    } else {
-        Some(0)
-    };
-    let (window_start, window_start_minute, window_end, weekdays) = if scope.is_public() {
-        (
-            f.window_start,
-            f.window_start_minute,
-            f.window_end,
-            f.weekdays,
-        )
-    } else {
-        // Personal scheduling stays deliberately small: run every day in the
-        // normal daytime window; calendar controls remain administrator-only.
-        (Some(6), Some(0), Some(24), Some(vec![1, 2, 3, 4, 5, 6, 7]))
-    };
+    let model = f.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     // The connection returns to the pool once committed, before the reloads below.
     let topic = {
         let mut client = state.pool.get().await?;
@@ -714,18 +696,18 @@ async fn create_topic(
                     &brief,
                     &f.enabled,
                     &interval,
-                    &window_start,
-                    &window_end,
-                    &weekdays,
+                    &f.window_start,
+                    &f.window_end,
+                    &f.weekdays,
                     &model,
-                    &reasoning_effort,
-                    &max_items,
-                    &lookback_hours,
-                    &daily_run_cap,
-                    &sort_weight,
+                    &f.reasoning_effort,
+                    &f.max_items,
+                    &f.lookback_hours,
+                    &f.daily_run_cap,
+                    &f.sort_weight,
                     &state.config.ai_default_model,
                     &f.visible,
-                    &window_start_minute,
+                    &f.window_start_minute,
                 ],
             )
             .await
@@ -763,32 +745,7 @@ async fn update_topic(
         user.limits()
     };
     validate_interval(f.interval_minutes, limits)?;
-    let (model, reasoning_effort, max_items, lookback_hours, daily_run_cap, sort_weight) =
-        if scope.is_public() {
-            (
-                f.model,
-                f.reasoning_effort,
-                f.max_items,
-                f.lookback_hours,
-                f.daily_run_cap,
-                f.sort_weight,
-            )
-        } else {
-            // Personal accounts control the editorial direction and cadence,
-            // while model/cost knobs stay on the service defaults.
-            (None, None, None, None, Some(limits.daily_run_cap), None)
-        };
-    let (window_start, window_start_minute, window_end, weekdays) = if scope.is_public() {
-        (
-            f.window_start,
-            f.window_start_minute,
-            f.window_end,
-            f.weekdays,
-        )
-    } else {
-        // Keep personal topics on the simple every-day daytime schedule.
-        (Some(6), Some(0), Some(24), Some(vec![1, 2, 3, 4, 5, 6, 7]))
-    };
+    let f = f.for_scope(scope, limits);
     // COALESCE merges the provided fields in the database, so no read-before-write is
     // needed and the schema's CHECK constraints validate exactly what changed.
     let topic = state
@@ -825,19 +782,19 @@ async fn update_topic(
                 &f.brief,
                 &f.enabled,
                 &f.interval_minutes,
-                &window_start,
-                &window_end,
-                &weekdays,
-                &model,
-                &reasoning_effort,
-                &max_items,
-                &lookback_hours,
-                &daily_run_cap,
-                &sort_weight,
+                &f.window_start,
+                &f.window_end,
+                &f.weekdays,
+                &f.model,
+                &f.reasoning_effort,
+                &f.max_items,
+                &f.lookback_hours,
+                &f.daily_run_cap,
+                &f.sort_weight,
                 &scope.is_public(),
                 &user.id,
                 &f.visible,
-                &window_start_minute,
+                &f.window_start_minute,
             ],
         )
         .await
@@ -1081,9 +1038,39 @@ fn map_db_error(error: AppError) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Topic, effective_run_delay_minutes, next_run_with_min_interval};
-    use crate::clock::Day;
+    use super::{
+        Topic, TopicFields, TopicScope, effective_run_delay_minutes, next_run_with_min_interval,
+    };
+    use crate::{auth::PRO_LIMITS, clock::Day};
     use std::time::SystemTime;
+
+    #[test]
+    fn personal_topics_keep_their_cadence_and_use_the_plan_schedule() {
+        let fields = || -> TopicFields {
+            serde_json::from_value(serde_json::json!({
+                "interval_minutes": 120, "window_start": 8, "window_start_minute": 15,
+                "window_end": 18, "weekdays": [1, 3], "model": "custom", "reasoning_effort": "high",
+                "max_items": 10, "lookback_hours": 3, "daily_run_cap": 96, "sort_weight": 7
+            }))
+            .unwrap()
+        };
+        let personal = fields().for_scope(TopicScope::Personal, PRO_LIMITS);
+        assert_eq!(personal.interval_minutes, Some(120));
+        assert_eq!(personal.daily_run_cap, Some(PRO_LIMITS.daily_run_cap));
+        assert_eq!(personal.window_start, Some(6));
+        assert_eq!(personal.window_start_minute, Some(0));
+        assert_eq!(personal.window_end, Some(24));
+        assert_eq!(personal.weekdays, Some(vec![1, 2, 3, 4, 5, 6, 7]));
+        assert!(personal.model.is_none() && personal.reasoning_effort.is_none());
+        assert!(personal.max_items.is_none() && personal.lookback_hours.is_none());
+        assert!(personal.sort_weight.is_none());
+
+        let public = fields().for_scope(TopicScope::Public, PRO_LIMITS);
+        assert_eq!(public.model.as_deref(), Some("custom"));
+        assert_eq!(public.daily_run_cap, Some(96));
+        assert_eq!(public.weekdays, Some(vec![1, 3]));
+        assert_eq!(public.sort_weight, Some(7));
+    }
 
     /// The scheduler with the 15-minute floor.
     fn next_run(

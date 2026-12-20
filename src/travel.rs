@@ -413,11 +413,7 @@ fn confirm(
     window: NewsWindow,
 ) -> std::result::Result<Vec<NewsImage>, &'static str> {
     let (url, credit) = post.admit(id, window)?;
-    let title_en = if item.title_en.is_empty() {
-        &item.title
-    } else {
-        &item.title_en
-    };
+    let title_en = item.image_caption_en();
     let photos = post
         .photos()
         .filter(|(_, size)| size.width.max(size.height) >= x::MIN_LONGER_SIDE)
@@ -427,13 +423,11 @@ fn confirm(
                 url: x::photo_url(&key),
                 source_url: url.clone(),
                 caption: item.title.clone(),
-                caption_en: title_en.clone(),
+                caption_en: title_en.to_owned(),
                 credit: credit.clone(),
-                origin_url: None,
-                expires_at: None,
-                content_hash: None,
                 width: Some(size.width),
                 height: Some(size.height),
+                ..NewsImage::default()
             }
             .validated()
         })
