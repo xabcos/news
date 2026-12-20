@@ -115,13 +115,15 @@ test("shortcuts and the current section fit without changing the directory or sw
     href: "https://example.org" + path, textContent: path,
     getBoundingClientRect() { return { width: this.hidden ? 0 : 48 }; },
   }));
-  let current = links.at(-1), sync, trigger;
+  let current = links.at(-1), sync, trigger, hidden;
   const tabs = { children: links, firstElementChild: links[0], clientWidth: 248, querySelector: () => current };
-  const tools = { prepend(button) { trigger = button; } };
+  const tools = { ...element(), prepend(button) { trigger = button; } };
   const bar = element();
   bar.querySelector = name => ({ ".tabs": tabs, ".tools": tools })[name];
-  const mobile = { matches: false };
-  const window = { matchMedia: () => mobile, addEventListener() {}, scrollY: 0 };
+  bar.classList.toggle = (name, on) => { if (name === "is-hidden") hidden = on; };
+  bar.classList.remove = name => bar.classList.toggle(name, false);
+  const mobile = { ...element(), matches: false };
+  const window = { ...element(), matchMedia: () => mobile, scrollY: 0 };
   const document = {
     body: element(), documentElement: {}, cookie: "", createElement: element,
     querySelectorAll: () => [], addEventListener() {},
@@ -137,18 +139,35 @@ test("shortcuts and the current section fit without changing the directory or sw
   const visible = () => links.filter(tab => !tab.hidden).map(tab => tab.textContent);
   const pinned = paths.slice(-4, -1);
   assert.deepEqual(visible(), ["/", ...pinned, "/reads"]);
+  window.scrollY = 120;
+  window.scroll();
+  assert.equal(hidden, true);
   mobile.matches = true;
-  sync();
+  mobile.change();
+  assert.equal(hidden, false);
+  window.scrollY = 240;
+  window.scroll();
+  assert.equal(hidden, false);
   assert.deepEqual(visible(), paths.slice(-6, -1));
-  assert.equal(trigger.textContent, "/reads");
+  assert.equal(trigger.textContent, "");
+  assert.equal(trigger["aria-label"], "/reads · 全部栏目");
   for (current of links.slice(-6, -1)) {
     sync();
-    assert.equal(trigger.textContent, "全部栏目");
+    assert.equal(trigger.textContent, "");
+    assert.equal(trigger["aria-label"], current.textContent + " · 全部栏目");
     assert.deepEqual(visible(), paths.slice(-6, -1));
   }
+  // On narrow screens only the strip moves to reveal the active link.
+  tabs.scrollLeft = 0;
+  tabs.scrollWidth = 300;
+  tabs.getBoundingClientRect = () => ({ left: 46, right: 294 });
+  current.getBoundingClientRect = () => ({ left: 298, right: 346, width: 48 });
+  sync();
+  assert.equal(tabs.scrollLeft, 52);
   tabs.clientWidth = 1000;
   mobile.matches = false;
-  sync();
+  mobile.change();
+  assert.equal(trigger.textContent, "全部栏目");
   assert.deepEqual(visible(), [...paths.slice(0, 12), ...pinned]);
   assert.deepEqual(links.map(tab => tab.textContent), paths);
 });

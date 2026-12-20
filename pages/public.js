@@ -138,10 +138,12 @@
       if (["people", "tracker", "travel"].includes(id)) desktop.add(tab);
       if (desktop.has(tab) || id === "research" || id === "articles") mobile.add(tab);
     }
-    const trigger = element("button", "directory-button", directoryTitle);
+    const tools = bar.querySelector(".tools");
+    const links = Array.from(tools.children);
+    const trigger = element("button", "directory-button");
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-expanded", "false");
-    bar.querySelector(".tools").prepend(trigger);
+    tools.prepend(trigger);
     bar.classList.add("has-directory");
 
     const dialog = element("dialog", "directory");
@@ -155,11 +157,12 @@
     const head = element("div", "directory-head");
     head.tabIndex = -1;
     head.append(element("h2", "", directoryTitle), search, close);
+    const actions = element("div", "directory-actions");
     const grid = element("div", "directory-grid");
     const empty = element("p", "muted", label("没有匹配的栏目", "No matching sections"));
     empty.setAttribute("role", "status");
-    dialog.append(head, grid, empty);
-    document.body.append(dialog);
+    dialog.append(head, actions, grid, empty);
+    bar.append(dialog);
 
     const groups = [
       [label("新闻与动态", "News"), ["all", "insight", "x", "buzz", "p", "china-ai", "overseas-ai", "events"]],
@@ -224,14 +227,26 @@
       const current = tabs.querySelector('[aria-current="true"]');
       const saved = bar.querySelector('.saved-link[aria-current="true"]');
       const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
-      trigger.textContent = compact.matches && name && !pinned.has(current) ? name : directoryTitle;
       trigger.setAttribute("aria-label", name ? `${name} · ${directoryTitle}` : directoryTitle);
       fitTabs(tabs, pinned, current, compact.matches);
+      if (compact.matches && pinned.has(current) && tabs.scrollWidth > tabs.clientWidth) {
+        const strip = tabs.getBoundingClientRect(), tab = current.getBoundingClientRect();
+        if (tab.left < strip.left) tabs.scrollLeft += tab.left - strip.left;
+        else if (tab.right > strip.right) tabs.scrollLeft += tab.right - strip.right;
+      }
       if (dialog.open) render();
+    }
+    function layout() {
+      // Move the live links so the feed can keep updating the language and saved state.
+      (compact.matches ? actions : tools).append(...links);
+      trigger.textContent = compact.matches ? "" : directoryTitle;
+      if (compact.matches) bar.classList.remove("is-hidden");
+      sync();
     }
     new ResizeObserver(sync).observe(tabs);
     new MutationObserver(sync).observe(bar, { subtree: true, attributeFilter: ["aria-current"] });
-    sync();
+    compact.addEventListener("change", layout);
+    layout();
   }
 
   function jumpTo(heading) {
@@ -491,7 +506,9 @@
       let anchor = last;
       const update = () => {
         const y = Math.max(0, window.scrollY);
-        if (y <= 48 || Math.abs(y - last) > 4) topbar.classList.toggle("is-hidden", y > last && y > 48);
+        if (!mobile.matches && (y <= 48 || Math.abs(y - last) > 4)) {
+          topbar.classList.toggle("is-hidden", y > last && y > 48);
+        }
         anchor = visible ? Math.min(anchor, y) : Math.max(anchor, y);
         if (y <= 100) {
           visible = false;

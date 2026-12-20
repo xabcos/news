@@ -27,8 +27,8 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// What every public page loads, with the versions that refresh caches.
-const STYLES: &str = "/styles.css?v=sections";
-const PUBLIC_SCRIPT: &str = "/public.js?v=18";
+const STYLES: &str = "/styles.css?v=topbar";
+const PUBLIC_SCRIPT: &str = "/public.js?v=19";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
 const TITLE: &str = "𝑵𝒆𝒘𝒔 · AI、开发者与前沿科技的全网热点";
