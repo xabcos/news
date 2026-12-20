@@ -110,7 +110,7 @@ test("image requests start with their loading and referrer policies already set"
 
 test("shortcuts and the current section fit without changing the directory or swipe order", () => {
   const paths = ["/", ...Array.from({ length: 12 }, (_, n) => "/?topic=t" + n),
-    "/people?lang=en", "/tracker?lang=en", "/?topic=travel&lang=en", "/reads"];
+    "/research?lang=en", "/articles?lang=en", "/people?lang=en", "/tracker?lang=en", "/?topic=travel&lang=en", "/reads"];
   const links = paths.map(path => ({
     href: "https://example.org" + path, textContent: path,
     getBoundingClientRect() { return { width: this.hidden ? 0 : 48 }; },
@@ -139,11 +139,13 @@ test("shortcuts and the current section fit without changing the directory or sw
   assert.deepEqual(visible(), ["/", ...pinned, "/reads"]);
   mobile.matches = true;
   sync();
-  assert.deepEqual(visible(), pinned);
+  assert.deepEqual(visible(), paths.slice(-6, -1));
   assert.equal(trigger.textContent, "/reads");
-  current = links.at(-2);
-  sync();
-  assert.equal(trigger.textContent, "全部栏目");
+  for (current of links.slice(-6, -1)) {
+    sync();
+    assert.equal(trigger.textContent, "全部栏目");
+    assert.deepEqual(visible(), paths.slice(-6, -1));
+  }
   tabs.clientWidth = 1000;
   mobile.matches = false;
   sync();

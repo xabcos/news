@@ -132,7 +132,12 @@
   // order for horizontal swipes, personal topics and the feed's in-place navigation.
   function directory(bar, compact) {
     const tabs = bar.querySelector(".tabs");
-    const pinned = new Set([...tabs.children].filter(tab => ["people", "tracker", "travel"].includes(sectionId(tab))));
+    const desktop = new Set(), mobile = new Set();
+    for (const tab of tabs.children) {
+      const id = sectionId(tab);
+      if (["people", "tracker", "travel"].includes(id)) desktop.add(tab);
+      if (desktop.has(tab) || id === "research" || id === "articles") mobile.add(tab);
+    }
     const trigger = element("button", "directory-button", directoryTitle);
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-expanded", "false");
@@ -215,6 +220,7 @@
     });
     dialog.addEventListener("close", () => trigger.setAttribute("aria-expanded", "false"));
     function sync() {
+      const pinned = compact.matches ? mobile : desktop;
       const current = tabs.querySelector('[aria-current="true"]');
       const saved = bar.querySelector('.saved-link[aria-current="true"]');
       const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
