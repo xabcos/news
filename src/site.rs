@@ -27,7 +27,7 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// What every public page loads, with the versions that refresh caches.
-const STYLES: &str = "/styles.css?v=topbar";
+const STYLES: &str = "/styles.css?v=topbar2";
 const PUBLIC_SCRIPT: &str = "/public.js?v=19";
 const STATS_SCRIPT: &str = "/stats.js?v=3";
 /// How the news page introduces the site where it is found and shared.
