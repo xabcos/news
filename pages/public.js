@@ -101,10 +101,38 @@
   const element = (tag, className, text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
   const directoryTitle = label("全部栏目", "All sections");
 
+  function sectionId(tab) {
+    const url = new URL(tab.href);
+    return url.searchParams.get("topic") || url.pathname.slice(1) || "all";
+  }
+
+  // Reserve space for the shortcuts and the current section before fitting
+  // the leading links. Keep DOM order intact for swiping and the directory.
+  function fitTabs(tabs, pinned, current, compact) {
+    const reserved = [], optional = [];
+    for (const [index, tab] of Array.from(tabs.children).entries()) {
+      const keep = pinned.has(tab) || (!compact && tab === current);
+      tab.hidden = !keep && (compact || index >= 12);
+      if (!tab.hidden) (keep ? reserved : optional).push(tab);
+    }
+    if (!optional.length) return;
+    const gap = parseFloat(getComputedStyle(tabs).columnGap) || 0;
+    const width = tab => tab.getBoundingClientRect().width + gap;
+    let room = tabs.clientWidth + gap;
+    for (const tab of reserved) room -= width(tab);
+    // Read all widths together before hiding links that don't fit.
+    const widths = optional.map(width);
+    optional.forEach((tab, i) => {
+      room -= widths[i];
+      tab.hidden = room < 0;
+    });
+  }
+
   // Read the live tabs when opening. The original links remain in their editorial
   // order for horizontal swipes, personal topics and the feed's in-place navigation.
   function directory(bar, compact) {
     const tabs = bar.querySelector(".tabs");
+    const pinned = new Set([...tabs.children].filter(tab => ["people", "tracker", "travel"].includes(sectionId(tab))));
     const trigger = element("button", "directory-button", directoryTitle);
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-expanded", "false");
@@ -144,8 +172,7 @@
         return section;
       });
       for (const tab of tabs.children) {
-        const url = new URL(tab.href);
-        const id = url.searchParams.get("topic") || url.pathname.slice(1) || "all";
+        const id = sectionId(tab);
         const name = id === "all" ? label("全部新闻", "All news")
           : id === "insight" ? label("AI 日报", "AI daily") : tab.textContent;
         if (query && !normalize(`${name} ${tab.textContent} ${id}`).includes(query)) continue;
@@ -191,15 +218,9 @@
       const current = tabs.querySelector('[aria-current="true"]');
       const saved = bar.querySelector('.saved-link[aria-current="true"]');
       const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
-      trigger.textContent = compact.matches && name ? name : directoryTitle;
+      trigger.textContent = compact.matches && name && !pinned.has(current) ? name : directoryTitle;
       trigger.setAttribute("aria-label", name ? `${name} · ${directoryTitle}` : directoryTitle);
-      if (!compact.matches && current) {
-        const strip = tabs.getBoundingClientRect();
-        const active = current.getBoundingClientRect();
-        if (active.left < strip.left || active.right > strip.right) {
-          current.scrollIntoView({ block: "nearest", inline: "nearest" });
-        }
-      }
+      fitTabs(tabs, pinned, current, compact.matches);
       if (dialog.open) render();
     }
     new ResizeObserver(sync).observe(tabs);

@@ -12,7 +12,7 @@ const archive = { days: [{ day: digest.day }, { day: "2026-09-01" }] };
 function element() {
   return {
     children: [],
-    classList: { add() {} },
+    classList: { add() {}, toggle() {} },
     get childElementCount() { return this.children.length; },
     get lastElementChild() { return { remove: () => this.children.pop() }; },
     append(...nodes) { this.children.push(...nodes); },
@@ -106,6 +106,49 @@ test("image requests start with their loading and referrer policies already set"
     ["first", "eager", "high", "no-referrer"]);
   assert.deepEqual(window.PublicPage.image("next", "").request,
     ["next", "lazy", undefined, "no-referrer"]);
+});
+
+test("shortcuts and the current section fit without changing the directory or swipe order", () => {
+  const paths = ["/", ...Array.from({ length: 12 }, (_, n) => "/?topic=t" + n),
+    "/people?lang=en", "/tracker?lang=en", "/?topic=travel&lang=en", "/reads"];
+  const links = paths.map(path => ({
+    href: "https://example.org" + path, textContent: path,
+    getBoundingClientRect() { return { width: this.hidden ? 0 : 48 }; },
+  }));
+  let current = links.at(-1), sync, trigger;
+  const tabs = { children: links, firstElementChild: links[0], clientWidth: 248, querySelector: () => current };
+  const tools = { prepend(button) { trigger = button; } };
+  const bar = element();
+  bar.querySelector = name => ({ ".tabs": tabs, ".tools": tools })[name];
+  const mobile = { matches: false };
+  const window = { matchMedia: () => mobile, addEventListener() {}, scrollY: 0 };
+  const document = {
+    body: element(), documentElement: {}, cookie: "", createElement: element,
+    querySelectorAll: () => [], addEventListener() {},
+    querySelector: name => name === ".topbar" ? bar : element(),
+  };
+  class Observer {
+    constructor(callback) { sync = callback; }
+    observe() {}
+  }
+  runInNewContext(publicScript, { window, document, URL, ResizeObserver: Observer, MutationObserver: Observer,
+    getComputedStyle: () => ({ columnGap: "2px" }) });
+  window.PublicPage.init();
+  const visible = () => links.filter(tab => !tab.hidden).map(tab => tab.textContent);
+  const pinned = paths.slice(-4, -1);
+  assert.deepEqual(visible(), ["/", ...pinned, "/reads"]);
+  mobile.matches = true;
+  sync();
+  assert.deepEqual(visible(), pinned);
+  assert.equal(trigger.textContent, "/reads");
+  current = links.at(-2);
+  sync();
+  assert.equal(trigger.textContent, "全部栏目");
+  tabs.clientWidth = 1000;
+  mobile.matches = false;
+  sync();
+  assert.deepEqual(visible(), [...paths.slice(0, 12), ...pinned]);
+  assert.deepEqual(links.map(tab => tab.textContent), paths);
 });
 
 test("job cards keep the source and full summary and omit unspecified requirements", () => {
