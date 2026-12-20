@@ -108,7 +108,7 @@ test("image requests start with their loading and referrer policies already set"
     ["next", "lazy", undefined, "no-referrer"]);
 });
 
-test("desktop fits shortcuts and mobile scrolls the full strip only to reveal the selected tab", () => {
+function navigation(mobile = false) {
   const paths = ["/", ...Array.from({ length: 12 }, (_, n) => "/?topic=t" + n),
     "/research?lang=en", "/articles?lang=en", "/people?lang=en", "/tracker?lang=en", "/?topic=travel&lang=en", "/reads"];
   const links = paths.map((path, index) => ({
@@ -118,18 +118,18 @@ test("desktop fits shortcuts and mobile scrolls the full strip only to reveal th
       return { left, right: left + 48, width: this.hidden ? 0 : 48 };
     },
   }));
-  let current = links.at(-1), sync, resize, trigger, hidden;
+  let current = links.at(-1), sync, resize, trigger, hidden = false, offset = 0;
   const tabs = {
-    children: links, firstElementChild: links[0], clientWidth: 248, scrollLeft: 0, querySelector: () => current,
+    ...element(), children: links, firstElementChild: links[0], clientWidth: 248, querySelector: () => current,
+    get scrollLeft() { return offset; },
+    set scrollLeft(x) { offset = Math.max(0, Math.min(x, links.length * 50 - 2 - this.clientWidth)); },
     getBoundingClientRect() { return { left: 46, right: 46 + this.clientWidth }; },
   };
-  const tools = { ...element(), prepend(button) { trigger = button; } };
+  const tools = { ...element(), replaceWith(button) { trigger = button; } };
   const bar = element();
   bar.querySelector = name => ({ ".tabs": tabs, ".tools": tools })[name];
   bar.classList.toggle = (name, on) => { if (name === "is-hidden") hidden = on; };
-  bar.classList.remove = name => bar.classList.toggle(name, false);
-  const mobile = { ...element(), matches: false };
-  const window = { ...element(), matchMedia: () => mobile, scrollY: 0 };
+  const window = { ...element(), matchMedia: () => ({ matches: mobile }), scrollY: 0 };
   const document = {
     body: element(), documentElement: {}, cookie: "", createElement: element,
     querySelectorAll: () => [], addEventListener() {},
@@ -142,48 +142,74 @@ test("desktop fits shortcuts and mobile scrolls the full strip only to reveal th
       else sync = this.callback;
     }
   }
-  runInNewContext(publicScript, { window, document, URL, ResizeObserver: Observer, MutationObserver: Observer,
-    getComputedStyle: () => ({ columnGap: "2px" }) });
+  const sessionStorage = { getItem: () => null, setItem(key, value) { this[key] = value; } };
+  runInNewContext(publicScript, {
+    window, document, URL, sessionStorage, ResizeObserver: Observer, MutationObserver: Observer,
+    WheelEvent: { DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 },
+  });
   window.PublicPage.init();
-  const visible = () => links.filter(tab => !tab.hidden).map(tab => tab.textContent);
-  const pinned = paths.slice(-4, -1);
-  assert.deepEqual(visible(), ["/", ...pinned, "/reads"]);
-  window.scrollY = 120;
-  window.scroll();
-  assert.equal(hidden, true);
-  mobile.matches = true;
-  mobile.change();
-  assert.equal(hidden, false);
-  window.scrollY = 240;
-  window.scroll();
-  assert.equal(hidden, false);
-  assert.deepEqual(visible(), paths);
-  assert.equal(trigger.textContent, "");
-  assert.equal(trigger["aria-label"], "/reads · 全部栏目");
-  const end = (links.length - 5) * 50;
-  assert.equal(tabs.scrollLeft, end);
-  current = links.at(-2);
-  sync();
-  assert.equal(tabs.scrollLeft, end, "the new tab was already visible");
+  return {
+    tabs, links, paths, trigger, tools, dialog: bar.children[0], resize, window, sessionStorage,
+    hidden: () => hidden,
+    select(tab) { current = tab; sync(); },
+  };
+}
+
+test("desktop and mobile keep every section in order and reveal only an out-of-view selection", () => {
+  for (const mobile of [false, true]) {
+    const nav = navigation(mobile);
+    const { tabs, links, paths, trigger, select, window } = nav;
+    const visible = () => tabs.children.filter(tab => !tab.hidden).map(tab => tab.textContent);
+    assert.deepEqual(visible(), paths);
+    assert.ok(nav.dialog.children[0].children.includes(nav.tools));
+    assert.equal(trigger.textContent, "");
+    assert.equal(trigger["aria-label"], "/reads · 全部栏目");
+    window.scrollY = 240;
+    window.scroll();
+    assert.equal(nav.hidden(), false);
+
+    const end = (links.length - 5) * 50;
+    assert.equal(tabs.scrollLeft, end);
+    select(links.at(-2));
+    assert.equal(tabs.scrollLeft, end, "the new tab was already visible");
+    tabs.scrollLeft = 0;
+    select(links.at(-2));
+    assert.equal(tabs.scrollLeft, 0, "a feed refresh leaves manual scrolling alone");
+    select(links[5]);
+    assert.equal(tabs.scrollLeft, 50);
+    tabs.clientWidth = 198;
+    nav.resize();
+    assert.equal(tabs.scrollLeft, 100);
+    window.pagehide();
+    assert.equal(nav.sessionStorage["news.tabs.scrollLeft"], 100);
+    select(links[0]);
+    assert.equal(tabs.scrollLeft, 0);
+    assert.deepEqual(visible(), paths);
+  }
+});
+
+test("the wheel moves overflowing tabs without taking over native gestures or scrolling at the ends", () => {
+  const { tabs } = navigation();
+  function wheel(deltaY, options = {}) {
+    let prevented = false;
+    tabs.wheel({ currentTarget: tabs, cancelable: true, deltaY, ...options, preventDefault() { prevented = true; } });
+    return prevented;
+  }
+  assert.equal(wheel(25), false, "already at the right end");
+  assert.equal(wheel(-1, { deltaMode: 2 }), true);
+  const left = tabs.scrollLeft;
+  for (const native of [{ deltaX: 4 }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { cancelable: false }]) {
+    assert.equal(wheel(10, native), false);
+    assert.equal(tabs.scrollLeft, left);
+  }
+  assert.equal(wheel(12), true);
+  assert.equal(tabs.scrollLeft, left + 12);
+  assert.equal(wheel(-2, { deltaMode: 1 }), true);
+  assert.equal(tabs.scrollLeft, left + 12 - 32);
   tabs.scrollLeft = 0;
-  sync();
-  assert.equal(tabs.scrollLeft, 0, "a feed refresh leaves manual scrolling alone");
-  current = links[5];
-  sync();
-  assert.equal(tabs.scrollLeft, 50);
-  tabs.clientWidth = 198;
-  resize();
-  assert.equal(tabs.scrollLeft, 100, "a narrower screen still shows the active tab");
-  current = links[0];
-  sync();
-  assert.equal(tabs.scrollLeft, 0);
-  assert.deepEqual(visible(), paths);
-  tabs.clientWidth = 1000;
-  mobile.matches = false;
-  mobile.change();
-  assert.equal(trigger.textContent, "全部栏目");
-  assert.deepEqual(visible(), [...paths.slice(0, 12), ...pinned]);
-  assert.deepEqual(links.map(tab => tab.textContent), paths);
+  assert.equal(wheel(-10), false);
+  tabs.clientWidth = 1200;
+  assert.equal(wheel(10), false, "all tabs fit");
 });
 
 test("job cards keep the source and full summary and omit unspecified requirements", () => {

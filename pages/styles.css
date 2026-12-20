@@ -118,15 +118,14 @@ p { margin-top: 0; }
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: .75rem;
-  height: 2.6rem;
-  padding: 0 clamp(.75rem, 3vw, 2rem);
+  gap: .125rem;
+  height: 3rem;
+  padding-inline: .25rem;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
   backdrop-filter: blur(14px);
-  transition: transform .25s ease;
 }
-.public .brand { font-size: .95rem; gap: .4rem; }
+.topbar .brand, .directory-button { width: 2.5rem; height: 2.75rem; justify-content: center; }
 .public .brand-logo { width: 1.35rem; height: 1.05rem; }
 .tabs {
   display: flex;
@@ -134,13 +133,19 @@ p { margin-top: 0; }
   gap: .15rem;
   min-width: 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   scroll-padding-inline: 2rem;
   scrollbar-width: none;
+  mask-image: linear-gradient(to right, transparent, #000 .58rem, #000 calc(100% - .58rem), transparent);
 }
 .tabs::-webkit-scrollbar { display: none; }
 .tab {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-decoration: none;
-  padding: .3rem .7rem;
+  padding: .5rem .58rem;
   border: 1px solid transparent;
   border-radius: 999px;
   color: var(--muted);
@@ -152,6 +157,7 @@ p { margin-top: 0; }
   transition: color .18s ease, background-color .18s ease;
 }
 .tab:hover { color: var(--text); }
+.tab:focus-visible { outline-offset: -2px; }
 .tab[aria-current="true"] {
   color: var(--primary-strong);
   background: var(--primary-soft);
@@ -159,36 +165,24 @@ p { margin-top: 0; }
   scroll-initial-target: nearest;
   scroll-snap-align: end;
 }
-.tools { display: flex; justify-content: flex-end; align-items: center; gap: .3rem; }
-.tools .button-small { padding: .25rem .55rem; font-size: .76rem; }
+/* Without JS the same links stay beside the scrollable tabs. */
+.tools { display: flex; align-items: center; gap: .3rem; }
+.topbar > .tools .button-small { padding: .25rem .55rem; font-size: .76rem; }
 .space-link { text-decoration: none; }
-.tools :is(.source-link, .saved-link) { padding: .25rem .4rem; }
+.topbar > .tools :is(.source-link, .saved-link) { padding: .25rem .4rem; }
 .saved-link[aria-current="true"] { color: var(--primary-strong); }
-@media (max-width: 768px) {
-  .public .topbar { gap: .42rem; }
-  .topbar .brand span { display: none; }
-  .tab { padding-inline: .58rem; }
-  .topbar .tabs {
-    overscroll-behavior-x: contain;
-    mask-image: linear-gradient(to right, transparent, #000 .58rem, #000 calc(100% - .58rem), transparent);
-  }
-}
-@media (max-width: 560px) { .tools .source-link { display: none; } }
+@media (max-width: 560px) { .topbar > .tools .source-link { display: none; } }
 
-/* The directory uses the same links as the strip. Keep the strip usable without JS. */
-.public .topbar.has-directory { height: 3rem; }
-.has-directory .tab { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-@media (width > 768px) {
-  .public .topbar.is-hidden { transform: translateY(-100%); }
-  .has-directory .tabs { container-type: inline-size; }
-  .has-directory .tab {
-    max-width: 32%;
-    padding-inline: min(.7rem, 2cqi);
-  }
-}
-.directory-button { min-width: 0; padding: .36rem .6rem; font-size: .82rem; font-weight: 650; cursor: pointer; background: none; border: 0; border-radius: var(--radius-m); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.directory-button { display: grid; place-items: center; padding: 0; cursor: pointer; background: none; border: 0; border-radius: var(--radius-m); }
 .directory-button:hover, .directory-button[aria-expanded=true] { background: var(--primary-soft); color: var(--primary-strong); }
-.directory-button::after, :is(.contents, .skill-trends, .job-summary) summary::after { content: ""; display: inline-block; margin: 0 .18rem .2em .6rem; width: .44em; height: .44em; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.directory-button::after {
+  content: "";
+  width: 1.125rem;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+  box-shadow: 0 -6px, 0 6px;
+}
 html:has(.directory[open]) { overflow: hidden; }
 .directory { position: fixed; inset: 3rem 0 auto; margin: 0 auto; border: 0; border-radius: 0 0 var(--radius-l) var(--radius-l); background: var(--surface-solid); color: var(--text); padding: 0 1.75rem 1.4rem; width: min(65rem, 100%); max-width: 100%; max-height: calc(100dvh - 3.6rem); box-shadow: var(--shadow); overscroll-behavior: contain; }
 .directory::backdrop { background: rgb(18 20 28 / .18); }
@@ -198,39 +192,27 @@ html:has(.directory[open]) { overflow: hidden; }
 .directory h3 { margin: 0 0 .3rem; color: var(--muted); font-size: .8rem; font-weight: 500; }
 .directory a { display: block; padding: .52rem 0; font-size: .94rem; font-weight: 550; overflow-wrap: anywhere; text-decoration: none; }
 .directory a:hover, .directory-grid a[aria-current] { color: var(--primary-strong); }
+.directory .tools { gap: .5rem; }
+.directory .tools a { display: inline-flex; min-width: 2.75rem; min-height: 2.75rem; }
 @media (max-width: 768px) {
-  .public .topbar.has-directory { gap: .125rem; padding-inline: .25rem; }
-  .has-directory .brand, .directory-button { width: 2.5rem; height: 2.75rem; justify-content: center; }
-  .has-directory .tab { padding-block: .5rem; }
-  .directory-button { display: grid; place-items: center; padding: 0; }
-  .directory-button::after {
-    width: 1.125rem;
-    height: 2px;
-    margin: 0;
-    border: 0;
-    border-radius: 2px;
-    background: currentColor;
-    box-shadow: 0 -6px, 0 6px;
-    transform: none;
-  }
   .directory { padding-inline: 1.2rem; padding-bottom: max(1rem,env(safe-area-inset-bottom)); }
-  .directory-head { margin-bottom: .1rem; border: 0; }
+  .directory-head { flex-wrap: wrap; row-gap: 1rem; padding-bottom: 0; margin-bottom: .8rem; }
   .directory-head h2 { display: none; }
-  .directory-head .button { padding-inline: .5rem; }
-  .directory-search { width: 100%; font-size: 1rem; }
+  .directory-head > .button { padding-inline: .5rem; }
+  .directory-search { flex: 1; font-size: 1rem; }
   .directory-grid { grid-template-columns: 1fr; gap: .8rem; }
   .directory-grid section { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.5rem,1fr)); column-gap: .45rem; }
   .directory h3 { grid-column: 1 / -1; margin-bottom: 0; }
   .directory a { font-size: .87rem; padding: .62rem 0; }
   .directory a.long { grid-column: span 2; }
-  .directory-actions { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: .5rem; margin-bottom: .8rem; border-block: 1px solid var(--line); }
-  .directory-actions a { display: inline-flex; min-width: 2.75rem; }
+  .directory .tools { order: 1; flex: 0 0 100%; flex-wrap: wrap; justify-content: space-between; border-top: 1px solid var(--line); }
 }
 
 .group-jump { margin-right: auto; max-width: 45%; padding: .2rem; font-size: .78rem; font-weight: 500; color: var(--muted); background: transparent; border: 0; cursor: pointer; }
 .group-title h2, .insight-change h3, .read-body h2 { scroll-margin-top: 4rem; }
 .contents, .skill-trends { margin: 0 0 1rem; border-block: 1px solid var(--line); font-size: .85rem; }
 :is(.contents, .skill-trends, .job-summary) summary { display: flex; align-items: center; gap: .65rem; font-weight: 650; padding: .65rem 0; cursor: pointer; list-style: none; }
+:is(.contents, .skill-trends, .job-summary) summary::after { content: ""; display: inline-block; margin: 0 .18rem .2em .6rem; width: .44em; height: .44em; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
 :is(.contents, .skill-trends, .job-summary) summary::-webkit-details-marker { display: none; }
 :is(.contents, .skill-trends) summary span { font-size: .78rem; font-weight: 400; }
 :is(.contents, .skill-trends) summary::after { margin-left: auto; margin-right: .5rem; }

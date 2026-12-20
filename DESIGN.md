@@ -122,7 +122,7 @@ XABC 与 XAI 的账户和笔名由初始化迁移建立，读者注册之前就�
 
 公共路由为 `/digest`、`/topics`、`/days`、`/insight`、`/feed.xml`、`/llm`、`/llm.json`、`/llm/feed.xml`、`/reads`、`/reads/{uuid}`、`/articles`、`/articles/{uuid}`、`/agents`、`/agents/{chapter}`（`.md` 结尾时是章节的 Markdown）、`/travel/{slug}`、`/travel/{slug}/moments`、`/travel/map.json`、`/culture/{topic}`、`/gadgets/{topic}`、`/sitemap.xml`。今天和昨天的新闻在内存中，其余日期直接读 PostgreSQL；内容更新、日切和清理触发缓存失效。公共响应支持 ETag，工作台和账户响应使用 `no-store`。Nginx 只缓存公共响应。
 
-首页 `/` 由 `site::home` 输出，与其他页面共用顶栏（`site::topbar`：站标、`site::tabs` 主题栏、工作台、语言切换与源码链接）和回到顶部按钮，首屏请求的预加载按地址里的主题给出。语言只看地址（`?lang=en`，所有页面相同）：切换语言就是打开另一种语言的地址，首页里切换主题时地址也带着语言。`app.js` 不画顶栏，只接管首页内主题的点击（`pushState`）、标出当前主题并让语言链接跟着当前主题，并为登录读者加上自己的主题（`/api/me/feed` 的 `own`）。主题栏只在当前标签看不见时才滚动，且只滚到刚好露出：打开页面时由 CSS 的 `scroll-initial-target` 在第一帧前完成，不支持的浏览器由脚本补上。
+首页 `/` 由 `site::home` 输出，与其他页面共用 `site::topbar` 顶栏和回到顶部按钮。顶栏左侧是站标，中间的 `site::tabs` 按原顺序列出所有栏目，右侧菜单收纳栏目搜索、收藏、工作台、语言切换与源码链接。首屏请求的预加载按地址里的主题给出。语言只看地址（`?lang=en`，所有页面相同）：切换语言就是打开另一种语言的地址，首页里切换主题时地址也带着语言。`app.js` 不画顶栏，只接管首页内主题的点击（`pushState`）、标出当前主题并让语言链接跟着当前主题，并为登录读者加上自己的主题（`/api/me/feed` 的 `own`）。电脑和手机共用一条可横向滚动的主题栏。`public.js` 在跨页时用 `sessionStorage` 保留横向位置，切换栏目或宽度变化时只滚动到刚好能看全当前标签。
 
 页面对所有人只有一个地址，公开页面管理员也直接阅读。访客看不到的内容由管理员在 `/api/admin/preview` 下预览，复用信息流、Reads、Travel、Culture、𝑮𝒂𝒅𝒈𝒆𝒕𝒔 和 LLM 的原有处理函数、页面与分页。页面里只写公开地址，首页和页面脚本经 `PublicPage.readPath` 按角色选择读取地址；导航只列公开栏目，管理员直接用地址打开不公开的主题（如 `/?topic=w`）；管理员打开访客看不到的页面（404）时，HTML 请求跳转到对应预览，脚本请求不跳转，错误响应不缓存，这一跳总能到达应用。`news_role` 仅用于选路，不能授予权限。预览 HTTP 响应统一为 `private, no-store` 且不启用公共 CORS；沿用 Nginx 的 `/api` 缓存隔离，不新增代理规则。
 

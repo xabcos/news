@@ -106,25 +106,16 @@
     return url.searchParams.get("topic") || url.pathname.slice(1) || "all";
   }
 
-  // On desktop, reserve space for the shortcuts and current section first.
-  function fitDesktopTabs(tabs, pinned, current) {
-    const reserved = [], optional = [];
-    for (const [index, tab] of Array.from(tabs.children).entries()) {
-      const keep = pinned.has(tab) || tab === current;
-      tab.hidden = !keep && index >= 12;
-      if (!tab.hidden) (keep ? reserved : optional).push(tab);
-    }
-    if (!optional.length) return;
-    const gap = parseFloat(getComputedStyle(tabs).columnGap) || 0;
-    const width = tab => tab.getBoundingClientRect().width + gap;
-    let room = tabs.clientWidth + gap;
-    for (const tab of reserved) room -= width(tab);
-    // Read all widths together before hiding links that don't fit.
-    const widths = optional.map(width);
-    optional.forEach((tab, i) => {
-      room -= widths[i];
-      tab.hidden = room < 0;
-    });
+  // Leave horizontal gestures and browser shortcuts alone. At either end the page scrolls.
+  function wheelTabs(event) {
+    if (!event.cancelable || event.defaultPrevented || event.deltaX || !event.deltaY
+      || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const tabs = event.currentTarget;
+    const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+      : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? tabs.clientWidth : 1;
+    const before = tabs.scrollLeft;
+    tabs.scrollLeft += event.deltaY * unit;
+    if (tabs.scrollLeft !== before) event.preventDefault();
   }
 
   // Read the live tabs when opening. The original links remain in their editorial
@@ -132,12 +123,11 @@
   function directory(bar, compact) {
     const tabs = bar.querySelector(".tabs");
     const tools = bar.querySelector(".tools");
-    const links = Array.from(tools.children);
+    tabs.addEventListener("wheel", wheelTabs, { passive: false });
     const trigger = element("button", "directory-button");
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-expanded", "false");
-    tools.prepend(trigger);
-    bar.classList.add("has-directory");
+    tools.replaceWith(trigger);
 
     const dialog = element("dialog", "directory");
     dialog.setAttribute("aria-label", directoryTitle);
@@ -149,12 +139,12 @@
     const close = element("button", "button button-quiet", label("关闭", "Close"));
     const head = element("div", "directory-head");
     head.tabIndex = -1;
-    head.append(element("h2", "", directoryTitle), search, close);
-    const actions = element("div", "directory-actions");
+    // Keep the original links so the feed can update the language and saved state in place.
+    head.append(element("h2", "", directoryTitle), tools, search, close);
     const grid = element("div", "directory-grid");
     const empty = element("p", "muted", label("没有匹配的栏目", "No matching sections"));
     empty.setAttribute("role", "status");
-    dialog.append(head, actions, grid, empty);
+    dialog.append(head, grid, empty);
     bar.append(dialog);
 
     const groups = [
@@ -215,17 +205,13 @@
       if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
     });
     dialog.addEventListener("close", () => trigger.setAttribute("aria-expanded", "false"));
-    let pinned, currentHref;
+    let currentHref;
     function sync(resized = false) {
       const current = tabs.querySelector('[aria-current="true"]');
       const saved = bar.querySelector('.saved-link[aria-current="true"]');
       const name = saved?.title || (current === tabs.firstElementChild ? "" : current?.textContent);
       trigger.setAttribute("aria-label", name ? `${name} · ${directoryTitle}` : directoryTitle);
-      if (!compact.matches) {
-        pinned ??= new Set(Array.from(tabs.children).filter(tab =>
-          ["people", "tracker", "travel"].includes(sectionId(tab))));
-        fitDesktopTabs(tabs, pinned, current);
-      } else if (current && (resized || current.href !== currentHref)) {
+      if (current && (resized || current.href !== currentHref)) {
         // A feed refresh may mark the same tab again while the reader browses the strip.
         const strip = tabs.getBoundingClientRect(), tab = current.getBoundingClientRect();
         if (tab.left < strip.left) tabs.scrollLeft += tab.left - strip.left;
@@ -234,32 +220,18 @@
       currentHref = current?.href;
       if (dialog.open) render();
     }
-    function layout() {
-      // Move the live links so the feed can keep updating the language and saved state.
-      (compact.matches ? actions : tools).append(...links);
-      trigger.textContent = compact.matches ? "" : directoryTitle;
-      if (compact.matches) {
-        bar.classList.remove("is-hidden");
-        for (const tab of tabs.children) tab.hidden = false;
-      }
-      sync(true);
-    }
     // Some sections open a new document. Carry the strip position across that navigation.
     const offsetKey = "news.tabs.scrollLeft";
-    if (compact.matches) {
-      try {
-        const left = sessionStorage.getItem(offsetKey);
-        if (left !== null) tabs.scrollLeft = Number(left);
-      } catch { /* The active tab is enough when storage is unavailable. */ }
-    }
+    try {
+      const left = sessionStorage.getItem(offsetKey);
+      if (left !== null) tabs.scrollLeft = Number(left);
+    } catch { /* The active tab is enough when storage is unavailable. */ }
     window.addEventListener("pagehide", () => {
-      if (!compact.matches) return;
       try { sessionStorage.setItem(offsetKey, tabs.scrollLeft); } catch { /* Optional. */ }
     });
     new ResizeObserver(() => sync(true)).observe(tabs);
     new MutationObserver(() => sync()).observe(bar, { subtree: true, attributeFilter: ["aria-current"] });
-    compact.addEventListener("change", layout);
-    layout();
+    sync();
   }
 
   function jumpTo(heading) {
@@ -514,14 +486,10 @@
       const mobile = window.matchMedia("(max-width: 768px)");
       directory(topbar, mobile);
       const backToTop = document.querySelector("#backToTop");
-      let last = window.scrollY;
       let visible = false;
-      let anchor = last;
+      let anchor = window.scrollY;
       const update = () => {
         const y = Math.max(0, window.scrollY);
-        if (!mobile.matches && (y <= 48 || Math.abs(y - last) > 4)) {
-          topbar.classList.toggle("is-hidden", y > last && y > 48);
-        }
         anchor = visible ? Math.min(anchor, y) : Math.max(anchor, y);
         if (y <= 100) {
           visible = false;
@@ -531,14 +499,12 @@
           anchor = y;
         }
         backToTop.classList.toggle("is-visible", visible);
-        last = y;
         trackSection?.();
       };
       window.addEventListener("scroll", update, { passive: true });
       window.addEventListener("resize", update);
       window.addEventListener("pageshow", update);
       backToTop.addEventListener("click", () => {
-        topbar.classList.remove("is-hidden");
         topbar.querySelector(".brand").focus({ preventScroll: true });
         window.scrollTo({ top: 0, behavior: "auto" });
       });
@@ -580,7 +546,6 @@
           if (at < 0 || tabs.length < 2) return;
           target = tabs[(at + offset + tabs.length) % tabs.length];
         }
-        topbar.classList.remove("is-hidden");
         document.scrollingElement.scrollTop = 0;
         if (offset < 0 && target.dataset.last) location.assign(target.dataset.last);
         else target.click();
