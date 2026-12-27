@@ -27,7 +27,7 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// Shared assets and their cache versions.
-const STYLES: &str = "/styles.css?v=topbar5";
+const STYLES: &str = "/styles.css?v=topbar6";
 pub(crate) const READS_STYLES: &str = "/reads.css?v=26";
 pub(crate) const CATALOG_STYLES: &str = "/catalog.css?v=10";
 const PUBLIC_SCRIPT: &str = "/public.js?v=21";
@@ -988,10 +988,11 @@ pub(crate) fn layout(
 /// `other` (this page in the other language) and the source on GitHub.
 fn topbar(topics: &[TopicMeta], current: &str, en: bool, other: &str) -> String {
     format!(
-        r##"<header class="topbar"><a class="brand" href="{home}" aria-label="News"><img class="brand-logo" src="/icon.svg" alt=""></a><nav class="tabs" aria-label="{topics_label}">{tabs}</nav><div class="tools"><a class="saved-link button button-quiet button-small" href="{saved}" aria-label="{saved_label}" title="{saved_label}">{BOOKMARK}</a><a class="space-link button button-quiet button-small" href="/me/">{workspace}</a><a class="space-link button button-quiet button-small" href="{other_lang}" hreflang="{other_code}">{language_label}</a><a class="source-link button button-quiet button-small" href="https://github.com/xabcos/news" target="_blank" rel="noopener noreferrer" aria-label="{source}" title="{source}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg></a></div></header>"##,
+        r##"<header class="topbar"><a class="brand" href="{home}" aria-label="News"><img class="brand-logo" src="/icon.svg" alt=""></a><nav class="tabs" aria-label="{topics_label}">{tabs}</nav><a class="space-link button button-quiet button-small" href="https://community.xabclabs.com/">{community}</a><div class="tools"><a class="saved-link button button-quiet button-small" href="{saved}" aria-label="{saved_label}" title="{saved_label}">{BOOKMARK}</a><a class="space-link button button-quiet button-small" href="/me/">{workspace}</a><a class="space-link button button-quiet button-small" href="{other_lang}" hreflang="{other_code}">{language_label}</a><a class="source-link button button-quiet button-small" href="https://github.com/xabcos/news" target="_blank" rel="noopener noreferrer" aria-label="{source}" title="{source}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg></a></div></header>"##,
         home = localized("/", en),
         topics_label = choose(en, "主题", "Topics"),
         tabs = tabs(topics, current, en),
+        community = choose(en, "社区", "Community"),
         saved = escape(&localized(
             &format!("/?topic={}", crate::bookmarks::TOPIC),
             en
