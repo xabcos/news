@@ -136,7 +136,11 @@ const sectionOf = (id) => Object.keys(CATALOG).find((section) => CATALOG[section
 // Topics with their own server-rendered page instead of a news feed, where an old link to one
 // of them here goes. 分享 (articles) and 调研 (research) are not topics but have such pages too.
 const PAGE_TOPICS = ["reads", "llm", "articles", "research", ...Object.keys(CATALOG), ...Object.values(CATALOG).flatMap((section) => section.topics)];
-const topicPage = (id) => `/${sectionOf(id) ? `${sectionOf(id)}/${id}` : id}${state.lang === "en" ? "?lang=en" : ""}`;
+
+function topicPage(id) {
+  const section = sectionOf(id);
+  return `/${section ? `${section}/${id}` : id}${state.lang === "en" ? "?lang=en" : ""}`;
+}
 
 async function init() {
   if (PAGE_TOPICS.includes(state.topic)) {
@@ -693,7 +697,7 @@ function ownTab(topic) {
   tab.className = "tab";
   tab.dataset.own = "";
   tab.href = `/?topic=${encodeURIComponent(topic.id)}${state.lang === "en" ? "&lang=en" : ""}`;
-  tab.textContent = name(topic);
+  tab.textContent = pick(topic, "name");
   return tab;
 }
 
@@ -706,7 +710,6 @@ function renderTravelMap() {
   }
   if (travelMap) return;
   travelMap = document.createElement("div");
-  travelMap.className = "travel-map-slot";
   travelMap.hidden = true;
   el.digest.before(travelMap);
   TravelUI.map(travelMap);
@@ -770,8 +773,7 @@ function renderInsight(insight, preserveScroll = false, scrollTop = window.scrol
   const trend = pick(insight, "changes");
   if (trend.trim()) {
     const changes = insightChange(trend, relativeTime(insight.generated_at));
-    const changeSources = sourceList(insight.changes_source_indexes.map((index) => sources.get(index)).filter(Boolean));
-    if (changeSources) changes.append(changeSources);
+    appendSources(changes, sources, insight.changes_source_indexes);
     section.append(changes);
   }
   if (insight.images.length) section.append(renderInsightGallery(insight.images));
@@ -845,8 +847,7 @@ function renderInsightStories(label, stories, sources, { gossip = false, dateTex
       angle.append(span(t().angle, "insight-angle-label"), pick(story, "angle"));
       article.append(angle);
     }
-    const links = sourceList(story.source_indexes.map((index) => sources.get(index)).filter(Boolean));
-    if (links) article.append(links);
+    appendSources(article, sources, story.source_indexes);
     return article;
   }));
   return [section];
@@ -904,8 +905,7 @@ function renderInsightFigures(figures, sources) {
     label.className = "item-summary";
     label.textContent = pick(figure, "label");
     body.append(label);
-    const links = sourceList(figure.source_indexes.map((index) => sources.get(index)).filter(Boolean));
-    if (links) body.append(links);
+    appendSources(body, sources, figure.source_indexes);
     article.append(span(pick(figure, "value"), "insight-figure-value"), body);
     return article;
   }));
@@ -930,8 +930,7 @@ function insightCard(item, sources) {
   summary.className = "item-summary";
   summary.append(insightText(pick(item, "summary")));
   article.append(title, summary);
-  const sourceLinks = sourceList(item.source_indexes.map((index) => sources.get(index)).filter(Boolean));
-  if (sourceLinks) article.append(sourceLinks);
+  appendSources(article, sources, item.source_indexes);
   return article;
 }
 
@@ -953,25 +952,28 @@ function insightText(text) {
   return fragment;
 }
 
-function sourceList(sources) {
+function appendSources(parent, sources, indexes) {
   const seen = new Set();
   const repeats = new Map();
-  const anchors = sources.map((source) => {
+  const anchors = [];
+  for (const index of indexes) {
+    const source = sources.get(index);
+    if (!source) continue;
     const link = sourceLink(source.url, "", pick(source, "title"));
-    if (!link || seen.has(link.href)) return null;
+    if (!link || seen.has(link.href)) continue;
     seen.add(link.href);
     // Several links from one outlet stay distinguishable: "Reuters ↗ Reuters 2 ↗".
     const name = source.source || hostOf(source.url);
     const count = (repeats.get(name) || 0) + 1;
     repeats.set(name, count);
     link.textContent = `${name}${count > 1 ? ` ${count}` : ""} ↗`;
-    return link;
-  }).filter(Boolean);
-  if (!anchors.length) return null;
+    anchors.push(link);
+  }
+  if (!anchors.length) return;
   const list = document.createElement("div");
   list.className = "insight-sources";
   list.append(span(t().sources, "muted small"), ...anchors);
-  return list;
+  parent.append(list);
 }
 
 // Only ALL's latest day shows 精选. Like the daily, an unchanged response keeps its DOM.
@@ -1144,7 +1146,7 @@ function renderGroups(digest, firstPage) {
       const heading = document.createElement("div");
       heading.className = "group-title";
       const title = document.createElement("h2");
-      title.textContent = name(group);
+      title.textContent = pick(group, "name");
       const count = document.createElement("p");
       count.className = "muted small";
       count.textContent = group.id === PHOTO_TOPIC ? t().photos(group.total) : t().items(group.total);
@@ -1541,7 +1543,6 @@ function card(item, reading = false) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const name = (topic) => (state.lang === "en" && topic.name_en) || topic.name;
 const pick = (item, field) => (state.lang === "en" && item[`${field}_en`]) || item[field];
 const sourceLink = PublicPage.link;
 const formatterCache = new Map();

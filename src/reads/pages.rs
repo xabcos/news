@@ -235,15 +235,7 @@ async fn index(
         None,
         &CHROME,
     );
-    let mut response = conditional(&headers, &Rendered::new(html), "text/html; charset=utf-8");
-    // Pages for words stay out of search engines, as the catalogue's do.
-    if searching {
-        response.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("x-robots-tag"),
-            axum::http::HeaderValue::from_static("noindex"),
-        );
-    }
-    Ok(response)
+    Ok(crate::site::list_response(&headers, html, searching))
 }
 
 async fn detail(
@@ -399,11 +391,7 @@ async fn detail(
         Some(structured),
         &CHROME,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 
 fn card(item: &Card, en: bool, rank: Option<usize>) -> String {

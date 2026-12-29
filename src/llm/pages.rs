@@ -953,11 +953,7 @@ async fn index(
         Some(structured),
         &CHROME,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 
 /// The headings of a category's list; a language model's rates are per 1M tokens, the

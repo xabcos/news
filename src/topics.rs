@@ -19,7 +19,6 @@ use std::time::SystemTime;
 use tokio_postgres::{Row, error::SqlState};
 use uuid::Uuid;
 
-/// The Beijing date boundary is shared by the user dashboard and scheduler.
 /// One editorial direction with its fetch cadence. Hours and weekdays are Beijing's;
 /// `weekdays` uses ISO numbering (1 = Monday).
 #[derive(Debug, Clone, Serialize)]
@@ -1084,32 +1083,10 @@ mod tests {
 
     fn topic() -> Topic {
         Topic {
-            id: "ai".into(),
-            owner_user_id: None,
-            plan_locked: false,
-            name: "AI".into(),
-            name_en: String::new(),
-            description: String::new(),
-            brief: "AI".into(),
-            enabled: true,
-            visible: true,
             interval_minutes: 60,
             window_start: 6,
-            window_start_minute: 0,
-            window_end: 24,
             weekdays: vec![1, 2, 3, 4, 5],
-            model: "grok-4.7".into(),
-            reasoning_effort: "low".into(),
-            max_items: 8,
-            lookback_hours: 24,
-            daily_run_cap: 24,
-            sort_weight: 0,
-            next_run_at: None,
-            last_run_at: None,
-            last_status: None,
-            consecutive_failures: 0,
-            created_at: SystemTime::now(),
-            updated_at: SystemTime::now(),
+            ..crate::test_support::topic("ai")
         }
     }
 
@@ -1118,7 +1095,6 @@ mod tests {
         topic.id = "overnight".into();
         topic.window_start = 22;
         topic.window_end = 6;
-        topic.interval_minutes = 60;
         topic
     }
 

@@ -26,7 +26,7 @@ use super::{ARTICLE_IMAGES, Kind, MARKDOWN, checked, image_kind, words};
 use crate::{
     ai,
     clock::{self, Day},
-    db::Db,
+    db::{Db, row},
     error::{AppError, Result},
     fetch::{NewsImage, Usage, canonical_url},
     media,
@@ -1162,6 +1162,18 @@ async fn usable(
     Some((bytes, (credit, image.source_url.clone())))
 }
 
+/// The facts checked by a catalogue guide, in the order given to the writer.
+fn append_facts(material: &mut String, guide: &Value) {
+    for fact in guide["facts"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            material,
+            "- {}：{}",
+            fact["label"].as_str().unwrap_or_default(),
+            fact["text"].as_str().unwrap_or_default()
+        );
+    }
+}
+
 /// The finds as the writer reads them, numbered, with the scout that found each.
 fn listed(finds: &[(Scout, Find)]) -> String {
     let mut listed = String::new();
@@ -1864,6 +1876,18 @@ pub(super) async fn save(
         .await?;
     }
     Ok(())
+}
+
+row! {
+    /// The article as the writer read it before preparing a revision.
+    struct CurrentArticle {
+        id: Uuid,
+        title: String,
+        body: String,
+        revision: i32,
+        cover: Option<Uuid>,
+        updated_at: SystemTime,
+    }
 }
 
 /// Saves an article XABC revised, with `cover`, over the revision it read, unless an administrator

@@ -12,13 +12,13 @@
 //! picture of that account (`shared`), or else by a photograph grok found and looked at, which
 //! is how a company is shown too (`sighted`).
 use super::{
-    ACCEPT, Found, KEEPING, Kind, Line, Picture, SEARCH_TIME, draft, figures, finish, identity,
-    key, linked, listed, log, look, pick, publish, revise, uploaded,
+    ACCEPT, CurrentArticle, Found, KEEPING, Kind, Line, Picture, SEARCH_TIME, draft, figures,
+    finish, identity, key, linked, listed, log, look, pick, publish, revise, uploaded,
 };
 use crate::{
     ai,
     clock::{self, Day},
-    db::{Db, row},
+    db::Db,
     error::{AppError, Result},
     fetch::{NewsImage, Usage},
     media,
@@ -74,18 +74,6 @@ impl Round {
             Self::Leaders => LEADERS,
             Self::Company => COMPANIES,
         }
-    }
-}
-
-row! {
-    /// A profile to bring up to date, as it reads now.
-    struct Due {
-        id: Uuid,
-        title: String,
-        body: String,
-        revision: i32,
-        cover: Option<Uuid>,
-        updated_at: SystemTime,
     }
 }
 
@@ -181,7 +169,7 @@ async fn profile(
         let _ = writeln!(material, "X：{home}");
         found.known.insert(home.clone());
     }
-    let due: Option<Due> = if revisable {
+    let due: Option<CurrentArticle> = if revisable {
         state
             .pool
             .optional(

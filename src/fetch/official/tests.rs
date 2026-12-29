@@ -1,5 +1,8 @@
 use super::*;
-use crate::fetch::{parse_reply, request_body, tests::topic, validate};
+use crate::{
+    fetch::{parse_reply, request_body, validate},
+    test_support::topic,
+};
 use std::future::ready;
 
 const START: &str = "2026-12-18T00:00:00Z";

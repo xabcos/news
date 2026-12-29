@@ -154,11 +154,7 @@ fn photographs<'a>(
     template: &'a NewsImage,
 ) -> impl Iterator<Item = NewsImage> + 'a {
     post.photos()
-        .filter(|(_, size)| {
-            !post.sensitive()
-                && size.width >= media::MIN_IMAGE_DIMENSION
-                && size.height >= media::MIN_IMAGE_DIMENSION
-        })
+        .filter(|(_, size)| !post.sensitive() && size.fits_medium())
         .map(move |(key, size)| NewsImage {
             url: x::photo_url(&key),
             source_url: page.into(),

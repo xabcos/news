@@ -74,6 +74,9 @@ pub(super) async fn read(state: &AppState, value: &str, limit: usize) -> Result<
     let url = Url::parse(value).map_err(|_| AppError::Internal("资料 URL 无效".into()))?;
     if let Some(id) = reads::x_status(&url) {
         let post = crate::x::read_post(state, &id).await?;
+        if post.sensitive() {
+            return Err(AppError::BadRequest("X 标记为敏感内容".into()));
+        }
         // Known by its real author, whom an official account check then sees.
         return Ok(Source {
             title: post.user.name.clone(),
@@ -85,7 +88,7 @@ pub(super) async fn read(state: &AppState, value: &str, limit: usize) -> Result<
             links: Vec::new(),
             images: post
                 .photos()
-                .filter(|(_, size)| size.width.max(size.height) >= crate::x::MIN_LONGER_SIDE)
+                .filter(|(_, size)| size.suitable_for_feed())
                 .map(|(key, _)| crate::x::photo_url(&key))
                 .collect(),
         });

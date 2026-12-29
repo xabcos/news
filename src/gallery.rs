@@ -1,23 +1,23 @@
 //! 𝑾: beautiful pictures of women that circulate on X: photographs of East and Southeast Asian
 //! women, AI-generated beauties and anime illustrations.
 //!
-//! The model proposes posts. Each proposal is read back from X's public embed data, so the
-//! post, its time, its author and the photograph are X's own, and a post X marks as
-//! sensitive stays out. Photographs are stored and renewed on the file server like 𝑷's.
+//! The model proposes posts. Each proposal is verified against the public post and its
+//! attachments. Posts marked as sensitive stay out. Like 𝑷, the gallery stores and renews
+//! photographs on the file server.
 //! They arrive hidden: readers see one once an administrator gives it a ❤️ in the gallery,
 //! and until then only the administrator's preview shows it.
 
 use crate::{
     fetch::{Known, NewItem, NewsImage, NewsWindow},
-    reads,
     state::AppState,
     topics::Topic,
     x::{self, Post},
 };
-use serde_json::{Value, json};
 use std::collections::HashSet;
-use tokio::task::JoinSet;
-use url::Url;
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
 
 #[cfg(test)]
 mod tests;
@@ -54,21 +54,21 @@ pub(crate) async fn select(
     items: Vec<NewItem>,
     known: &[Known],
     window: NewsWindow,
-    payload: &mut Value,
+    skipped: &mut x::Skips,
+    deadline: Instant,
 ) -> Vec<NewItem> {
     let mut lookups = JoinSet::new();
     for (index, item) in items.into_iter().enumerate() {
         let state = state.clone();
         lookups.spawn(async move {
-            let id = Url::parse(&item.url)
-                .ok()
-                .as_ref()
-                .and_then(reads::x_status);
-            let post = match &id {
-                Some(id) => x::read_post(&state, id).await.ok(),
-                None => None,
+            let post = match x::post_id(&item.url) {
+                Some(id) => match timeout_at(deadline, x::read_post(&state, &id)).await {
+                    Ok(post) => post.map(|post| (id, post)).map_err(x::Skip::from),
+                    Err(_) => Err(x::Skip::Failed("核验未完成".into())),
+                },
+                None => Err(x::Skip::InvalidUrl),
             };
-            (index, item, id.zip(post))
+            (index, item, post)
         });
     }
     let mut proposals = lookups.join_all().await;
@@ -78,27 +78,22 @@ pub(crate) async fn select(
         .iter()
         .filter_map(|item| x::author(&item.url))
         .collect::<HashSet<_>>();
-    let mut skipped = Vec::new();
     let mut kept = Vec::new();
     for (_, mut item, post) in proposals {
-        let outcome = match post {
-            Some((id, post)) => confirm(&mut item, &id, post, window),
-            None => Err("X 帖子无法读取"),
-        }
-        .and_then(|()| {
+        let outcome = post.and_then(|(id, post)| {
+            confirm(&mut item, &id, post, window)?;
             let account = x::author(&item.url).expect("confirmed post address");
             if authors.insert(account) {
                 Ok(())
             } else {
-                Err("同一账号近期已收录")
+                Err("同一账号近期已收录".into())
             }
         });
         match outcome {
             Ok(()) => kept.push(item),
-            Err(reason) => skipped.push(json!({ "url": item.url, "reason": reason })),
+            Err(reason) => skipped.push(item.url, reason),
         }
     }
-    payload["skipped"] = json!(skipped);
     kept
 }
 
@@ -121,7 +116,7 @@ fn confirm(
         .find(|(key, _)| chosen.as_ref() == Some(key))
         .or_else(|| photos.first())
         .ok_or("帖子没有照片")?;
-    if size.width.max(size.height) < x::MIN_LONGER_SIDE {
+    if !size.suitable_for_feed() {
         return Err("照片尺寸过小");
     }
     let (caption, caption_en) = item

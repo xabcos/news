@@ -759,11 +759,7 @@ async fn collection(
         &content,
         None,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 /// The search box of a section's pages; its words search every topic of the section.
 fn search_form(section: Section, words: &str, en: bool) -> String {
@@ -936,14 +932,11 @@ async fn search(
         &content,
         None,
     );
-    let mut response = conditional(&headers, &Rendered::new(html), "text/html; charset=utf-8");
-    if !words.is_empty() {
-        response.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("x-robots-tag"),
-            axum::http::HeaderValue::from_static("noindex"),
-        );
-    }
-    Ok(response)
+    Ok(crate::site::list_response(
+        &headers,
+        html,
+        !words.is_empty(),
+    ))
 }
 async fn more(
     Extension(section): Extension<Section>,
@@ -1118,11 +1111,7 @@ async fn detail(
         &content,
         Some(schema),
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 /// The guide below an entry's heading: its facts, links and sections, then the sources they cite.
 fn guide_html(section: Section, guide: &Guide, at: SystemTime, en: bool) -> String {

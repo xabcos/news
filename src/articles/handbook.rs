@@ -12,7 +12,6 @@ use super::{
 use crate::{
     clock,
     db::{Db, row},
-    digest::{Rendered, conditional},
     error::Result,
     reading::{self, Reader},
     site::{Chrome, absolute, choose, escape, localized},
@@ -883,11 +882,7 @@ async fn hub(
         None,
         &HUB,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(page),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, page))
 }
 
 /// A chapter: its page, or at its address with `.md` its Markdown.
@@ -925,11 +920,7 @@ async fn read(
         Mode::Public
     };
     let html = render(&state, id, params.lang.as_deref() == Some("en"), mode).await?;
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 
 /// A chapter as Markdown: its title, where it is and when it was last brought up to date, and

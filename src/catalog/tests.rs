@@ -316,27 +316,13 @@ fn sources_name_works_whole_and_products_word_by_word() {
 
 /// A local HTTPS origin exercises source reading and media mirroring without external calls.
 async fn origin() -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::{TlsAcceptor, rustls};
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "culture.example".into(),
-        "cdn.syndication.twimg.com".into(),
-        "pbs.twimg.com".into(),
-    ])
-    .unwrap();
-    let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    let (root, acceptor) = crate::test_support::tls(&[
+        "culture.example",
+        "publish.x.com",
+        "api.fxtwitter.com",
+        "pbs.twimg.com",
+    ]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = "https://culture.example".to_owned();
@@ -346,7 +332,6 @@ async fn origin() -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
         .tls_certs_only([root])
         .build()
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
     let url = base.clone();
     let pixels = image::RgbImage::from_fn(480, 640, |x, y| {
         image::Rgb([(x * y) as u8, x as u8, y as u8])
@@ -399,8 +384,21 @@ async fn origin() -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
                     || path.starts_with("/media/CultureCover?")
                 {
                     ("image/jpeg", jpeg)
-                } else if path.starts_with("/tweet-result?") {
-                    ("application/json", json!({"created_at":"2026-10-01T06:00:00Z","user":{"name":"Publisher on X","screen_name":"publisher"},"text":"The Shore cover is here.","mediaDetails":[{"type":"photo","media_url_https":"https://pbs.twimg.com/media/CultureCover.jpg","original_info":{"width":480,"height":640}}]}).to_string().into_bytes())
+                } else if path.starts_with("/oembed?") || path.starts_with("/2/status/") {
+                    let record = json!({"created_timestamp":1790834400,
+                        "author":{"name":"Publisher on X","screen_name":"publisher","protected":false},
+                        "text":"The Shore cover is here.", "possibly_sensitive":false,
+                        "media":{"photos":[{"type":"photo","url":"https://pbs.twimg.com/media/CultureCover.jpg","width":480,"height":640}]}});
+                    let mut sensitive = record.clone();
+                    sensitive["possibly_sensitive"] = json!(true);
+                    let posts = HashMap::from([
+                        ("2105624259129127408".to_owned(), record.clone()),
+                        ("2105624259129127409".to_owned(), record),
+                        ("2105624259129127410".to_owned(), sensitive),
+                    ]);
+                    let (status, kind, body) = crate::x::tests::reply(path, &posts);
+                    assert_eq!(status, "200 OK");
+                    (kind, body)
                 } else if path == "/upload" {
                     ("application/json",json!({"direct_link":format!("{url}/files/cover.jpg"),"expires_at":clock::format_rfc3339(SystemTime::now()+clock::DAY*3)}).to_string().into_bytes())
                 } else if path == "/products/colorsoft" {
@@ -543,6 +541,20 @@ async fn postgres_catalog_publishes_news_then_sourced_guides_and_keeps_the_brief
     let mut state = AppState::new(config).await.unwrap();
     state.http = client.clone();
     state.origin_http = client;
+    // The source reader and the article writer also use the shared post verifier.
+    let public = "https://x.com/i/status/2105624259129127408";
+    let source = source::read(&state, public, 18_000).await.unwrap();
+    assert_eq!(
+        source.url,
+        "https://x.com/publisher/status/2105624259129127408"
+    );
+    assert_eq!(source.text, "The Shore cover is here.");
+    let pictures = shown_pictures(&state, public).await.unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].credit, "Publisher on X");
+    let sensitive = "https://x.com/i/status/2105624259129127410";
+    assert!(source::read(&state, sensitive, 18_000).await.is_err());
+    assert!(shown_pictures(&state, sensitive).await.unwrap().is_empty());
     pool.run(
         "TRUNCATE catalog_items, catalog_entries, items, runs CASCADE",
         &[],

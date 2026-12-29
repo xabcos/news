@@ -826,7 +826,6 @@ html:has(.directory[open]) { overflow: hidden; }
 }
 
 /* The land is a dotted mask, so it takes the theme's colour. */
-.travel-map-slot[hidden] { display: none; }
 .travel-map { max-width: 50rem; margin: .25rem auto 1.1rem; }
 .travel-map-canvas { position: relative; aspect-ratio: 360 / 142; }
 .travel-map-land {

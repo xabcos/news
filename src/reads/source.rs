@@ -5,7 +5,6 @@ use crate::{
     state::AppState,
 };
 use scraper::{ElementRef, Html, Node, Selector};
-use serde::Deserialize;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
@@ -85,28 +84,16 @@ pub(crate) fn x_status(url: &Url) -> Option<String> {
     {
         return None;
     }
-    let parts: Vec<_> = url.path_segments()?.collect();
-    let index = parts.iter().position(|part| *part == "status")?;
-    let id = *parts.get(index + 1)?;
+    let mut parts = url.path_segments()?;
+    parts.find(|part| *part == "status")?;
+    let id = parts.next()?;
     (id.len() >= 5 && id.len() <= 25 && id.bytes().all(|c| c.is_ascii_digit()))
         .then(|| id.to_owned())
 }
 
 async fn fetch_post(state: &AppState, id: &str) -> Result<Source> {
     let url = Url::parse(&format!("https://x.com/i/status/{id}")).expect("fixed X URL");
-    let mut endpoint = Url::parse("https://publish.twitter.com/oembed").expect("fixed oEmbed URL");
-    endpoint
-        .query_pairs_mut()
-        .append_pair("url", url.as_str())
-        .append_pair("omit_script", "true")
-        .append_pair("dnt", "true");
-    let (_, bytes) = download(state, endpoint, Content::Json).await?;
-    #[derive(Deserialize)]
-    struct Embed {
-        html: String,
-        author_name: String,
-    }
-    let post: Embed = serde_json::from_slice(&bytes)?;
+    let post = crate::x::oembed(state, id).await?;
     let html = Html::parse_fragment(&post.html);
     let paragraph = html
         .select(&selector("blockquote.twitter-tweet p"))

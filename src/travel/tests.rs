@@ -1,14 +1,12 @@
 use super::*;
+use crate::{
+    test_support,
+    x::tests::{photo, window},
+};
 use place::{fold, is_item, matched, slug};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashSet, time::SystemTime};
 use unicode_normalization::UnicodeNormalization;
-
-fn window() -> NewsWindow {
-    NewsWindow {
-        start: SystemTime::now() - clock::HOUR * 24,
-        end: SystemTime::now(),
-    }
-}
 
 fn proposal(url: &str) -> NewItem {
     NewItem {
@@ -26,11 +24,6 @@ fn proposal(url: &str) -> NewItem {
         job: None,
         image: None,
     }
-}
-
-fn photo(key: &str, width: u32, height: u32) -> Value {
-    json!({ "type": "photo", "media_url_https": format!("https://pbs.twimg.com/media/{key}.jpg"),
-        "original_info": { "width": width, "height": height } })
 }
 
 #[test]
@@ -107,10 +100,10 @@ fn reads_the_named_places_by_post() {
 fn confirms_posts_with_their_photographs_in_order() {
     let created = SystemTime::now() - clock::HOUR * 2;
     let record = || {
-        json!({ "created_at": clock::format_rfc3339(created), "user": { "name": " ハッシー ", "screen_name": "famcom103" },
-            "text": "早く着きすぎて野宮神社参拝出来た。 https://t.co/NbOYXwl3EA", "lang": "ja",
-            "mediaDetails": [photo("One", 4000, 2256), photo("Small", 800, 600), photo("Two", 2256, 4000),
-                photo("Three", 3000, 2000), photo("Four", 2000, 3000), photo("Five", 3000, 3000)] })
+        json!({ "created_timestamp": clock::unix_seconds(created), "author": { "protected": false, "name": " ハッシー ", "screen_name": "famcom103" },
+            "possibly_sensitive": false, "text": "早く着きすぎて野宮神社参拝出来た。 https://t.co/NbOYXwl3EA", "lang": "ja",
+            "media": { "photos": [photo("One", 4000, 2256), photo("Small", 800, 600), photo("Wide", 4000, 1000), photo("Two", 2256, 4000),
+                photo("Three", 3000, 2000), photo("Four", 2000, 3000), photo("Five", 3000, 3000)] } })
     };
     let post = |value: Value| serde_json::from_value::<Post>(value).unwrap();
     let mut item = proposal("https://twitter.com/FAMCOM103/status/2105447381550694617?s=20");
@@ -120,7 +113,10 @@ fn confirms_posts_with_their_photographs_in_order() {
         "https://x.com/famcom103/status/2105447381550694617"
     );
     assert_eq!(item.source, "ハッシー");
-    assert_eq!(item.published_at, Some(created));
+    assert_eq!(
+        item.published_at.map(clock::unix_seconds),
+        Some(clock::unix_seconds(created))
+    );
     assert_eq!(
         photos
             .iter()
@@ -151,20 +147,20 @@ fn confirms_posts_with_their_photographs_in_order() {
         "X 标记为敏感内容"
     );
     assert_eq!(
-        refused(|value| value["created_at"] =
-            json!(clock::format_rfc3339(SystemTime::now() - clock::DAY * 3))),
+        refused(|value| value["created_timestamp"] =
+            json!(clock::unix_seconds(SystemTime::now() - clock::DAY * 3))),
         "发布时间不在采集窗口内"
     );
     assert_eq!(
-        refused(|value| value["mediaDetails"] = json!([photo("Small", 800, 600)])),
+        refused(|value| value["media"]["photos"] = json!([photo("Small", 800, 600)])),
         "照片尺寸过小"
     );
     assert_eq!(
-        refused(|value| value["mediaDetails"] = json!([])),
+        refused(|value| value["media"]["photos"] = json!([])),
         "帖子没有照片"
     );
     assert_eq!(
-        refused(|value| value["user"]["screen_name"] = json!("famcom/../i")),
+        refused(|value| value["author"]["screen_name"] = json!("famcom/../i")),
         "X 帖子作者无效"
     );
 }
@@ -344,23 +340,14 @@ fn guide_numbers_must_come_from_the_sources() {
 /// The world a run reaches: X and its photographs, Wikidata, the wikis and the file server.
 /// A CONNECT proxy answers for each host, so the clients use the real names on port 443.
 async fn world(
+    blocked: Arc<AtomicBool>,
     posts: HashMap<String, Value>,
     entities: HashMap<String, Value>,
     hits: HashMap<String, Vec<String>>,
 ) -> (reqwest::Certificate, String, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::{TlsAcceptor, rustls};
-
-    async fn head<S: AsyncRead + Unpin>(stream: &mut S) -> String {
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            request.push(stream.read_u8().await.unwrap());
-        }
-        String::from_utf8(request).unwrap()
-    }
-
     let hosts = [
-        "cdn.syndication.twimg.com",
+        "publish.x.com",
+        "api.fxtwitter.com",
         "pbs.twimg.com",
         "www.wikidata.org",
         "en.wikivoyage.org",
@@ -368,154 +355,92 @@ async fn world(
         "en.wikipedia.org",
         "media.example.test",
     ];
-    let certified = rcgen::generate_simple_self_signed(hosts.map(str::to_owned).to_vec()).unwrap();
-    let certificate = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certified.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = format!("http://{}", listener.local_addr().unwrap());
-    let photo = {
-        let pixels = image::RgbImage::from_fn(640, 480, |x, y| {
-            let n = x
-                .wrapping_mul(1_664_525)
-                .wrapping_add(y.wrapping_mul(1_013_904_223));
-            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+    let photo = test_support::picture(image::ImageFormat::Jpeg, 640, 480, true);
+    test_support::proxy(&hosts, move |request| {
+        let target = request.target;
+        let host = request.host;
+        // Wikimedia is told how to reach us, and no other site is.
+        let told = request.headers.lines().any(|line| {
+            line.eq_ignore_ascii_case("user-agent: XABCNEWS/1.0 (+https://xabcnews.com)")
         });
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(pixels)
-            .write_to(&mut bytes, image::ImageFormat::Jpeg)
-            .unwrap();
-        bytes.into_inner()
-    };
-    let server = tokio::spawn(async move {
-        for upload in 1.. {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let connect = head(&mut stream).await;
-            let host = connect
-                .strip_prefix("CONNECT ")
-                .and_then(|rest| rest.split(':').next())
-                .unwrap()
-                .to_owned();
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-            let mut stream = acceptor.accept(stream).await.unwrap();
-            let request = head(&mut stream).await;
-            let length = request
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .map(str::to_owned)
-                })
-                .map_or(0, |value| value.trim().parse().unwrap());
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).await.unwrap();
-            // Wikimedia is told how to reach us, and no other site is.
-            let told = request.lines().any(|line| {
-                line.eq_ignore_ascii_case("user-agent: XABCNEWS/1.0 (+https://xabcnews.com)")
-            });
-            let wikimedia = matches!(
-                host.as_str(),
-                "www.wikidata.org" | "en.wikivoyage.org" | "zh.wikipedia.org" | "en.wikipedia.org"
-            );
-            assert_eq!(told, wikimedia, "{host}");
-            let target = request.split_whitespace().nth(1).unwrap().to_owned();
-            let query = target
-                .split_once('?')
-                .map(|(_, query)| {
-                    url::form_urlencoded::parse(query.as_bytes())
-                        .into_owned()
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
-            let json =
-                |value: Value| ("200 OK", "application/json", value.to_string().into_bytes());
-            let (status, kind, reply) = match host.as_str() {
-                "cdn.syndication.twimg.com" => {
-                    assert_eq!(query["token"], x::embed_token(&query["id"]));
-                    match posts.get(&query["id"]) {
-                        Some(post) => json(post.clone()),
-                        None => json(json!({ "__typename": "TweetTombstone", "tombstone": {} })),
-                    }
+        let wikimedia = matches!(
+            host,
+            "www.wikidata.org" | "en.wikivoyage.org" | "zh.wikipedia.org" | "en.wikipedia.org"
+        );
+        assert_eq!(told, wikimedia, "{host}");
+        let query = target
+            .split_once('?')
+            .map(|(_, query)| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let json =
+            |value: Value| ("200 OK", "application/json", value.to_string().into_bytes());
+        match host {
+            "api.fxtwitter.com" if blocked.load(Ordering::Relaxed) => (
+                "403 Forbidden",
+                "application/json",
+                br#"{"error":"Forbidden."}"#.to_vec(),
+            ),
+            "publish.x.com" | "api.fxtwitter.com" => x::tests::reply(target, &posts),
+            "pbs.twimg.com" => {
+                assert!(target.ends_with("?format=jpg&name=medium"), "{target}");
+                ("200 OK", "image/jpeg", photo.clone())
+            }
+            "media.example.test" => {
+                assert_eq!(target, "/upload");
+                x::tests::uploaded(request.number)
+            }
+            "www.wikidata.org" => match query["action"].as_str() {
+                "wbsearchentities" => json(json!({ "search": hits
+                    .get(&query["search"])
+                    .into_iter()
+                    .flatten()
+                    .map(|id| json!({ "id": id }))
+                    .collect::<Vec<_>>() })),
+                _ if query.contains_key("titles") => {
+                    assert_eq!(query["sites"], "enwikivoyage");
+                    let title = &query["titles"];
+                    let found = entities
+                        .values()
+                        .find(|entity| entity["sitelinks"]["enwikivoyage"]["title"] == title.as_str())
+                        .map_or_else(
+                            || ("-1".to_owned(), json!({ "site": "enwikivoyage", "title": title, "missing": "" })),
+                            |entity| (entity["id"].as_str().unwrap().to_owned(), entity.clone()),
+                        );
+                    json(json!({ "entities": serde_json::Map::from_iter([found]) }))
                 }
-                "pbs.twimg.com" => {
-                    assert!(target.ends_with("?format=jpg&name=medium"), "{target}");
-                    ("200 OK", "image/jpeg", photo.clone())
-                }
-                "media.example.test" => {
-                    assert_eq!(target, "/upload");
-                    json(json!({
-                        "direct_link": format!("https://media.example.test/files/{upload}.jpg"),
-                        "expires_at": clock::format_rfc3339(SystemTime::now() + clock::HOUR * 36),
-                    }))
-                }
-                "www.wikidata.org" => match query["action"].as_str() {
-                    "wbsearchentities" => json(json!({ "search": hits
-                        .get(&query["search"])
-                        .into_iter()
-                        .flatten()
-                        .map(|id| json!({ "id": id }))
-                        .collect::<Vec<_>>() })),
-                    _ if query.contains_key("titles") => {
-                        assert_eq!(query["sites"], "enwikivoyage");
-                        let title = &query["titles"];
-                        let found = entities
-                            .values()
-                            .find(|entity| entity["sitelinks"]["enwikivoyage"]["title"] == title.as_str())
-                            .map_or_else(
-                                || ("-1".to_owned(), json!({ "site": "enwikivoyage", "title": title, "missing": "" })),
-                                |entity| (entity["id"].as_str().unwrap().to_owned(), entity.clone()),
-                            );
-                        json(json!({ "entities": serde_json::Map::from_iter([found]) }))
-                    }
-                    _ => json(json!({ "entities": query["ids"]
-                        .split('|')
-                        .map(|id| (id.to_owned(), entities.get(id).cloned()
-                            .unwrap_or_else(|| json!({ "id": id, "missing": "" }))))
-                        .collect::<serde_json::Map<_, _>>() })),
-                },
-                _ if query["titles"] == "Unreachable" => (
-                    "503 Service Unavailable",
-                    "application/json",
-                    b"{}".to_vec(),
-                ),
-                _ => {
-                    // Every wiki page tells the same short story.
-                    assert_eq!(query["prop"], "extracts");
-                    assert_eq!(query.contains_key("variant"), host == "zh.wikipedia.org");
-                    json(
-                        json!({ "query": { "pages": [{ "title": query["titles"], "extract":
-                        "A city of temples, gardens and old streets beside the hills, admired by travelers for centuries.\n\n\
-                         == Understand ==\nThe old capital rewards slow walks: lanes of wooden houses, moss gardens and quiet shrines.\n\n\
-                         == See ==\nThe Golden Pavilion stands over its pond, and the temples on the hills look over the city.\n\n\
-                         == History ==\nFounded in 794 as a capital, it kept the court until 1868 and its craftsmen kept working through every age. The poet Ono no Komachi lived here.\n\n\
-                         == 历史 ==\n这座城市于794年建都，直到1868年一直是朝廷所在地，工匠的手艺代代相传。\n\n\
-                         == Getting in ==\nTrains run every 10 minutes.\n\n\
-                         == Culture ==\nTea houses serving matcha, festivals in summer and autumn leaves draw visitors from the whole country, and the old crafts of weaving and pottery live on." }] } }),
-                    )
-                }
-            };
-            stream
-                .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes())
-                .await
-                .unwrap();
-            stream.write_all(&reply).await.unwrap();
-            stream.shutdown().await.unwrap();
+                _ => json(json!({ "entities": query["ids"]
+                    .split('|')
+                    .map(|id| (id.to_owned(), entities.get(id).cloned()
+                        .unwrap_or_else(|| json!({ "id": id, "missing": "" }))))
+                    .collect::<serde_json::Map<_, _>>() })),
+            },
+            _ if query["titles"] == "Unreachable" => (
+                "503 Service Unavailable",
+                "application/json",
+                b"{}".to_vec(),
+            ),
+            _ => {
+                // Every wiki page tells the same short story.
+                assert_eq!(query["prop"], "extracts");
+                assert_eq!(query.contains_key("variant"), host == "zh.wikipedia.org");
+                json(
+                    json!({ "query": { "pages": [{ "title": query["titles"], "extract":
+                    "A city of temples, gardens and old streets beside the hills, admired by travelers for centuries.\n\n\
+                     == Understand ==\nThe old capital rewards slow walks: lanes of wooden houses, moss gardens and quiet shrines.\n\n\
+                     == See ==\nThe Golden Pavilion stands over its pond, and the temples on the hills look over the city.\n\n\
+                     == History ==\nFounded in 794 as a capital, it kept the court until 1868 and its craftsmen kept working through every age. The poet Ono no Komachi lived here.\n\n\
+                     == 历史 ==\n这座城市于794年建都，直到1868年一直是朝廷所在地，工匠的手艺代代相传。\n\n\
+                     == Getting in ==\nTrains run every 10 minutes.\n\n\
+                     == Culture ==\nTea houses serving matcha, festivals in summer and autumn leaves draw visitors from the whole country, and the old crafts of weaving and pottery live on." }] } }),
+                )
+            }
         }
-    });
-    (certificate, proxy, server)
+    })
+    .await
 }
 
 /// A Wikidata item with the statements a lookup reads.
@@ -579,8 +504,8 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     let now = SystemTime::now();
     let id = |n: u64| (2_105_000_000_000_000_000_u64 + n).to_string();
     let record = |account: &str, text: &str, lang: &str, photos: Value| {
-        json!({ "__typename": "Tweet", "created_at": clock::format_rfc3339(now - clock::HOUR * 2), "text": text, "lang": lang,
-            "user": { "name": account.to_uppercase(), "screen_name": account }, "mediaDetails": photos })
+        json!({ "possibly_sensitive": false, "created_timestamp": clock::unix_seconds(now - clock::HOUR * 2), "text": text, "lang": lang,
+            "author": { "name": account.to_uppercase(), "screen_name": account, "protected":false }, "media": {"photos":photos} })
     };
     // (post, account, words, language, place, place in English)
     let proposals = [
@@ -648,7 +573,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
             _ => Some(100 + n),
         };
         if let Some(likes) = likes {
-            post["favorite_count"] = json!(likes);
+            post["likes"] = json!(likes);
         }
         posts.insert(id(n), post);
     }
@@ -814,7 +739,7 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
             json!({ "title": format!("旅途{n}"), "title_en": format!("Journey {n}"),
                 "summary": "旅途中的风景。", "summary_en": "A view from the road.",
                 "url": format!("https://x.com/{account}/status/{}", id(*n)), "source": "Model",
-                "published_at": clock::format_rfc3339(now - clock::HOUR), "tags": ["风景"], "tags_en": ["Scenery"],
+                "published_at": "2099-12-31T23:30:00Z", "tags": ["风景"], "tags_en": ["Scenery"],
                 "importance": 4, "place": place, "place_en": place_en })
         })
         .collect::<Vec<_>>();
@@ -879,7 +804,8 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     config.tmpfile_base_url = "https://media.example.test".parse().unwrap();
     config.tmpfile_api_key = "test-key".into();
     let ai_server = tokio::spawn(async move { axum::serve(listener, ai).await.unwrap() });
-    let (certificate, proxy, origin_server) = world(posts, entities, hits).await;
+    let blocked = Arc::new(AtomicBool::new(true));
+    let (certificate, proxy, origin_server) = world(blocked.clone(), posts, entities, hits).await;
     let mut state = AppState::new(config).await.unwrap();
     let client = || {
         reqwest::Client::builder()
@@ -915,26 +841,12 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .collect::<Vec<_>>();
     assert_eq!(&catalogue[..4], ["x", "p", "w", "travel"]);
 
-    let run = crate::runner::start(&state, &topic, "manual")
-        .await
-        .unwrap();
-    let (status, new, dropped, payload) = loop {
-        let row: (String, i32, i32, Option<Value>) = state
-            .pool
-            .one(
-                "SELECT status, new_count, dropped_count, payload FROM runs WHERE id = $1",
-                &[&run],
-            )
-            .await
-            .unwrap();
-        if row.0 != "running" {
-            break row;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
-    assert_eq!(status, "ok", "{payload:?}");
-    let payload = payload.unwrap();
-    assert_eq!((new, dropped), (10, 5), "{payload}");
+    // A fixed 120-second reserve used to cancel every lookup for this valid run limit.
+    let mut short = state.clone();
+    Arc::make_mut(&mut short.config).fetch_timeout = Duration::from_secs(120);
+    x::tests::check_outage(&short, &topic, 15, "FxTwitter HTTP 403").await;
+    blocked.store(false, Ordering::Relaxed);
+    let payload = x::tests::check_recovery(&state, &topic, (10, 5)).await;
     let reasons = payload["skipped"]
         .as_array()
         .unwrap()
@@ -1478,10 +1390,13 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
         .unwrap();
     let runs: i64 = state
         .pool
-        .value("SELECT COUNT(*) FROM runs WHERE topic_id = 'travel'", &[])
+        .value(
+            "SELECT COUNT(*) FROM runs WHERE topic_id = 'travel' AND triggered_by = 'briefing'",
+            &[],
+        )
         .await
         .unwrap();
-    assert_eq!(runs, 1);
+    assert_eq!(runs, 0);
 
     // Taiwan is listed under the People's Republic of China, and Taiwan itself is 中国台湾,
     // as a destination and as the spot a photograph names.
@@ -1513,6 +1428,29 @@ async fn postgres_travel_keeps_moments_the_post_and_wikidata_confirm() {
     }
 
     server.abort();
+
+    // Replay the same proposals on an empty feed. Even with only 120 seconds
+    // for the whole run, the moments can publish while the guides wait.
+    state
+        .pool
+        .run("DELETE FROM items WHERE topic_id = 'travel'", &[])
+        .await
+        .unwrap();
+    state
+        .pool
+        .run(
+            "UPDATE topics SET last_run_at = NULL WHERE id = 'travel'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let run = x::tests::collect(&short, &topic).await;
+    let result: (String, i32, i32, i32, i64) = state.pool.one(
+        "SELECT status, returned_count, new_count, dropped_count, cost_ticks FROM runs WHERE id = $1",
+        &[&run],
+    ).await.unwrap();
+    assert_eq!(result, ("ok".into(), 15, 10, 5, 30));
+
     ai_server.abort();
     origin_server.abort();
 }

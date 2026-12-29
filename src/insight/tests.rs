@@ -417,33 +417,31 @@ async fn insert_story(
         .await.unwrap();
 }
 
+// Briefing collection also checks public subscriptions. Only hosts explicitly
+// mapped to a local listener with resolve() should be reachable in these tests.
+struct NoExternalDns;
+
+impl reqwest::dns::Resolve for NoExternalDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err("no local fixture for this host".into()) })
+    }
+}
+
 async fn image_origin(state: &mut AppState) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::{TlsAcceptor, rustls};
 
     let host = "origin.example.test";
-    let certified = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+    let (root, acceptor) = crate::test_support::tls(&[host]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     state.origin_http = reqwest::Client::builder()
         .no_proxy()
-        .tls_certs_only([reqwest::Certificate::from_der(certified.cert.der()).unwrap()])
+        .dns_resolver(NoExternalDns)
+        .tls_certs_only([root])
         .resolve(host, addr)
         .build()
         .unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certified.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
-    let bytes = images::fixture_image(image::ImageFormat::WebP, 640);
+    let bytes = crate::test_support::picture(image::ImageFormat::WebP, 640, 640, true);
     let server = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1403,6 +1401,7 @@ async fn check_media_limits(mut state: AppState) {
     let addr = listener.local_addr().unwrap();
     state.origin_http = reqwest::Client::builder()
         .no_proxy()
+        .dns_resolver(NoExternalDns)
         .resolve("slow.example.com", addr)
         .build()
         .unwrap();

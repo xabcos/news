@@ -546,7 +546,11 @@ async fn readers(
             &LIST
         },
     );
-    Ok(listed_page(headers, html, &search))
+    Ok(crate::site::list_response(
+        headers,
+        html,
+        !search.is_empty(),
+    ))
 }
 
 /// 调研's question box, which the list script sends; its choice to keep the article private
@@ -559,18 +563,6 @@ fn ask_box(en: bool) -> String {
         choose(en, "发起调研", "Ask"),
         hint = choose(en, "输入新的调研问题", "Ask a new question"),
     )
-}
-
-/// A list page as cached; pages for words stay out of search engines, as Reads' do.
-fn listed_page(headers: &HeaderMap, html: String, search: &Search) -> Response {
-    let mut response = conditional(headers, &Rendered::new(html), "text/html; charset=utf-8");
-    if !search.is_empty() {
-        response.headers_mut().insert(
-            header::HeaderName::from_static("x-robots-tag"),
-            HeaderValue::from_static("noindex"),
-        );
-    }
-    response
 }
 
 row! {
@@ -895,7 +887,11 @@ async fn list(
         None,
         list.chrome,
     );
-    Ok(listed_page(headers, html, &search))
+    Ok(crate::site::list_response(
+        headers,
+        html,
+        !search.is_empty(),
+    ))
 }
 
 /// A card's reads, whose place stays hidden while nobody has read it: the page script brings
@@ -971,11 +967,7 @@ async fn detail(
         Mode::Public
     };
     let html = render(&state, parse(&id)?, params.english(), mode).await?;
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 
 /// A public article at its address with `.md`: its title, whose it is and where, and its body

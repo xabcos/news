@@ -746,15 +746,17 @@ async fn official_images(state: &AppState, entry: &Pending, sources: &[Source]) 
         .iter()
         .filter_map(|image| serde_json::from_value::<NewsImage>(image.clone()).ok())
         .collect::<Vec<_>>();
-    fn origin(image: &NewsImage) -> &str {
-        image.origin_url.as_deref().unwrap_or(&image.url)
-    }
     let mut images: Vec<Option<NewsImage>> = Vec::new();
     for source in sources {
         for url in &source.images {
-            if images.len() < 8 && !images.iter().flatten().any(|known| origin(known) == url) {
+            if images.len() < 8
+                && !images
+                    .iter()
+                    .flatten()
+                    .any(|known| known.original_url() == url)
+            {
                 // A picture copied before keeps its copy; the mirror renews it only when due.
-                if let Some(copy) = stored.iter().find(|image| origin(image) == url) {
+                if let Some(copy) = stored.iter().find(|image| image.original_url() == url) {
                     images.push(Some(copy.clone()));
                     continue;
                 }

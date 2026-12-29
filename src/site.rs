@@ -12,7 +12,7 @@ use crate::{
 use axum::{
     Router,
     extract::{RawQuery, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, header},
     response::Response,
     routing::get,
 };
@@ -27,7 +27,7 @@ const PAGE_TOPICS: [&str; 2] = ["reads", "llm"];
 pub(crate) const ARTICLES_WEIGHT: i32 = 42;
 
 /// Shared assets and their cache versions.
-const STYLES: &str = "/styles.css?v=topbar6";
+const STYLES: &str = "/styles.css?v=topbar7";
 pub(crate) const READS_STYLES: &str = "/reads.css?v=26";
 pub(crate) const CATALOG_STYLES: &str = "/catalog.css?v=10";
 const PUBLIC_SCRIPT: &str = "/public.js?v=21";
@@ -45,6 +45,23 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(home))
         .layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// A public HTML page with the same validator and cache policy as the feed.
+pub(crate) fn page_response(headers: &HeaderMap, html: String) -> Response {
+    conditional(headers, &Rendered::new(html), "text/html; charset=utf-8")
+}
+
+/// Search results stay out of search engines, including on revalidation.
+pub(crate) fn list_response(headers: &HeaderMap, html: String, searching: bool) -> Response {
+    let mut response = page_response(headers, html);
+    if searching {
+        response.headers_mut().insert(
+            header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex"),
+        );
+    }
+    response
 }
 
 /// The news page, whose feed app.js draws. Its bar is every page's, in the address's language,
@@ -122,7 +139,7 @@ async fn home(
   <script src="{STATS_SCRIPT}" data-track-url="{track_url}" defer></script>
   <script src="{PUBLIC_SCRIPT}" defer></script>
   <script src="/travel.js?v=15" defer></script>
-  <script src="/app.js?v=67" defer></script>
+  <script src="/app.js?v=68" defer></script>
   <!-- async: a slow third-party banner must not hold back DOMContentLoaded, which starts app.js. -->
   <script src="https://broadcast.xairouter.com/embed.js" async></script>
 </body>
@@ -138,11 +155,7 @@ async fn home(
         back_to_top = back_to_top(en),
         track_url = crate::reads::TRACK_URL,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(page_response(&headers, html))
 }
 
 /// The news page's first requests, sent off with its HTML instead of after app.js has run. They
@@ -1026,6 +1039,26 @@ fn back_to_top(en: bool) -> String {
 mod tests {
     use super::{TopicMeta, headline, markdown, parsed, preloads, search_heading, tabs};
     use pulldown_cmark::{Options, Parser};
+
+    #[test]
+    fn only_searches_keep_noindex_on_revalidation() {
+        use axum::http::{HeaderMap, StatusCode, header};
+        let mut headers = HeaderMap::new();
+        let page = super::list_response(&headers, "results".into(), false);
+        assert_eq!(
+            page.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert!(!page.headers().contains_key("x-robots-tag"));
+        headers.insert(header::IF_NONE_MATCH, page.headers()[header::ETAG].clone());
+        let cached = super::list_response(&headers, "results".into(), true);
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()["x-robots-tag"], "noindex");
+        assert_eq!(
+            cached.headers()[header::CACHE_CONTROL],
+            page.headers()[header::CACHE_CONTROL]
+        );
+    }
 
     #[tokio::test]
     async fn only_the_first_page_of_a_long_search_asks_for_a_count() {

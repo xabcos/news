@@ -504,32 +504,33 @@ async fn run(
     window: Option<NewsWindow>,
 ) -> Result<()> {
     let clock = Instant::now();
+    // Keep what the model returned even when a later await is cancelled or times out.
+    let mut report = RunReport::default();
+    let window = window.unwrap_or(NewsWindow {
+        start: started_at - clock::HOUR * topic.lookback_hours as u32,
+        end: started_at,
+    });
     let outcome = tokio::select! {
         _ = state.shutdown.cancelled() => {
-            if let Err(error) = interrupt_run(&state, &topic.id, run_id, started_at).await {
+            if let Err(error) = interrupt_run(&state, &topic.id, run_id, started_at, &report).await {
                 tracing::warn!(%error, topic = %topic.id, "failed to record cancelled run");
             }
             state.in_flight().remove(&topic.id);
             return Err(AppError::Internal("采集已中断".into()));
         }
-        outcome = tokio::time::timeout(state.config.fetch_timeout, execute(&state, &topic, run_id, window.unwrap_or(NewsWindow {
-            start: started_at - clock::HOUR * topic.lookback_hours as u32,
-            end: started_at,
-        }))) => {
-            match outcome {
-                Ok(outcome) => outcome,
-                Err(_) => Err(AppError::Internal("抓取超时".into())),
-            }
+        result = tokio::time::timeout(state.config.fetch_timeout, execute(&state, &topic, run_id, window, &mut report)) => {
+            result.unwrap_or_else(|_| Err(AppError::Internal("抓取超时".into())))
         }
     };
-    let failure = outcome.as_ref().err().map(ToString::to_string);
+    let failure = outcome.err().map(|error| error.to_string());
     let recorded = finish(
         &state,
         &topic.id,
         topic.owner_user_id.is_none(),
         run_id,
         started_at,
-        outcome,
+        &report,
+        failure.as_deref(),
     )
     .await;
     // A failed run is recorded with its error and tried again later, so it warns no one.
@@ -562,14 +563,12 @@ async fn interrupt_run(
     topic_id: &str,
     run_id: Uuid,
     started_at: SystemTime,
+    report: &RunReport,
 ) -> Result<()> {
     let mut client = state.pool.get().await?;
     let transaction = client.transaction().await?;
-    transaction
-        .run(
-            "UPDATE runs SET status = 'interrupted', finished_at = NOW() WHERE id = $1",
-            &[&run_id],
-        )
+    report
+        .save(&transaction, run_id, "interrupted", None)
         .await?;
     transaction.run(
         "UPDATE topics SET last_run_at = $2, last_status = 'interrupted', consecutive_failures = consecutive_failures + 1 WHERE id = $1",
@@ -580,14 +579,39 @@ async fn interrupt_run(
     Ok(())
 }
 
-struct Completed {
+#[derive(Default)]
+struct RunReport {
     usage: fetch::Usage,
     payload: Value,
-    day: Day,
+    published_day: Option<Day>,
     returned: i32,
     new: i32,
     dup: i32,
     dropped: i32,
+}
+
+impl RunReport {
+    async fn save(&self, db: &impl Db, id: Uuid, status: &str, error: Option<&str>) -> Result<()> {
+        let usage = &self.usage;
+        let payload = (!self.payload.is_null()).then_some(&self.payload);
+        db.run(
+            "UPDATE runs SET status = $2, error = $3, finished_at = NOW(), input_tokens = $4, cached_tokens = $5, \
+             output_tokens = $6, reasoning_tokens = $7, web_search_calls = $8, x_search_calls = $9, cost_ticks = $10, \
+             returned_count = $11, new_count = $12, dup_count = $13, dropped_count = $14, payload = $15 WHERE id = $1",
+            &[
+                &id, &status, &error,
+                &usage.input_tokens,
+                &usage.input_tokens_details.cached_tokens,
+                &usage.output_tokens,
+                &usage.output_tokens_details.reasoning_tokens,
+                &usage.server_side_tool_usage_details.web_search_calls,
+                &usage.server_side_tool_usage_details.x_search_calls,
+                &usage.cost_in_usd_ticks,
+                &self.returned, &self.new, &self.dup, &self.dropped, &payload,
+            ],
+        ).await?;
+        Ok(())
+    }
 }
 
 /// Collects and validates stories; Reads also prepares its body before publication.
@@ -596,21 +620,23 @@ async fn execute(
     topic: &Topic,
     run_id: Uuid,
     window: NewsWindow,
-) -> Result<Completed> {
+    report: &mut RunReport,
+) -> Result<()> {
     let started = Instant::now();
     let today = Day::today();
     if crate::llm::is_catalog(topic) {
         // The catalogue keeps its own records; the run counts providers and changes.
         let outcome = crate::llm::execute(state, topic).await?;
-        return Ok(Completed {
+        *report = RunReport {
             usage: outcome.usage,
             payload: outcome.payload,
-            day: today,
             returned: outcome.read,
             new: outcome.changes,
             dup: outcome.unchanged,
             dropped: outcome.rejected,
-        });
+            ..RunReport::default()
+        };
+        return Ok(());
     }
     let is_reads = topic.id == "reads" && topic.owner_user_id.is_none();
     let is_gallery = gallery::is_gallery(topic);
@@ -630,15 +656,8 @@ async fn execute(
         window
     };
     if is_reads && reads::daily_count(state, today).await? >= reads::DAILY_LIMIT {
-        return Ok(Completed {
-            usage: fetch::Usage::default(),
-            payload: serde_json::json!({"items": [], "skip": "reads_daily_limit"}),
-            day: today,
-            returned: 0,
-            new: 0,
-            dup: 0,
-            dropped: 0,
-        });
+        report.payload = serde_json::json!({"items": [], "skip": "reads_daily_limit"});
+        return Ok(());
     }
     // The model is shown the newest stories since the window's first day, or since yesterday.
     let since = Day::of(window.start).min(today.pred());
@@ -652,24 +671,30 @@ async fn execute(
         &[&topic.id, &since, &limit, &is_reads],
     )
     .await?;
-    let mut fetched = if is_reads {
+    let fetched = if is_reads {
         reads::discover(state, topic, &known, window).await?
     } else {
         fetch::fetch(state, topic, &known, window).await?
     };
 
+    report.usage = fetched.usage;
+    report.payload = fetched.payload;
+    report.returned = fetched.candidates.len() as i32;
     let mut titles = known
         .iter()
         .map(|item| fetch::normalize_title(&item.title))
         .collect::<Vec<_>>();
-    let returned = fetched.candidates.len() as i32;
-    let (mut dup, mut dropped) = (0, 0);
     let mut candidates = Vec::new();
-    for candidate in std::mem::take(&mut fetched.candidates) {
+    for mut candidate in fetched.candidates {
+        // A proposed date can lack a time or timezone. Both feeds check the actual
+        // timestamp in Post::admit and write it back before accepting the post.
+        if is_gallery || is_travel {
+            candidate.published_at = None;
+        }
         let Some(mut item) = fetch::validate(candidate, window.start)
             .filter(|item| item.published_at.is_none_or(|at| window.contains(at)))
         else {
-            dropped += 1;
+            report.dropped += 1;
             continue;
         };
         // Specialized feeds know an X post by its id, whichever address the model used.
@@ -684,7 +709,7 @@ async fn execute(
             fetch::upright(&mut image.url);
         }
         if (picture_topic && item.image.is_none()) || (is_catalog && item.published_at.is_none()) {
-            dropped += 1;
+            report.dropped += 1;
             continue;
         }
         candidates.push(item);
@@ -714,7 +739,7 @@ async fn execute(
             || repeated_source(&item.url)
             || (!is_travel && fetch::similar_title(&titles, &title))
         {
-            dup += 1;
+            report.dup += 1;
             duplicate_fingerprints.push(item.fingerprint);
             continue;
         }
@@ -722,23 +747,28 @@ async fn execute(
         items.push(item);
     }
 
+    let deadlines =
+        media::PhotoDeadlines::new(state.config.fetch_timeout.saturating_sub(started.elapsed()));
+    let mut skipped = crate::x::Skips::default();
     if is_gallery {
         let proposed = items.len();
-        items = gallery::select(state, items, &known, window, &mut fetched.payload).await;
-        dropped += (proposed - items.len()) as i32;
+        items = gallery::select(state, items, &known, window, &mut skipped, deadlines.verify).await;
+        report.dropped += (proposed - items.len()) as i32;
     }
     let mut moments = HashMap::new();
     if is_travel {
         let proposed = items.len();
-        // Leave time to store the photographs and publish the moments.
-        let deadline = tokio::time::Instant::now()
-            + state
-                .config
-                .fetch_timeout
-                .saturating_sub(started.elapsed() + Duration::from_secs(120));
-        (items, moments) =
-            travel::select(state, items, window, today, &mut fetched, deadline).await?;
-        dropped += (proposed - items.len()) as i32;
+        (items, moments) = travel::select(
+            state,
+            items,
+            window,
+            today,
+            &report.payload,
+            &mut skipped,
+            deadlines,
+        )
+        .await?;
+        report.dropped += (proposed - items.len()) as i32;
     }
     let destinations = travel::destinations(&moments);
 
@@ -766,7 +796,7 @@ async fn execute(
             let deadline = tokio::time::Instant::now() + remaining.min(Duration::from_secs(600));
             let result = tokio::time::timeout_at(
                 deadline,
-                reads::prepare(state, topic, &mut item, &mut fetched.usage, deadline),
+                reads::prepare(state, topic, &mut item, &mut report.usage, deadline),
             )
             .await
             .unwrap_or_else(|_| Err(AppError::Internal("Reads 单篇处理超时".into())));
@@ -776,36 +806,38 @@ async fn execute(
                     prepared.push(item);
                 }
                 Ok(None) => {
-                    dropped += 1;
+                    report.dropped += 1;
                 }
                 // A source unfit to publish is routine; the run's payload keeps why.
                 Err(error) => {
                     tracing::debug!(url = %item.url, %error, "Reads candidate skipped");
                     skipped.push(serde_json::json!({"url": item.url, "reason": error.to_string()}));
-                    dropped += 1;
+                    report.dropped += 1;
                 }
             }
         }
         items = prepared;
-        fetched.payload["skipped"] = serde_json::json!(skipped);
-        fetched.payload["cover"] = Value::Null;
+        report.payload["skipped"] = serde_json::json!(skipped);
+        report.payload["cover"] = Value::Null;
     }
     if is_fashion {
-        // Leave time to store the photographs and publish the stories.
-        let remaining = state
-            .config
-            .fetch_timeout
-            .saturating_sub(started.elapsed() + Duration::from_secs(120));
-        let deadline = tokio::time::Instant::now() + remaining.min(Duration::from_secs(60));
+        let deadline = deadlines
+            .verify
+            .min(tokio::time::Instant::now() + Duration::from_secs(60));
         fetch::shared_pictures(state, &mut items, deadline).await;
     }
 
-    let mut images = std::iter::once(media::stored_image(&fetched.payload["cover"]))
+    let mut images = std::iter::once(media::stored_image(&report.payload["cover"]))
         .chain(items.iter_mut().map(|item| item.image.take()))
         .collect::<Vec<_>>();
-    media::mirror_images(state, &mut images).await;
+    let proposed_images = images.iter().skip(1).flatten().count();
+    if pictured || is_gallery || is_travel {
+        media::mirror_images_until(state, &mut images, deadlines.mirror).await;
+    } else {
+        media::mirror_images(state, &mut images).await;
+    }
     let mut images = images.into_iter();
-    fetched.payload["cover"] = serde_json::to_value(images.next().flatten())?;
+    report.payload["cover"] = serde_json::to_value(images.next().flatten())?;
     for (item, image) in items.iter_mut().zip(images) {
         item.image = image;
     }
@@ -815,15 +847,30 @@ async fn execute(
             .fetch_timeout
             .saturating_sub(started.elapsed() + Duration::from_secs(30));
         let deadline = tokio::time::Instant::now() + remaining.min(Duration::from_secs(120));
-        crate::catalog::prepare_images(state, topic, &mut items, &fetched.payload, deadline).await;
+        crate::catalog::prepare_images(state, topic, &mut items, &report.payload, deadline).await;
     }
     items.retain(|item| {
         let keep = (!pictured && !is_gallery && !is_travel) || item.image.is_some();
         if !keep {
-            dropped += 1;
+            report.dropped += 1;
+            if is_gallery || is_travel {
+                skipped.push(
+                    item.url.clone(),
+                    crate::x::Skip::Failed("照片转存失败".into()),
+                );
+            }
         }
         keep
     });
+    // Other picture topics can legitimately lose small or placeholder pictures.
+    if pictured && proposed_images > 0 && items.is_empty() {
+        tracing::warn!(topic = %topic.id, proposed_images, "no usable story images after mirroring");
+    }
+    let error = if is_gallery || is_travel {
+        skipped.finish(&topic.id, &mut report.payload, items.len())
+    } else {
+        None
+    };
 
     // A long read may finish after midnight; charge its publication to the new day.
     let today = if is_reads { Day::today() } else { today };
@@ -838,6 +885,15 @@ async fn execute(
         duplicate_fingerprints,
     )
     .await?;
+    report.new = new;
+    report.dup += conflicts;
+    report.dropped += capped;
+    if new > 0 {
+        report.published_day = Some(today);
+    }
+    if let Some(error) = error {
+        return Err(AppError::ServiceUnavailable(error.into()));
+    }
     if is_travel {
         // The moments go out before their destinations' guides, which take minutes to write.
         if new > 0
@@ -850,8 +906,8 @@ async fn execute(
                 .config
                 .fetch_timeout
                 .saturating_sub(started.elapsed() + Duration::from_secs(30));
-        fetched.payload["guides"] =
-            travel::guides(state, topic, &destinations, &mut fetched.usage, deadline).await;
+        report.payload["guides"] =
+            travel::guides(state, topic, &destinations, &mut report.usage, deadline).await;
     }
     if let Some(section) = catalog {
         // Publish headlines before the slower, source-based guides.
@@ -864,27 +920,19 @@ async fn execute(
                 .fetch_timeout
                 .saturating_sub(started.elapsed() + Duration::from_secs(30));
         let enrichment = async {
-            crate::catalog::attach(state, topic, section, run_id, &fetched.payload).await?;
-            crate::catalog::guides(state, topic, section, &mut fetched.usage, deadline).await
+            crate::catalog::attach(state, topic, section, run_id, &report.payload).await?;
+            crate::catalog::guides(state, topic, section, &mut report.usage, deadline).await
         }
         .await;
         match enrichment {
-            Ok(guides) => fetched.payload["guides"] = serde_json::json!(guides),
+            Ok(guides) => report.payload["guides"] = serde_json::json!(guides),
             Err(error) => {
                 tracing::warn!(%error, "catalogue guides deferred");
-                fetched.payload["guide_error"] = serde_json::json!(error.to_string());
+                report.payload["guide_error"] = serde_json::json!(error.to_string());
             }
         }
     }
-    Ok(Completed {
-        usage: fetched.usage,
-        payload: fetched.payload,
-        day: today,
-        returned,
-        new,
-        dup: dup + conflicts,
-        dropped: dropped + capped,
-    })
+    Ok(())
 }
 
 /// All network work finishes before this transaction. Reads metadata and its body, and a
@@ -996,55 +1044,14 @@ async fn finish(
     public_topic: bool,
     run_id: Uuid,
     started_at: SystemTime,
-    outcome: Result<Completed>,
+    report: &RunReport,
+    failure: Option<&str>,
 ) -> Result<()> {
-    let (status, refreshed_day) = match outcome {
-        Ok(done) => {
-            let usage = &done.usage;
-            if let Err(error) = state.pool.run(
-                "UPDATE runs SET status = 'ok', finished_at = NOW(), input_tokens = $2, cached_tokens = $3, \
-                 output_tokens = $4, reasoning_tokens = $5, web_search_calls = $6, x_search_calls = $7, cost_ticks = $8, \
-                 returned_count = $9, new_count = $10, dup_count = $11, dropped_count = $12, payload = $13 WHERE id = $1",
-                &[
-                    &run_id,
-                    &usage.input_tokens,
-                    &usage.input_tokens_details.cached_tokens,
-                    &usage.output_tokens,
-                    &usage.output_tokens_details.reasoning_tokens,
-                    &usage.server_side_tool_usage_details.web_search_calls,
-                    &usage.server_side_tool_usage_details.x_search_calls,
-                    &usage.cost_in_usd_ticks,
-                    &done.returned,
-                    &done.new,
-                    &done.dup,
-                    &done.dropped,
-                    &done.payload,
-                ],
-            )
-            .await
-            {
-                defer_after_finish_error(state, topic_id).await;
-                return Err(error);
-            }
-            // 𝑳𝑳𝑴 changes live outside the news snapshots.
-            let news = topic_id != crate::llm::TOPIC_ID;
-            ("ok", (news && done.new > 0).then_some(done.day))
-        }
-        Err(error) => {
-            if let Err(update_error) = state
-                .pool
-                .run(
-                    "UPDATE runs SET status = 'failed', finished_at = NOW(), error = $2 WHERE id = $1",
-                    &[&run_id, &error.to_string()],
-                )
-                .await
-            {
-                defer_after_finish_error(state, topic_id).await;
-                return Err(update_error);
-            }
-            ("failed", None)
-        }
-    };
+    let status = if failure.is_some() { "failed" } else { "ok" };
+    if let Err(error) = report.save(&state.pool, run_id, status, failure).await {
+        defer_after_finish_error(state, topic_id).await;
+        return Err(error);
+    }
     let topic = match state
         .pool
         .one::<Topic>(
@@ -1066,7 +1073,7 @@ async fn finish(
     reschedule_or_defer(state, &topic).await?;
     if public_topic
         && topic.enabled
-        && let Some(day) = refreshed_day
+        && let Some(day) = report.published_day
     {
         state.digest.refresh(state, topic_id, day).await?;
     }

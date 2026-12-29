@@ -126,13 +126,35 @@ where
     done
 }
 
-fn original(image: &NewsImage) -> &str {
-    image.origin_url.as_deref().unwrap_or(&image.url)
+/// Reserve up to two minutes for transfers and publication. Short runs still get
+/// two thirds of the remaining time to verify posts, including time spent in queues.
+#[derive(Clone, Copy)]
+pub(crate) struct PhotoDeadlines {
+    pub verify: Instant,
+    pub mirror: Instant,
+}
+
+impl PhotoDeadlines {
+    pub fn new(remaining: Duration) -> Self {
+        let end = Instant::now() + remaining;
+        Self {
+            verify: end - (remaining / 3).min(Duration::from_secs(120)),
+            mirror: end - (remaining / 10).min(Duration::from_secs(10)),
+        }
+    }
 }
 
 /// One transfer per origin, preserving each story's caption and attribution. Images still
 /// unfinished at the batch deadline become None.
 pub(crate) async fn mirror_images(state: &AppState, images: &mut [Option<NewsImage>]) {
+    mirror_images_until(state, images, Instant::now() + IMAGE_BATCH_TIMEOUT).await;
+}
+
+pub(crate) async fn mirror_images_until(
+    state: &AppState,
+    images: &mut [Option<NewsImage>],
+    deadline: Instant,
+) {
     let mut origins = HashMap::new();
     let mut groups: Vec<Vec<(usize, NewsImage)>> = Vec::new();
     for (index, slot) in images.iter_mut().enumerate() {
@@ -140,7 +162,7 @@ pub(crate) async fn mirror_images(state: &AppState, images: &mut [Option<NewsIma
             continue;
         };
         let group = *origins
-            .entry(original(&image).to_owned())
+            .entry(image.original_url().to_owned())
             .or_insert_with(|| {
                 groups.push(Vec::new());
                 groups.len() - 1
@@ -173,7 +195,8 @@ pub(crate) async fn mirror_images(state: &AppState, images: &mut [Option<NewsIma
             }
         }
     }
-    for (group, mirrored) in batch(state, jobs).await {
+    let deadline = deadline.min(Instant::now() + IMAGE_BATCH_TIMEOUT);
+    for (group, mirrored) in batch_until(state, jobs, deadline).await {
         if let Some(mirrored) = mirrored {
             share(images, group, &mirrored);
         }
@@ -191,7 +214,7 @@ fn share(images: &mut [Option<NewsImage>], group: Vec<(usize, NewsImage)>, mirro
 }
 
 async fn transfer_image(state: &AppState, mut image: NewsImage) -> Option<NewsImage> {
-    let origin = original(&image).to_owned();
+    let origin = image.original_url().to_owned();
     let (bytes, content_type) = download_image(
         state,
         &origin,
@@ -673,7 +696,7 @@ async fn renew_images(
         .iter()
         .flatten()
         .filter(|image| !is_fresh_tmpfile_url(state, image))
-        .map(original)
+        .map(NewsImage::original_url)
         .collect::<Vec<_>>();
     if origins.is_empty() {
         return Ok(());
@@ -911,6 +934,7 @@ fn update_insight_image(payload: &mut Value, position: usize, image: NewsImage) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::picture;
     use serde_json::json;
     use url::Url;
 
@@ -1026,25 +1050,6 @@ mod tests {
         let client = origin_client(Duration::from_secs(5)).unwrap();
         let error = client.get("https://localhost:9/").send().await.unwrap_err();
         assert!(error.is_dns(), "{error:?}");
-    }
-
-    /// A picture of the given size: noise, which compresses like a photograph, or one flat
-    /// colour, which compresses like a placeholder.
-    fn picture(format: image::ImageFormat, width: u32, height: u32, noise: bool) -> Vec<u8> {
-        let pixels = image::RgbImage::from_fn(width, height, |x, y| {
-            let n = if noise {
-                x.wrapping_mul(1_664_525)
-                    .wrapping_add(y.wrapping_mul(1_013_904_223))
-            } else {
-                0x0080_8080
-            };
-            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
-        });
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(pixels)
-            .write_to(&mut bytes, format)
-            .unwrap();
-        bytes.into_inner()
     }
 
     #[test]

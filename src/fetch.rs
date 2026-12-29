@@ -169,13 +169,16 @@ pub(crate) struct NewsImage {
 }
 
 impl NewsImage {
+    /// Before the first mirror, the display URL is still the original.
+    pub(crate) fn original_url(&self) -> &str {
+        self.origin_url.as_deref().unwrap_or(&self.url)
+    }
+
     pub(crate) fn identities(&self) -> impl Iterator<Item = &str> {
         self.content_hash
             .as_deref()
             .into_iter()
-            .chain(std::iter::once(
-                self.origin_url.as_deref().unwrap_or(&self.url),
-            ))
+            .chain(std::iter::once(self.original_url()))
     }
 
     pub(crate) fn validated(mut self) -> Option<Self> {
@@ -718,40 +721,9 @@ mod tests {
         CREATIONS_TOPIC_ID, Candidate, FUN_TOPIC_ID, NewsImage, NewsWindow, canonical_url,
         clean_url, normalize_title, parse_reply, parse_time, request_body, similar_title, validate,
     };
-    use crate::{clock, topics::Topic};
+    use crate::{clock, test_support::topic};
     use std::time::SystemTime;
     use url::Url;
-
-    pub(super) fn topic(id: &str) -> Topic {
-        Topic {
-            id: id.into(),
-            owner_user_id: None,
-            plan_locked: false,
-            name: id.into(),
-            name_en: String::new(),
-            description: String::new(),
-            brief: "brief".into(),
-            enabled: true,
-            visible: true,
-            interval_minutes: 256,
-            window_start: 0,
-            window_start_minute: 0,
-            window_end: 24,
-            weekdays: vec![1, 2, 3, 4, 5, 6, 7],
-            model: "grok-4.7".into(),
-            reasoning_effort: "high".into(),
-            max_items: 24,
-            lookback_hours: 48,
-            daily_run_cap: 24,
-            sort_weight: 53,
-            next_run_at: None,
-            last_run_at: None,
-            last_status: None,
-            consecutive_failures: 0,
-            created_at: SystemTime::now(),
-            updated_at: SystemTime::now(),
-        }
-    }
 
     #[test]
     fn every_topic_schema_requires_each_of_its_fields_once() {
@@ -940,6 +912,20 @@ mod tests {
         assert_eq!(image.caption_en, item.title);
         item.title_en = "Translated title".into();
         assert_eq!(item.image_template().caption_en, item.title_en);
+    }
+
+    #[test]
+    fn mirroring_keeps_the_source_as_an_image_identity() {
+        let source = "https://example.com/original.jpg";
+        let mut image = NewsImage {
+            url: source.into(),
+            ..NewsImage::default()
+        };
+        assert!(image.identities().eq([source]));
+        image.origin_url = Some(source.into());
+        image.url = "https://cdn.example.com/copy.jpg".into();
+        image.content_hash = Some("hash".into());
+        assert!(image.identities().eq(["hash", source]));
     }
 
     #[test]

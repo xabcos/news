@@ -269,11 +269,7 @@ async fn destination(
         Some(structured),
         &CHROME,
     );
-    Ok(conditional(
-        &headers,
-        &Rendered::new(html),
-        "text/html; charset=utf-8",
-    ))
+    Ok(crate::site::page_response(&headers, html))
 }
 
 /// Where to go next: the nearest destinations with a photograph, by great-circle distance, then

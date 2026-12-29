@@ -4,8 +4,8 @@
 //! is revised. While 影视 collects nothing, 解说 writes nothing. Searching, writing and pictures
 //! are 分享's (`super`).
 use super::{
-    Finished, KEEPING, Kind, Line, draft, figures, finish, identity, linked, listed, look, publish,
-    revise,
+    CurrentArticle, Finished, KEEPING, Kind, Line, draft, figures, finish, identity, linked,
+    listed, look, publish, revise,
 };
 use crate::{
     clock,
@@ -64,14 +64,7 @@ impl Work {
                 "影视栏目核实过的资料：{}",
                 guide["intro"].as_str().unwrap_or_default()
             );
-            for fact in guide["facts"].as_array().into_iter().flatten() {
-                let _ = writeln!(
-                    material,
-                    "- {}：{}",
-                    fact["label"].as_str().unwrap_or_default(),
-                    fact["text"].as_str().unwrap_or_default()
-                );
-            }
+            super::append_facts(&mut material, guide);
         }
         material
     }
@@ -79,12 +72,7 @@ impl Work {
 
 /// An article to revise, as it reads now, with its work.
 struct Due {
-    id: Uuid,
-    title: String,
-    body: String,
-    revision: i32,
-    cover: Option<Uuid>,
-    updated_at: SystemTime,
+    current: CurrentArticle,
     entry: Uuid,
     work: Work,
 }
@@ -93,12 +81,7 @@ struct Due {
 impl FromRow for Due {
     fn from_row(row: &Row) -> std::result::Result<Self, tokio_postgres::Error> {
         Ok(Self {
-            id: row.try_get("id")?,
-            title: row.try_get("title")?,
-            body: row.try_get("body")?,
-            revision: row.try_get("revision")?,
-            cover: row.try_get("cover")?,
-            updated_at: row.try_get("updated_at")?,
+            current: CurrentArticle::from_row(row)?,
             entry: row.try_get("entry")?,
             work: Work::from_row(row)?,
         })
@@ -212,35 +195,40 @@ async fn due(state: &AppState, id: Uuid, revision: i32) -> Result<Due> {
 /// The article revised with what came out since: 影视's new stories about the work, and both
 /// searches. Its figures and its cover stay.
 async fn revised(state: &AppState, due: Due) -> Result<Uuid> {
+    let Due {
+        current,
+        entry,
+        work,
+    } = due;
     let stories: Vec<(String, String, String)> = state
         .pool
         .all(
             "SELECT i.title, i.summary, i.url FROM items i JOIN catalog_items c ON c.item_id = i.id
              WHERE c.entry_id = $1 AND NOT i.hidden AND i.first_seen_at > $2
              ORDER BY i.first_seen_at DESC LIMIT 24",
-            &[&due.entry, &due.updated_at],
+            &[&entry, &current.updated_at],
         )
         .await?;
-    let last = clock::format_beijing(due.updated_at, "%Y-%m-%d");
+    let last = clock::format_beijing(current.updated_at, "%Y-%m-%d");
     let input = format!(
         "{}\n这篇解说上次修订于 {last}，重点找那之后的新资料，以及当时还缺的完整剧情和结局。",
-        due.work.describe()
+        work.describe()
     );
     let mut found = look(state, Line::Film, SEARCHING, &input, &HashSet::new()).await;
     // The article's links were checked when it went out, and 影视's stories were read.
-    found.known.extend(linked(&due.body));
+    found.known.extend(linked(&current.body));
     found
         .known
         .extend(stories.iter().filter_map(|(_, _, url)| identity(url)));
-    let (body, kept) = figures(&due.body);
+    let (body, kept) = figures(&current.body);
     let mut news = String::new();
     for (title, summary, url) in &stories {
         let _ = writeln!(news, "- {title}：{summary}（{url}）");
     }
     let material = format!(
         "{}\n这篇解说的现有全文：\n标题：{}\n\n{body}\n\n影视栏目在上次修订之后收到的内容：\n{news}\n线索：\n{}",
-        due.work.material(),
-        due.title,
+        work.material(),
+        current.title,
         listed(&found.finds)
     );
     let drafted = draft(
@@ -253,15 +241,15 @@ async fn revised(state: &AppState, due: Due) -> Result<Uuid> {
     found.usage += drafted.usage;
     found.known.extend(drafted.cited);
     let article = finish(state, drafted.article, found.known, &kept, false).await?;
-    revise(state, due.id, due.revision, due.cover, &article).await?;
+    revise(state, current.id, current.revision, current.cover, &article).await?;
     log(
-        due.id,
+        current.id,
         "XABC's 解说 revised",
-        &due.work,
+        &work,
         &article,
         found.usage,
     );
-    Ok(due.id)
+    Ok(current.id)
 }
 
 fn log(id: Uuid, done: &str, work: &Work, article: &Finished, usage: crate::fetch::Usage) {

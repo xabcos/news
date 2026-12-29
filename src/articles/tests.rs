@@ -187,33 +187,19 @@ fn an_article_renders_only_its_own_pictures_and_no_markup() {
 /// `/shown/`, whose own text shows a logo and that photograph.
 async fn tmpfile(picture: Vec<u8>) -> (String, reqwest::Client, Arc<AtomicBool>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::{TlsAcceptor, rustls};
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "media.example".into(),
-        "en.wikipedia.org".into(),
-        "upload.wikimedia.org".into(),
-        "x.com".into(),
-        "pbs.twimg.com".into(),
-        "abs.twimg.com".into(),
-        "code.claude.com".into(),
-        "learn.chatgpt.com".into(),
-        "platform.claude.com".into(),
-        "developers.openai.com".into(),
-        "api-docs.deepseek.com".into(),
-    ])
-    .unwrap();
-    let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    let (root, acceptor) = crate::test_support::tls(&[
+        "media.example",
+        "en.wikipedia.org",
+        "upload.wikimedia.org",
+        "x.com",
+        "pbs.twimg.com",
+        "abs.twimg.com",
+        "code.claude.com",
+        "learn.chatgpt.com",
+        "platform.claude.com",
+        "developers.openai.com",
+        "api-docs.deepseek.com",
+    ]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = "https://media.example".to_owned();
@@ -223,7 +209,6 @@ async fn tmpfile(picture: Vec<u8>) -> (String, reqwest::Client, Arc<AtomicBool>)
         .tls_certs_only([root])
         .build()
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
     let refuse = Arc::new(AtomicBool::new(false));
     let refusing = refuse.clone();
     tokio::spawn(async move {

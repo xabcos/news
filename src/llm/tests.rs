@@ -459,32 +459,9 @@ fn the_request_schema_is_strict_and_bounded_by_the_inputs() {
         listed: 0,
     };
     let topic = crate::topics::Topic {
-        id: "llm".into(),
-        owner_user_id: None,
-        plan_locked: false,
-        name: "𝑳𝑳𝑴".into(),
-        name_en: String::new(),
-        description: String::new(),
         brief: "scope".into(),
-        enabled: true,
-        visible: true,
-        interval_minutes: 1440,
-        window_start: 4,
-        window_start_minute: 30,
-        window_end: 24,
-        weekdays: vec![1, 2, 3, 4, 5, 6, 7],
-        model: "grok-4.7".into(),
         reasoning_effort: "medium".into(),
-        max_items: 30,
-        lookback_hours: 24,
-        daily_run_cap: 3,
-        sort_weight: 81,
-        next_run_at: None,
-        last_run_at: None,
-        last_status: None,
-        consecutive_failures: 0,
-        created_at: std::time::SystemTime::now(),
-        updated_at: std::time::SystemTime::now(),
+        ..crate::test_support::topic("llm")
     };
     let pages = [deepseek()];
     let body = super::extract::request(

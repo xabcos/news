@@ -38,6 +38,8 @@ function page(role = "", fetch) {
     addEventListener() {},
     documentElement: { scrollHeight: 2000 },
   };
+  const helpers = {};
+  runInNewContext(publicScript, { window: helpers, document, URL });
   const app = runInNewContext(`${script}
     const featured = loadWorth;
     loadWorth = clearDigest = renderTabs = renderDayBlock = () => {};
@@ -46,12 +48,13 @@ function page(role = "", fetch) {
     const get = fetchJson;
     fetchJson = request;
     ({ state, load, loadOlder, pagePath, drawn, featured, worth: el.worth, worthWide, card,
-       insertBefore, document, window, get })
+       insertBefore, document, window, get, appendSources, topicPage })
   `, {
-    document, fetch, AbortController, URLSearchParams, IntersectionObserver: class {},
+    document, fetch, AbortController, URL, URLSearchParams, IntersectionObserver: class {},
     location: { search: "", pathname: "/" }, history: { replaceState() {} },
     window: { innerHeight: 500, scrollY: 0, setTimeout() {}, clearTimeout() {}, matchMedia: () => ({ matches: false }) }, drawn: [],
     PublicPage: {
+      link: helpers.PublicPage.link,
       role: () => document.cookie,
       bookmark: element,
       readPath: (path) => document.cookie === "admin" ? "/api/admin/preview" + path : path,
@@ -62,6 +65,35 @@ function page(role = "", fetch) {
   });
   return { ...app, requests, loader };
 }
+
+test("daily sources skip missing and unsafe links, preserving order and outlet numbering", () => {
+  const { appendSources } = page();
+  const parent = element();
+  const sources = new Map([
+    [1, { url: "https://example.org/a", source: "Daily" }],
+    [2, { url: "https://example.org/b", source: "Daily" }],
+    [3, { url: "file:///ignored" }],
+    [4, { url: "https://www.example.com/story" }],
+  ]);
+  appendSources(parent, sources, [0, 3]);
+  assert.equal(parent.children.length, 0);
+  appendSources(parent, sources, [2, 0, 3, 2, 1, 4]);
+  const [, ...links] = parent.children[0].children;
+  assert.deepEqual(links.map((link) => [link.href, link.textContent]), [
+    ["https://example.org/b", "Daily ↗"],
+    ["https://example.org/a", "Daily 2 ↗"],
+    ["https://www.example.com/story", "example.com ↗"],
+  ]);
+});
+
+test("topic links preserve their catalogue section and page language", () => {
+  const { topicPage, state } = page();
+  assert.equal(topicPage("movie"), "/culture/movie");
+  assert.equal(topicPage("reads"), "/reads");
+  state.lang = "en";
+  assert.equal(topicPage("eink"), "/gadgets/eink?lang=en");
+  assert.equal(topicPage("gadgets"), "/gadgets?lang=en");
+});
 
 test("only public GETs use the request mode of a plain fetch preload", async () => {
   const { get } = page("", async (_, options) => ({ ok: true, json: () => options }));

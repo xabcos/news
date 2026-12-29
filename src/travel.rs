@@ -1,8 +1,8 @@
 //! 𝑻𝒓𝒂𝒗𝒆𝒍: photographs and words from X, gathered by destination: landscapes, local life and
 //! the people who travel and live there.
 //!
-//! The model proposes posts and names the place each one shows. X's embed data confirms the
-//! post, its photographs and its author; Wikidata confirms the place, and only a place the
+//! The model proposes posts and names the place each one shows. The public post confirms
+//! its photographs and its author; Wikidata confirms the place, and only a place the
 //! traveler names in the post itself is accepted (`place`). A moment is a news item with its
 //! photographs and place. Each destination gets one guide to its history and culture,
 //! written from Wikipedia and Wikivoyage and checked against them (`guide`).
@@ -20,8 +20,8 @@ use crate::{
     clock::{self, Day},
     db::Db,
     error::Result,
-    fetch::{Fetched, NewItem, NewsImage, NewsWindow},
-    media, reads,
+    fetch::{NewItem, NewsImage, NewsWindow},
+    media,
     state::AppState,
     topics::Topic,
     x::{self, Post},
@@ -34,7 +34,6 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
-use url::Url;
 use uuid::Uuid;
 
 pub(crate) const TOPIC_ID: &str = "travel";
@@ -178,7 +177,7 @@ pub(crate) struct Moment {
     likes: Option<u64>,
 }
 
-/// Keeps the proposals that X and Wikidata confirm by `deadline`, within the limits per
+/// Keeps the proposals that X and Wikidata confirm in time, within the limits per
 /// destination and country, rewritten with X's address, author, time and photographs. New
 /// destinations are stored and the photographs are stored on the file server before the
 /// moments are returned; guides follow once the moments are published (`guides`). Limits count
@@ -188,21 +187,18 @@ pub(crate) async fn select(
     items: Vec<NewItem>,
     window: NewsWindow,
     day: Day,
-    fetched: &mut Fetched,
-    deadline: Instant,
+    payload: &Value,
+    skipped: &mut x::Skips,
+    deadlines: media::PhotoDeadlines,
 ) -> Result<(Vec<NewItem>, HashMap<Vec<u8>, Moment>)> {
-    let named = named_places(&fetched.payload);
+    let named = named_places(payload);
     let lookups = Arc::new(Semaphore::new(LOOKUPS));
     let wikidata = Arc::new(Wikidata::default());
-    let mut skipped = Vec::new();
     let mut pending = HashMap::new();
     let mut checks = JoinSet::new();
     for (index, mut item) in items.into_iter().enumerate() {
         pending.insert(index, item.url.clone());
-        let id = Url::parse(&item.url)
-            .ok()
-            .as_ref()
-            .and_then(reads::x_status);
+        let id = x::post_id(&item.url);
         let names = id
             .as_ref()
             .and_then(|id| named.get(id))
@@ -217,7 +213,7 @@ pub(crate) async fn select(
     }
     // Checks still running at the deadline are dropped with the set.
     let mut checked = Vec::new();
-    while let Ok(Some(joined)) = timeout_at(deadline, checks.join_next()).await {
+    while let Ok(Some(joined)) = timeout_at(deadlines.verify, checks.join_next()).await {
         if let Ok(done) = joined {
             pending.remove(&done.0);
             checked.push(done);
@@ -241,17 +237,18 @@ pub(crate) async fn select(
     let mut kept = Vec::new();
     for (_, item, checked) in checked {
         let outcome = checked.and_then(|moment| {
-            admit(&mut per_destination, &mut per_country, &moment.destination).map(|()| moment)
+            admit(&mut per_destination, &mut per_country, &moment.destination)?;
+            Ok(moment)
         });
         match outcome {
             Ok(moment) => kept.push((item, moment)),
-            Err(reason) => skipped.push(json!({ "url": item.url, "reason": reason })),
+            Err(reason) => skipped.push(item.url, reason),
         }
     }
     let mut unfinished = pending.into_iter().collect::<Vec<_>>();
     unfinished.sort();
     for (_, url) in unfinished {
-        skipped.push(json!({ "url": url, "reason": "核验未完成" }));
+        skipped.push(url, x::Skip::Failed("核验未完成".into()));
     }
 
     let mut destinations = HashMap::new();
@@ -274,21 +271,20 @@ pub(crate) async fn select(
         .iter_mut()
         .flat_map(|(_, moment)| moment.photos.drain(..).map(Some))
         .collect::<Vec<_>>();
-    media::mirror_images(state, &mut photos).await;
+    media::mirror_images_until(state, &mut photos, deadlines.mirror).await;
     let mut photos = photos.into_iter();
     let mut items = Vec::new();
     let mut moments = HashMap::new();
     for ((mut item, mut moment), count) in kept.into_iter().zip(counts) {
         moment.photos = photos.by_ref().take(count).flatten().collect();
         let Some(cover) = moment.photos.first() else {
-            skipped.push(json!({ "url": item.url, "reason": "照片转存失败" }));
+            skipped.push(item.url, x::Skip::Failed("照片转存失败".into()));
             continue;
         };
         item.image = Some(cover.clone());
         moments.insert(item.fingerprint.clone(), moment);
         items.push(item);
     }
-    fetched.payload["skipped"] = json!(skipped);
     Ok((items, moments))
 }
 
@@ -351,10 +347,7 @@ fn named_places(payload: &Value) -> HashMap<String, Vec<String>> {
         .into_iter()
         .flatten()
         .filter_map(|item| {
-            let id = Url::parse(item["url"].as_str()?)
-                .ok()
-                .as_ref()
-                .and_then(reads::x_status)?;
+            let id = x::post_id(item["url"].as_str()?)?;
             let names = ["place", "place_en"]
                 .iter()
                 .filter_map(|key| item[key].as_str())
@@ -375,11 +368,9 @@ async fn check(
     names: &[String],
     window: NewsWindow,
     lookups: &Semaphore,
-) -> std::result::Result<Moment, &'static str> {
-    let id = id.ok_or("X 帖子无法读取")?;
-    let post = x::read_post(state, &id)
-        .await
-        .map_err(|_| "X 帖子无法读取")?;
+) -> std::result::Result<Moment, x::Skip> {
+    let id = id.ok_or(x::Skip::InvalidUrl)?;
+    let post = x::read_post(state, &id).await?;
     let photos = confirm(item, &id, &post, window)?;
     let text = post.words();
     let _lookup = lookups.acquire().await.expect("lookups stay open");
@@ -388,10 +379,10 @@ async fn check(
         place::locate(state, wikidata, names, &text, &post.lang),
     )
     .await
-    .map_err(|_| "地点查询超时")?
+    .map_err(|_| x::Skip::Failed("地点查询超时".into()))?
     .map_err(|error| {
         tracing::debug!(%error, url = %item.url, "travel place lookup failed");
-        "地点无法查询"
+        x::Skip::Failed("地点无法查询".into())
     })?
     .ok_or("正文没有写出可核实的地点")?;
     Ok(Moment {
@@ -400,7 +391,7 @@ async fn check(
         photos,
         text,
         lang: post.lang,
-        likes: post.favorite_count,
+        likes: post.likes,
     })
 }
 
@@ -416,7 +407,7 @@ fn confirm(
     let title_en = item.image_caption_en();
     let photos = post
         .photos()
-        .filter(|(_, size)| size.width.max(size.height) >= x::MIN_LONGER_SIDE)
+        .filter(|(_, size)| size.suitable_for_feed())
         .take(MAX_PHOTOS)
         .filter_map(|(key, size)| {
             NewsImage {

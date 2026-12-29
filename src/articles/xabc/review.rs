@@ -8,8 +8,8 @@
 //! product's official photographs that 数码 keeps (`official`). Searching, writing and pictures
 //! are 分享's (`super`).
 use super::{
-    Finished, KEEPING, Kind, Line, Picture, draft, figure, figures, finish, identity, linked,
-    listed, log, look, photographed, publish, revise,
+    CurrentArticle, Finished, KEEPING, Kind, Line, Picture, draft, figure, figures, finish,
+    identity, linked, listed, log, look, photographed, publish, revise,
 };
 use crate::{
     clock,
@@ -67,14 +67,7 @@ impl Product {
                 "数码栏目核实过的官方介绍：{}\n官方参数：",
                 guide["intro"].as_str().unwrap_or_default()
             );
-            for fact in guide["facts"].as_array().into_iter().flatten() {
-                let _ = writeln!(
-                    material,
-                    "- {}：{}",
-                    fact["label"].as_str().unwrap_or_default(),
-                    fact["text"].as_str().unwrap_or_default()
-                );
-            }
+            super::append_facts(&mut material, guide);
         }
         material
     }
@@ -86,18 +79,6 @@ row! {
         key: String,
         article: Option<Uuid>,
         revision: Option<i32>,
-    }
-}
-
-row! {
-    /// A review to bring up to date, as it reads now.
-    struct Due {
-        id: Uuid,
-        title: String,
-        body: String,
-        revision: i32,
-        cover: Option<Uuid>,
-        updated_at: SystemTime,
     }
 }
 
@@ -121,7 +102,7 @@ pub(super) async fn write(
         )
         .await?;
     if let (Some(article), Some(revision)) = (next.article, next.revision) {
-        let due: Due = state
+        let due: CurrentArticle = state
             .pool
             .optional(
                 "SELECT id, title, body, revision, cover, updated_at FROM articles
@@ -323,7 +304,7 @@ fn placed(article: &mut Finished, official: Vec<Picture>) {
 
 /// The review brought up to date with what 数码 gathered since and both searches found. Its
 /// figures stay where the writer keeps them; the cover follows the picture it opens with.
-async fn revised(state: &AppState, product: &Product, due: Due) -> Result<Uuid> {
+async fn revised(state: &AppState, product: &Product, due: CurrentArticle) -> Result<Uuid> {
     let after = due.updated_at - clock::HOUR * OVERLAP_HOURS;
     let (stories, linked_stories) = stories(state, product, Some(after)).await?;
     let last = clock::format_beijing(due.updated_at, "%Y-%m-%d");
@@ -389,3 +370,33 @@ const WRITING: &str = "你是 XABC，在 xabcnews.com 的「数码 · 评测」�
 
 const REVISING: &str = "- 这次是更新：输入里有这篇评测的现有全文、数码栏目在上次更新之后收到的评测和用户分享，以及新的线索。在现有全文的基础上把它改得更好：把新的评测结论、长期使用体验、固件更新、价格变化和已知问题写进去，修正已过时的说法，开头的结论随之更新；交回更新后的完整全文。
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::Product;
+    use serde_json::json;
+
+    #[test]
+    fn review_material_keeps_the_official_introduction_and_specs_in_order() {
+        let mut product = Product {
+            key: "reader".into(),
+            name: "阅读器".into(),
+            name_en: "Reader".into(),
+            creator: "Example".into(),
+            guide: None,
+            images: json!([]),
+        };
+        let heading = "产品：阅读器（Reader，Example）\n";
+        assert_eq!(product.material(), heading);
+        product.guide = Some(json!({
+            "intro": "电子纸阅读器。",
+            "facts": [{"label":"屏幕","text":"7 英寸"}, {"label":"存储","text":"32 GB"}]
+        }));
+        assert_eq!(
+            product.material(),
+            format!(
+                "{heading}数码栏目核实过的官方介绍：电子纸阅读器。\n官方参数：\n- 屏幕：7 英寸\n- 存储：32 GB\n"
+            )
+        );
+    }
+}
