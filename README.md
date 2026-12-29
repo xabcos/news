@@ -194,7 +194,7 @@ docker compose up -d
 | `NEWS_MAX_CONCURRENT_RESEARCH` | `8` | 同时写的调研篇数（1–32），不占 `NEWS_MAX_CONCURRENT_RUNS` |
 | `TMPFILE_BASE_URL` / `TMPFILE_API_KEY` | 必填 | 图片转存接口与密钥 |
 | `NEWS_IMAGE_MAX_BYTES` / `NEWS_IMAGE_TIMEOUT_SECS` | `8388608` / `30` | 单张图片大小与下载、上传总超时 |
-| `REDIS_ADDR` / `REDIS_PASS` / `REDIS_DB` | 空 / 空 / `1` | 邮件队列；`REDIS_ADDR` 为空时，只有开启 `EMAIL_LOGIN_DEV_LINKS` 才能启动 |
+| `REDIS_ADDR` / `REDIS_PASS` / `REDIS_DB` | 空 / 空 / `1` | 邮件队列。`REDIS_ADDR` 为空时须开启 `EMAIL_LOGIN_DEV_LINKS`。非空 `REDIS_PASS` 覆盖 URL 中的密码，按原文读取并保留首尾空格。升级时请将手动 URL 编码过的 `REDIS_PASS` 还原为原始密码。URL 中指定的库号优先。 |
 | `EMAIL_STREAM_PRIORITY` / `EMAIL_OID` / `EMAIL_REPLY_TO` | `important` / `0` / 空 | 写入邮件队列的任务优先级（critical、important、default）、`oid` 与回复地址 |
 | `EMAIL_LOGIN_DEV_LINKS` | `false` | 开发环境下页面直接给出登录链接（配置了邮件队列时仍会发信），只允许 localhost 与回环地址 |
 | `SESSION_COOKIE_NAME` / `SESSION_TTL_DAYS` | `news_session` / `30` | 登录会话 |

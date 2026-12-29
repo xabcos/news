@@ -204,7 +204,8 @@ impl Config {
             email_login_dev_links,
             admin_emails,
             redis_addr,
-            redis_password: optional_env("REDIS_PASS"),
+            // Whitespace is part of a Redis password.
+            redis_password: env::var("REDIS_PASS").ok().filter(|s| !s.is_empty()),
             redis_db,
             email_stream_priority,
             email_oid: parse_env("EMAIL_OID", 0_u64)?,

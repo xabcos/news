@@ -166,7 +166,7 @@ pub(crate) async fn key(
         .pool
         .run(
             "UPDATE users SET key_hash = $2 WHERE id = $1",
-            &[&user.id, &hash_token(&key)],
+            &[&user.id, &hash_token(&key).as_slice()],
         )
         .await?;
     Ok(Json(serde_json::json!({ "key": key })))
@@ -210,7 +210,7 @@ pub(crate) async fn consume_email_login(
               AND expires_at > NOW()
             RETURNING email
             "#,
-            &[&hash_token(token)],
+            &[&hash_token(token).as_slice()],
         )
         .await?
         .ok_or_else(|| AppError::Unauthorized("登录链接无效或已失效".into()))?;
@@ -254,7 +254,11 @@ pub(crate) async fn consume_email_login(
     transaction
         .run(
             "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
-            &[&user.id, &hash_token(&session_token), &session_expires_at],
+            &[
+                &user.id,
+                &hash_token(&session_token).as_slice(),
+                &session_expires_at,
+            ],
         )
         .await?;
     transaction.commit().await?;
@@ -346,7 +350,7 @@ pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
             .pool
             .run(
                 "DELETE FROM sessions WHERE token_hash = $1",
-                &[&hash_token(&token)],
+                &[&hash_token(token).as_slice()],
             )
             .await?;
     }
@@ -368,8 +372,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User> {
             key.to_str()
                 .ok()
                 .and_then(|key| key.strip_prefix("Bearer "))
-                .unwrap_or_default()
-                .to_owned(),
+                .unwrap_or_default(),
             "密钥无效",
         ),
         None => (
@@ -383,7 +386,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User> {
     };
     let user = state
         .pool
-        .optional::<User>(found, &[&hash_token(&token)])
+        .optional::<User>(found, &[&hash_token(token).as_slice()])
         .await?
         .ok_or_else(|| AppError::Unauthorized(lost.into()))?;
     if !user.status {
@@ -641,9 +644,12 @@ fn valid_email(email: &str) -> bool {
         return false;
     }
 
-    let labels = domain.split('.').collect::<Vec<_>>();
-    labels.len() >= 2
-        && labels.iter().all(|label| {
+    let Some((_, suffix)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    suffix.len() >= 2
+        && suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')
@@ -651,9 +657,6 @@ fn valid_email(email: &str) -> bool {
                 && label
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-        && labels.last().is_some_and(|label| {
-            label.len() >= 2 && label.bytes().any(|byte| byte.is_ascii_alphabetic())
         })
 }
 
@@ -663,8 +666,8 @@ fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 
-fn hash_token(token: &str) -> Vec<u8> {
-    Sha256::digest(token.as_bytes()).to_vec()
+fn hash_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token).into()
 }
 
 fn build_login_url(base: &url::Url, token: &str) -> String {
@@ -672,10 +675,10 @@ fn build_login_url(base: &url::Url, token: &str) -> String {
     url.set_path("/me/");
     url.set_query(None);
     url.set_fragment(Some(&format!("login_token={token}")));
-    url.to_string()
+    url.into()
 }
 
-fn read_session_token(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+fn read_session_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -683,8 +686,7 @@ fn read_session_token(headers: &HeaderMap, cookie_name: &str) -> Option<String> 
         .flat_map(|value| value.split(';'))
         .find_map(|part| {
             let (name, value) = part.trim().split_once('=')?;
-            (name == cookie_name && !value.is_empty() && value.len() <= 128)
-                .then(|| value.to_string())
+            (name == cookie_name && !value.is_empty() && value.len() <= 128).then_some(value)
         })
 }
 

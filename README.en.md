@@ -193,7 +193,7 @@ See [`.env.example`](.env.example) for a complete example.
 | `NEWS_MAX_CONCURRENT_RESEARCH` | `8` | Research articles written at once (1–32), not counted in `NEWS_MAX_CONCURRENT_RUNS` |
 | `TMPFILE_BASE_URL` / `TMPFILE_API_KEY` | required | Image-storage endpoint and key |
 | `NEWS_IMAGE_MAX_BYTES` / `NEWS_IMAGE_TIMEOUT_SECS` | `8388608` / `30` | Largest picture, and the total download-and-upload timeout |
-| `REDIS_ADDR` / `REDIS_PASS` / `REDIS_DB` | empty / empty / `1` | Email queue; with `REDIS_ADDR` empty the app starts only if `EMAIL_LOGIN_DEV_LINKS` is on |
+| `REDIS_ADDR` / `REDIS_PASS` / `REDIS_DB` | empty / empty / `1` | Email queue. An empty `REDIS_ADDR` requires `EMAIL_LOGIN_DEV_LINKS`. A nonempty `REDIS_PASS` overrides the URL password and preserves surrounding spaces. If you URL-encoded `REDIS_PASS`, restore the original password before upgrading. A database number in the URL takes precedence. |
 | `EMAIL_STREAM_PRIORITY` / `EMAIL_OID` / `EMAIL_REPLY_TO` | `important` / `0` / empty | Priority of jobs on the email queue (critical, important, default), and the `oid` and `reply_to` they carry |
 | `EMAIL_LOGIN_DEV_LINKS` | `false` | In development the page shows the login link (an email is still sent when the queue is configured); only for localhost and loopback addresses |
 | `SESSION_COOKIE_NAME` / `SESSION_TTL_DAYS` | `news_session` / `30` | Login session |

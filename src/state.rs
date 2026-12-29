@@ -5,7 +5,10 @@ use crate::{
     insight::InsightCache,
 };
 use deadpool_postgres::Pool;
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{
+    ConnectionInfo, IntoConnectionInfo,
+    aio::{ConnectionManager, ConnectionManagerConfig},
+};
 use std::{
     collections::HashSet,
     future::Future,
@@ -107,8 +110,8 @@ async fn connect_redis(config: &Config) -> Result<Option<ConnectionManager>> {
     let Some(addr) = config.redis_addr.as_deref() else {
         return Ok(None);
     };
-    let url = redis_url(addr, config.redis_password.as_deref(), config.redis_db)?;
-    let client = redis::Client::open(url)?;
+    let info = redis_connection_info(addr, config.redis_password.as_deref(), config.redis_db)?;
+    let client = redis::Client::open(info)?;
     let manager = ConnectionManager::new_with_config(client, redis_manager_config()).await?;
     Ok(Some(manager))
 }
@@ -121,42 +124,63 @@ fn redis_manager_config() -> ConnectionManagerConfig {
         .set_number_of_retries(REDIS_CONNECTION_RETRIES)
 }
 
-fn redis_url(addr: &str, password: Option<&str>, db: i64) -> Result<String> {
-    let raw = if addr.starts_with("redis://") || addr.starts_with("rediss://") {
-        addr.to_string()
+fn redis_connection_info(addr: &str, password: Option<&str>, db: i64) -> Result<ConnectionInfo> {
+    let url = if addr.contains("://") {
+        Url::parse(addr)
     } else {
-        format!("redis://{addr}")
-    };
-    let mut url = Url::parse(&raw)
-        .map_err(|_| AppError::Config("REDIS_ADDR 必须是有效的 Redis 地址".into()))?;
+        Url::parse(&format!("redis://{addr}"))
+    }
+    .map_err(|_| AppError::Config("REDIS_ADDR 必须是有效的 Redis 地址".into()))?;
     if !matches!(url.scheme(), "redis" | "rediss") || url.host_str().is_none() {
         return Err(AppError::Config(
             "REDIS_ADDR 必须使用 redis:// 或 rediss://".into(),
         ));
     }
+    let use_default_db = matches!(url.path(), "" | "/");
+    let info = url.into_connection_info()?;
+    let mut settings = info.redis_settings().clone();
+    if use_default_db {
+        settings = settings.set_db(db);
+    }
     if let Some(password) = password {
-        url.set_password(Some(password))
-            .map_err(|_| AppError::Config("REDIS_PASS 无法写入 Redis 地址".into()))?;
+        // Only credentials embedded in the URL are percent-decoded.
+        settings = settings.set_password(password);
     }
-    if url.path().is_empty() || url.path() == "/" {
-        url.set_path(&format!("/{db}"));
-    }
-    Ok(url.to_string())
+    Ok(info.set_redis_settings(settings))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::redis_url;
+    use super::redis_connection_info;
+    use redis::{ConnectionAddr, ProtocolVersion};
 
     #[test]
-    fn builds_redis_urls_and_escapes_passwords() {
-        assert_eq!(
-            redis_url("cache:6379", None, 1).expect("valid URL"),
-            "redis://cache:6379/1"
-        );
-        assert_eq!(
-            redis_url("cache:6379", Some("s@fe/pass"), 2).expect("valid URL"),
-            "redis://:s%40fe%2Fpass@cache:6379/2"
-        );
+    fn redis_defaults_and_url_credentials() {
+        let info = redis_connection_info("cache:6379", None, 1).unwrap();
+        assert_eq!(info.redis_settings().db(), 1);
+        assert_eq!(info.redis_settings().password(), None);
+
+        let info = redis_connection_info("redis://:s%40fe%2Fpass@cache/", None, 2).unwrap();
+        assert_eq!(info.redis_settings().password(), Some("s@fe/pass"));
+        assert_eq!(info.redis_settings().db(), 2);
+    }
+
+    #[test]
+    fn redis_password_is_literal_and_preserves_url_settings() {
+        let addr = "rediss://worker:old@cache:6380/0?protocol=resp3";
+        let pass = " s@fe:/?#%2F ";
+        let info = redis_connection_info(addr, Some(pass), 2).unwrap();
+        assert!(matches!(
+            info.addr(),
+            ConnectionAddr::TcpTls {
+                insecure: false,
+                ..
+            }
+        ));
+        let settings = info.redis_settings();
+        assert_eq!(settings.username(), Some("worker"));
+        assert_eq!(settings.password(), Some(pass));
+        assert_eq!(settings.db(), 0);
+        assert_eq!(settings.protocol(), ProtocolVersion::RESP3);
     }
 }
